@@ -1,0 +1,158 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Lityx",
+  "scopeName": "source.lityx",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#package_import" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#stdlib" },
+    { "include": "#classes" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.lityx",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.lityx",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "package_import": {
+      "patterns": [
+        {
+          "match": "\\b(package|import)\\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\\.[a-zA-Z_][a-zA-Z0-9_]*)*)\\s*;",
+          "captures": {
+            "1": { "name": "keyword.control.import.lityx" },
+            "2": { "name": "entity.name.namespace.lityx" }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.lityx",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.lityx",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.lityx",
+          "match": "\\b0[xX][0-9a-fA-F]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.lityx",
+          "match": "\\b[0-9]+\\.[0-9]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.lityx",
+          "match": "\\b[0-9]+\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.lityx",
+          "match": "\\b(if|else|match|case|default|try|catch|throw|while|for|in|return|break|continue|package|import)\\b"
+        },
+        {
+          "name": "keyword.declaration.lityx",
+          "match": "\\b(fn|class|enum|var|const|new)\\b"
+        },
+        {
+          "name": "variable.language.this.lityx",
+          "match": "\\bthis\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.lityx",
+          "match": "\\b(int|float|str|bool|void|dyn|map)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.lityx",
+          "match": "\\b(true|false|null)\\b"
+        }
+      ]
+    },
+    "stdlib": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.lityx",
+          "match": "\\b(print|println|input|len|to_str|to_int|to_float|assert)\\b"
+        },
+        {
+          "name": "support.class.stdlib.lityx",
+          "match": "\\b(math|gc|io|str|sys|random|time|os|json|http|ligame|crypto|path)\\b(?=\\.)"
+        }
+      ]
+    },
+    "classes": {
+      "patterns": [
+        {
+          "match": "\\b(class|enum)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.lityx" },
+            "2": { "name": "entity.name.type.class.lityx" }
+          }
+        },
+        {
+          "match": "\\b(new)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.lityx" },
+            "2": { "name": "entity.name.type.class.lityx" }
+          }
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.lityx" },
+            "2": { "name": "entity.name.function.lityx" }
+          }
+        },
+        {
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.call.lityx" }
+          }
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.lityx",
+          "match": "(->|\\.\\.|\\*\\*|\\+\\+|--|\\+=|-=|\\*=|/=|%=|==|!=|<=|>=|&&|\\|\\||[+\\-*/%=<>!? :])"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "lityx-compiler"
+version = "1.0.0"
+edition = "2021"
+description = "Lityx (.lx) native compiler frontend (Lexer, Parser, Semantic Analyzer, LLVM IR Codegen)"
+
+[[bin]]
+name = "lx"
+path = "src/main.rs"

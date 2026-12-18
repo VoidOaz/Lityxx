@@ -1,0 +1,5 @@
+package src.main.game_demo;
+
+import ligame;
+
+print("Run examples/src/main/game.lx for the playable Lityx game.");

@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EXT_ROOT="$(cd "$BIN_DIR/.." && pwd)"
+export LITYX_EXT_ROOT="$EXT_ROOT"
+
+COMPILER_DIR="$EXT_ROOT/compiler"
+if [[ ! -d "$COMPILER_DIR" && -d "$EXT_ROOT/../compiler" ]]; then
+  COMPILER_DIR="$(cd "$EXT_ROOT/../compiler" && pwd)"
+fi
+
+LX_HOME="${HOME}/.lityx"
+
+run_fast_or_vm() {
+  if [[ -x "$BIN_DIR/lx-fast" ]]; then
+    exec "$BIN_DIR/lx-fast" "$@"
+  elif [[ -x "$LX_HOME/bin/lx-fast" ]]; then
+    exec "$LX_HOME/bin/lx-fast" "$@"
+  elif [[ -x "$COMPILER_DIR/cpp-vm/build/lx-fast" ]]; then
+    exec "$COMPILER_DIR/cpp-vm/build/lx-fast" "$@"
+  elif [[ -n "${LITYX_NODE_BIN:-}" && -x "${LITYX_NODE_BIN}" ]]; then
+    ELECTRON_RUN_AS_NODE=1 exec "$LITYX_NODE_BIN" "$BIN_DIR/lx-vm.js" "$@"
+  elif command -v node >/dev/null 2>&1; then
+    exec node "$BIN_DIR/lx-vm.js" "$@"
+  else
+    echo "[Lityx] Node runtime not found in PATH." >&2
+    exit 1
+  fi
+}
+
+build_toolchain() {
+  local verbose="${1:-0}"
+  local cxx=""
+  if command -v clang++ >/dev/null 2>&1; then
+    cxx="clang++"
+  elif command -v g++ >/dev/null 2>&1; then
+    cxx="g++"
+  else
+    echo "[Lityx] C++/LLVM (clang++ or g++) is required for native builds." >&2
+    exit 1
+  fi
+
+  mkdir -p "$LX_HOME/bin" "$LX_HOME/lib" "$LX_HOME/target"
+  local log_file="$LX_HOME/setup.log"
+
+  if [[ "$verbose" == "1" ]]; then
+    echo "[Lityx] Compiling sub-10ms native C++ Fast-VM..."
+  fi
+  "$cxx" -std=c++17 -O3 "$COMPILER_DIR/cpp-vm/lityx_fast_vm.cpp" -o "$LX_HOME/bin/lx-fast" >"$log_file" 2>&1
+
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "[Lityx] Rust (cargo/rustc) is required for 'lx build' native LLVM compilation." >&2
+    exit 1
+  fi
+
+  if [[ "$verbose" == "1" ]]; then
+    echo "[Lityx] Building C++ GC runtime and Rust LLVM compiler..."
+  fi
+
+  "$cxx" -std=c++17 -O2 -c -I"$COMPILER_DIR/cpp-runtime/include" \
+    "$COMPILER_DIR/cpp-runtime/src/lityx_gc.cpp" -o "$LX_HOME/lib/lityx_gc.o" >>"$log_file" 2>&1
+  "$cxx" -std=c++17 -O2 -c -I"$COMPILER_DIR/cpp-runtime/include" \
+    "$COMPILER_DIR/cpp-runtime/src/lityx_runtime.cpp" -o "$LX_HOME/lib/lityx_runtime.o" >>"$log_file" 2>&1
+  "$cxx" -std=c++17 -O2 -c -I"$COMPILER_DIR/cpp-runtime/include" \
+    "$COMPILER_DIR/cpp-runtime/src/lityx_stdlib.cpp" -o "$LX_HOME/lib/lityx_stdlib.o" >>"$log_file" 2>&1
+
+  if ! cargo build --release --quiet \
+    --manifest-path "$COMPILER_DIR/rust-frontend/Cargo.toml" \
+    --target-dir "$LX_HOME/target" >>"$log_file" 2>&1; then
+    cat "$log_file" >&2
+    exit 1
+  fi
+
+  cp "$LX_HOME/target/release/lx" "$LX_HOME/bin/lx-native"
+  chmod +x "$LX_HOME/bin/lx-native"
+}
+
+case "${1:-}" in
+  run|check|version|--version|-v)
+    run_fast_or_vm "$@"
+    ;;
+  setup)
+    build_toolchain 1
+    echo "[Lityx] Toolchain ready."
+    ;;
+  build)
+    if [[ -x "$BIN_DIR/lx-native" ]]; then
+      exec "$BIN_DIR/lx-native" "$@"
+    elif [[ -x "$LX_HOME/bin/lx-native" ]]; then
+      exec "$LX_HOME/bin/lx-native" "$@"
+    else
+      build_toolchain 0
+      exec "$LX_HOME/bin/lx-native" "$@"
+    fi
+    ;;
+  *)
+    echo "Lityx CLI v1.0.0" >&2
+    echo "  lx run <file.lx>               Run Lityx file immediately" >&2
+    echo "  lx build <file.lx> [-o out]    Compile via Rust + C++ + LLVM to native binary" >&2
+    echo "  lx build <file.lx> --emit-llvm Emit SSA LLVM IR" >&2
+    echo "  lx check <file.lx>             Check syntax and package rules" >&2
+    echo "  lx setup                       Build native Fast-VM and Rust + C++ LLVM toolchain" >&2
+    exit 1
+    ;;
+esac

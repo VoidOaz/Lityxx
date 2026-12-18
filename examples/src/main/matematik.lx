@@ -1,0 +1,9 @@
+package src.main.matematik;
+
+import math;
+
+int n1 = 2;
+int n2 = 2;
+int sum = math.add(n1, n2); // veya doğrudan n1 + n2;
+
+print(sum);

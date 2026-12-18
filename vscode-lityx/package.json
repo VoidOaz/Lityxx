@@ -1,0 +1,152 @@
+{
+  "name": "lityx",
+  "displayName": "Lityx",
+  "description": "Lityx (.lx) language support with bundled Windows compiler, native LiGame 3D execution, and syntax highlighting.",
+  "version": "1.0.3",
+  "publisher": "lityx-lang",
+  "license": "MIT",
+  "icon": "images/lityx-icon.png",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Themes"
+  ],
+  "keywords": [
+    "lityx",
+    "lx",
+    "llvm",
+    "rust",
+    "cpp",
+    "compiler",
+    "3d",
+    "game-engine"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onLanguage:lityx"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "lityx",
+        "aliases": [
+          "Lityx",
+          "lityx"
+        ],
+        "extensions": [
+          ".lx"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/lityx-file.svg",
+          "dark": "./icons/lityx-file.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "lityx",
+        "scopeName": "source.lityx",
+        "path": "./syntaxes/lityx.tmLanguage.json"
+      }
+    ],
+    "themes": [
+      {
+        "label": "Lityx Clean",
+        "uiTheme": "vs-dark",
+        "path": "./themes/lityx-clean-color-theme.json"
+      }
+    ],
+    "iconThemes": [
+      {
+        "id": "lityx-icons",
+        "label": "Lityx File Icons",
+        "path": "./fileicons/lityx-icon-theme.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "lityx.runFile",
+        "title": "Lityx: Run Active File (automatic 2D/3D execution)",
+        "icon": "$(play)"
+      },
+      {
+        "command": "lityx.runByName",
+        "title": "Lityx: Run Class (automatic 2D/3D execution)"
+      },
+      {
+        "command": "lityx.buildFile",
+        "title": "Lityx: Build Native Binary (lx build)"
+      },
+      {
+        "command": "lityx.emitLlvm",
+        "title": "Lityx: Emit LLVM IR (.ll)"
+      },
+      {
+        "command": "lityx.checkFile",
+        "title": "Lityx: Check Syntax & Types (lx check)"
+      },
+      {
+        "command": "lityx.newFile",
+        "title": "Lityx: New Lityx Class (.lx)"
+      },
+      {
+        "command": "lityx.buildToolchain",
+        "title": "Lityx: Build Rust + C++ Compiler Toolchain"
+      },
+      {
+        "command": "lityx.enableIcons",
+        "title": "Lityx: Enable Lityx File Icons (.lx Logo)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "resourceLangId == lityx",
+          "command": "lityx.runFile",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "when": "resourceLangId == lityx",
+          "command": "lityx.runFile",
+          "group": "1_modification"
+        },
+        {
+          "when": "resourceLangId == lityx",
+          "command": "lityx.buildFile",
+          "group": "1_modification"
+        },
+        {
+          "when": "resourceLangId == lityx",
+          "command": "lityx.emitLlvm",
+          "group": "1_modification"
+        }
+      ],
+      "explorer/context": [
+        {
+          "when": "resourceExtname == .lx",
+          "command": "lityx.runFile",
+          "group": "navigation"
+        },
+        {
+          "when": "resourceExtname == .lx",
+          "command": "lityx.buildFile",
+          "group": "navigation"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "lityx.runFile",
+        "key": "ctrl+shift+r",
+        "mac": "cmd+shift+r",
+        "when": "editorLangId == lityx"
+      }
+    ]
+  }
+}

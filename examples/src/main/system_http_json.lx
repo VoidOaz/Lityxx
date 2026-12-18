@@ -1,0 +1,41 @@
+package src.main.system_http_json;
+
+import os;
+import json;
+import crypto;
+import path;
+import time;
+import random;
+
+print("OS: " + os.name() + " / " + os.arch());
+print("CPUs: " + to_str(os.cpu_count()) + " RAM MB: " + to_str(os.memory_mb()));
+assert(os.cpu_count() >= 1, "cpu count >= 1");
+
+str raw_json = "{\"lang\":\"Lityx\",\"version\":1,\"tags\":[\"llvm\",\"rust\",\"cpp\"],\"fast\":true}";
+assert(json.valid(raw_json), "JSON should be valid");
+dyn parsed = json.parse(raw_json);
+print("Parsed lang: " + to_str(parsed["lang"]));
+print("Parsed tag1: " + to_str(parsed["tags"][1]));
+assert(parsed["lang"] == "Lityx", "lang should be Lityx");
+assert(parsed["version"] == 1, "version should be 1");
+
+var cfg = {"engine": "llvm", "gc": "mark-sweep"};
+cfg["stdlib"] = "extended";
+str serialized = json.stringify(cfg);
+assert(serialized.contains("mark-sweep"), "serialized JSON should contain mark-sweep");
+print("JSON stringify: " + serialized);
+
+str digest = crypto.sha256("lityx");
+str enc = crypto.b64_encode("Lityx Native");
+str dec = crypto.b64_decode(enc);
+assert(dec == "Lityx Native", "base64 roundtrip must match");
+print("SHA256(lityx): " + digest);
+print("B64 decoded: " + dec);
+
+str joined = path.join("src/main", "app.lx");
+print("Joined path: " + joined + " ext=" + path.ext(joined));
+
+str uuid = random.uuid();
+assert(uuid.len() == 36, "uuid length should be 36");
+print("UUID: " + uuid);
+print("UTC ISO: " + time.iso());
