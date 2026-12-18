@@ -69,7 +69,7 @@ function ensureFastTerminal() {
 function isLiGame3DFile(targetPath) {
   try {
     const source = fs.readFileSync(targetPath, 'utf8');
-    return /\bligame\s*\.\s*(?:begin_3d|set_camera3d|cube3d|plane3d|sphere3d)\s*\(/i.test(source);
+    return /\bligame\s*\.\s*(?:begin_3d|end_3d|set_camera3d|set_camera3d_roll|look_at3d|cube3d|box3d|plane3d|floor_checker3d|sphere3d|cylinder3d|cone3d|pyramid3d|torus3d|terrain3d|grid3d|line3d|triangle3d|quad3d|cube_wire3d|axes3d|billboard3d|particle3d|mesh_new|tex_procedural|tex_load_bmp|draw_sky)\s*\(/i.test(source);
   } catch {
     return false;
   }
@@ -108,10 +108,19 @@ function ensureNativeFastVmInBackground(extensionPath) {
   if (!fs.existsSync(cppVmSrc)) return;
 
   const homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir();
-  const binDir = path.join(homeDir, '.lityx', 'bin');
+  const lxHome = path.join(homeDir, '.lityx');
+  const binDir = path.join(lxHome, 'bin');
   const exeName = process.platform === 'win32' ? 'lx-fast.exe' : 'lx-fast';
   const outBin = path.join(binDir, exeName);
-  if (fs.existsSync(outBin)) return;
+  const revFile = path.join(lxHome, '.toolchain_rev');
+  const targetRev = '1.2.0-ligame3d-ultra';
+  try {
+    if (fs.existsSync(outBin) && fs.existsSync(revFile) && fs.readFileSync(revFile, 'utf8').trim() === targetRev) {
+      return;
+    }
+  } catch {
+    // Rebuild on read error
+  }
 
   const tryCompile = (compilers, idx) => {
     if (idx >= compilers.length) return;
@@ -126,12 +135,20 @@ function ensureNativeFastVmInBackground(extensionPath) {
       } catch {
         return;
       }
-      const winFlags = process.platform === 'win32' ? ['-lgdi32', '-luser32', '-lws2_32'] : [];
+      const winFlags = process.platform === 'win32' ? ['-DNOMINMAX', '-lgdi32', '-luser32', '-lws2_32'] : [];
       execFile(
         cc,
         ['-std=c++17', '-O3', cppVmSrc, '-o', outBin, ...winFlags],
         { windowsHide: true, timeout: 45000 },
-        () => {}
+        (err) => {
+          if (!err) {
+            try {
+              fs.writeFileSync(revFile, `${targetRev}\n`, 'utf8');
+            } catch {
+              // Non-fatal
+            }
+          }
+        }
       );
     });
   };
@@ -373,9 +390,44 @@ function activate(context) {
             'os.': { label: 'Lityx OS & filesystem', items: ['name', 'arch', 'cpu_count', 'memory_mb', 'hostname', 'user', 'cwd', 'env', 'set_env', 'pid', 'read_file', 'write_file', 'append_file', 'exists', 'is_dir', 'is_file', 'file_size', 'mkdir', 'remove', 'list_dir', 'exec', 'exec_code'] },
             'json.': { label: 'Lityx RFC-8259 JSON', items: ['parse', 'stringify', 'pretty', 'valid'] },
             'http.': { label: 'Lityx HTTP/1.1 sockets', items: ['get', 'post', 'request', 'download', 'serve_once', 'url_encode', 'url_decode'] },
-            'ligame.': { label: 'LiGame 2D/3D game engine', items: ['init', 'set_headless', 'set_title', 'set_cursor', 'limit_fps', 'is_open', 'clear', 'pixel', 'rect', 'rect_outline', 'circle', 'line', 'text', 'text_scaled', 'begin_3d', 'set_camera3d', 'cube3d', 'plane3d', 'sphere3d', 'present', 'close', 'save_frame', 'key_down', 'mock_key', 'mouse_x', 'mouse_y', 'mouse_down', 'collide_rect', 'collide_circle', 'fps', 'delta', 'frame_count', 'width', 'height'] },
+            'ligame.': {
+              label: 'LiGame 2D/3D game engine',
+              items: [
+                'init', 'set_headless', 'set_title', 'set_cursor', 'limit_fps', 'is_open',
+                'clear', 'pixel', 'rect', 'rect_alpha', 'rect_outline', 'rounded_rect', 'gradient_rect',
+                'circle', 'circle_outline', 'ellipse', 'triangle', 'line', 'line_thick',
+                'bar', 'panel', 'text', 'text_scaled', 'text_center',
+                'begin_3d', 'end_3d', 'set_camera3d', 'set_camera3d_roll', 'look_at3d', 'camera_move', 'camera_rotate',
+                'camera_x', 'camera_y', 'camera_z', 'camera_yaw', 'camera_pitch',
+                'set_fov', 'set_clip_planes', 'set_backface_cull', 'set_wireframe',
+                'set_aa', 'set_shadows', 'set_shadow_res', 'set_bloom', 'set_tonemap', 'set_material',
+                'tex_new', 'tex_free', 'tex_set_pixel', 'tex_load_bmp', 'tex_procedural', 'bind_texture',
+                'set_ambient_light', 'set_light_dir', 'add_point_light', 'clear_lights',
+                'set_fog', 'set_sky_gradient', 'draw_sky',
+                'cube3d', 'box3d', 'plane3d', 'floor_checker3d', 'sphere3d', 'cylinder3d', 'cone3d',
+                'pyramid3d', 'torus3d', 'terrain3d', 'grid3d', 'line3d', 'triangle3d', 'quad3d',
+                'cube_wire3d', 'axes3d', 'billboard3d', 'particle3d',
+                'mesh_new', 'mesh_clear', 'mesh_add_tri', 'mesh_add_tri_uv', 'mesh_recompute_normals', 'mesh_draw',
+                'dist3d', 'collide_aabb3d', 'collide_sphere3d', 'ray_sphere_hit',
+                'project_x3d', 'project_y3d', 'triangle_count',
+                'present', 'close', 'save_frame',
+                'key_down', 'key_pressed', 'key_released', 'mock_key',
+                'mouse_x', 'mouse_y', 'mouse_dx', 'mouse_dy', 'mouse_wheel', 'mouse_down',
+                'collide_rect', 'collide_point_rect', 'collide_circle',
+                'fps', 'delta', 'time_elapsed', 'frame_count', 'width', 'height'
+              ]
+            },
             'crypto.': { label: 'Lityx crypto', items: ['sha256', 'b64_encode', 'b64_decode', 'hex_encode'] },
             'path.': { label: 'Lityx path', items: ['join', 'basename', 'dirname', 'ext'] },
+            'ffi.': {
+              label: 'Lityx C ABI FFI',
+              items: [
+                'load', 'close', 'has',
+                'call_i64_0', 'call_i64_1', 'call_i64_2', 'call_i64_3',
+                'call_f64_0', 'call_f64_1', 'call_f64_2', 'call_f64_3',
+                'call_str_0', 'call_str_1'
+              ]
+            },
           };
           for (const [prefix, cfg] of Object.entries(moduleCompletions)) {
             if (linePrefix.endsWith(prefix)) {

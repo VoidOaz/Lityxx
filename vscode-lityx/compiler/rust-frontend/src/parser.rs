@@ -224,7 +224,11 @@ impl Parser {
         while !self.check(&TokenKind::Eof) {
             match &self.peek().kind {
                 TokenKind::Enum => enums.push(self.parse_enum()?),
-                TokenKind::Fn => functions.push(self.parse_function()?),
+                TokenKind::Export => {
+                    self.advance();
+                    functions.push(self.parse_function(true)?);
+                }
+                TokenKind::Fn => functions.push(self.parse_function(false)?),
                 TokenKind::Class => classes.push(self.parse_class()?),
                 _ => top_stmts.push(self.parse_stmt()?),
             }
@@ -264,7 +268,7 @@ impl Parser {
         })
     }
 
-    fn parse_function(&mut self) -> Result<FnDecl, LxError> {
+    fn parse_function(&mut self, exported: bool) -> Result<FnDecl, LxError> {
         let span = self.expect(TokenKind::Fn, "'fn'")?.span;
         let (name, _) = self.expect_ident("function name")?;
         self.expect(TokenKind::LParen, "'('")?;
@@ -299,6 +303,7 @@ impl Parser {
             params,
             ret_ty,
             body,
+            exported,
             span,
         })
     }
@@ -311,7 +316,7 @@ impl Parser {
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             if self.check(&TokenKind::Fn) {
-                methods.push(self.parse_function()?);
+                methods.push(self.parse_function(false)?);
             } else {
                 let fspan = self.peek().span;
                 let ty = self.parse_type()?;

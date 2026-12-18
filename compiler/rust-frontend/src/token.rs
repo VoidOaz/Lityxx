@@ -103,6 +103,7 @@ pub enum TokenKind {
     // Keywords
     Package,
     Import,
+    Export,
     Fn,
     Class,
     Enum,

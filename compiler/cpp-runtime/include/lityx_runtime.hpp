@@ -225,7 +225,7 @@ uint8_t lx_http_serve_once(int64_t port, int64_t status, const LxString* body, c
 LxString* lx_http_url_encode(const LxString* s);
 LxString* lx_http_url_decode(const LxString* s);
 
-// Standard library: ligame (2D Game Engine — Win32 GDI native window + cross-platform framebuffer)
+// Standard library: ligame (2D & 3D Game Engine — Win32 GDI native window + cross-platform framebuffer)
 uint8_t lx_ligame_init(const LxString* title, int64_t width, int64_t height);
 void lx_ligame_set_headless(uint8_t headless);
 void lx_ligame_set_title(const LxString* title);
@@ -235,29 +235,146 @@ uint8_t lx_ligame_is_open(void);
 void lx_ligame_clear(int64_t r, int64_t g, int64_t b);
 void lx_ligame_pixel(int64_t x, int64_t y, int64_t r, int64_t g, int64_t b);
 void lx_ligame_rect(int64_t x, int64_t y, int64_t w, int64_t h, int64_t r, int64_t g, int64_t b);
+void lx_ligame_rect_alpha(int64_t x, int64_t y, int64_t w, int64_t h, int64_t r, int64_t g, int64_t b, int64_t a);
 void lx_ligame_rect_outline(int64_t x, int64_t y, int64_t w, int64_t h, int64_t r, int64_t g, int64_t b);
+void lx_ligame_rounded_rect(int64_t x, int64_t y, int64_t w, int64_t h, int64_t radius, int64_t r, int64_t g, int64_t b);
+void lx_ligame_gradient_rect(int64_t x, int64_t y, int64_t w, int64_t h,
+                             int64_t r1, int64_t g1, int64_t b1,
+                             int64_t r2, int64_t g2, int64_t b2, uint8_t vertical);
 void lx_ligame_circle(int64_t cx, int64_t cy, int64_t radius, int64_t r, int64_t g, int64_t b);
+void lx_ligame_circle_outline(int64_t cx, int64_t cy, int64_t radius, int64_t r, int64_t g, int64_t b);
+void lx_ligame_ellipse(int64_t cx, int64_t cy, int64_t rx, int64_t ry, int64_t r, int64_t g, int64_t b);
+void lx_ligame_triangle(int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t x3, int64_t y3,
+                        int64_t r, int64_t g, int64_t b);
 void lx_ligame_line(int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t r, int64_t g, int64_t b);
+void lx_ligame_line_thick(int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t thickness,
+                          int64_t r, int64_t g, int64_t b);
+void lx_ligame_bar(int64_t x, int64_t y, int64_t w, int64_t h, double ratio,
+                   int64_t fgr, int64_t fgg, int64_t fgb,
+                   int64_t bgr, int64_t bgg, int64_t bgb);
+void lx_ligame_panel(int64_t x, int64_t y, int64_t w, int64_t h,
+                     int64_t bgr, int64_t bgg, int64_t bgb,
+                     int64_t br, int64_t bg, int64_t bb, int64_t alpha);
 void lx_ligame_text(int64_t x, int64_t y, const LxString* msg, int64_t r, int64_t g, int64_t b);
 void lx_ligame_text_scaled(int64_t x, int64_t y, const LxString* msg, int64_t scale, int64_t r, int64_t g, int64_t b);
+void lx_ligame_text_center(int64_t cx, int64_t y, const LxString* msg, int64_t scale, int64_t r, int64_t g, int64_t b);
+
+// LiGame 3D pipeline & lighting
 void lx_ligame_begin_3d(void);
 void lx_ligame_set_camera3d(double x, double y, double z, double yaw, double pitch, double fov);
+void lx_ligame_set_camera3d_roll(double x, double y, double z, double yaw, double pitch, double roll, double fov);
+void lx_ligame_look_at3d(double tx, double ty, double tz);
+void lx_ligame_camera_move(double forward, double right, double up);
+void lx_ligame_camera_rotate(double dyaw, double dpitch);
+double lx_ligame_camera_x(void);
+double lx_ligame_camera_y(void);
+double lx_ligame_camera_z(void);
+double lx_ligame_camera_yaw(void);
+double lx_ligame_camera_pitch(void);
+void lx_ligame_set_fov(double fov);
+void lx_ligame_set_clip_planes(double near_z, double far_z);
+void lx_ligame_set_backface_cull(uint8_t enabled);
+void lx_ligame_set_wireframe(uint8_t enabled);
+void lx_ligame_set_ambient_light(double intensity, int64_t r, int64_t g, int64_t b);
+void lx_ligame_set_light_dir(double dx, double dy, double dz, int64_t r, int64_t g, int64_t b, double intensity);
+void lx_ligame_add_point_light(double x, double y, double z, double radius, int64_t r, int64_t g, int64_t b, double intensity);
+void lx_ligame_clear_lights(void);
+void lx_ligame_set_fog(uint8_t enabled, double start_dist, double end_dist, int64_t r, int64_t g, int64_t b);
+void lx_ligame_set_sky_gradient(int64_t top_r, int64_t top_g, int64_t top_b, int64_t bot_r, int64_t bot_g, int64_t bot_b);
+void lx_ligame_draw_sky(void);
+
+// LiGame 3D primitives & meshes
 void lx_ligame_cube3d(double x, double y, double z, double size, double rx, double ry, double rz, int64_t r, int64_t g, int64_t b);
+void lx_ligame_box3d(double x, double y, double z, double w, double h, double d, double rx, double ry, double rz, int64_t r, int64_t g, int64_t b);
 void lx_ligame_plane3d(double x, double y, double z, double width, double depth, int64_t r, int64_t g, int64_t b);
+void lx_ligame_floor_checker3d(double x, double y, double z, double size, int64_t tiles,
+                               int64_t r1, int64_t g1, int64_t b1, int64_t r2, int64_t g2, int64_t b2);
 void lx_ligame_sphere3d(double x, double y, double z, double radius, int64_t segments, int64_t r, int64_t g, int64_t b);
+void lx_ligame_cylinder3d(double x, double y, double z, double radius, double height, int64_t segments, int64_t r, int64_t g, int64_t b);
+void lx_ligame_cone3d(double x, double y, double z, double radius, double height, int64_t segments, int64_t r, int64_t g, int64_t b);
+void lx_ligame_pyramid3d(double x, double y, double z, double base_size, double height, double rot_y, int64_t r, int64_t g, int64_t b);
+void lx_ligame_torus3d(double x, double y, double z, double major_r, double minor_r, int64_t seg_u, int64_t seg_v,
+                       double rx, double ry, double rz, int64_t r, int64_t g, int64_t b);
+void lx_ligame_terrain3d(double x, double y, double z, double width, double depth, int64_t segs,
+                         double height_scale, int64_t r, int64_t g, int64_t b);
+void lx_ligame_grid3d(double x, double y, double z, double size, int64_t divisions, int64_t r, int64_t g, int64_t b);
+void lx_ligame_line3d(double x1, double y1, double z1, double x2, double y2, double z2, int64_t r, int64_t g, int64_t b);
+void lx_ligame_triangle3d(double x1, double y1, double z1, double x2, double y2, double z2, double x3, double y3, double z3,
+                          int64_t r, int64_t g, int64_t b);
+void lx_ligame_quad3d(double x1, double y1, double z1, double x2, double y2, double z2,
+                      double x3, double y3, double z3, double x4, double y4, double z4,
+                      int64_t r, int64_t g, int64_t b);
+void lx_ligame_cube_wire3d(double x, double y, double z, double size, double rx, double ry, double rz, int64_t r, int64_t g, int64_t b);
+void lx_ligame_axes3d(double x, double y, double z, double length);
+void lx_ligame_billboard3d(double x, double y, double z, double size, int64_t r, int64_t g, int64_t b);
+void lx_ligame_particle3d(double x, double y, double z, double size, int64_t r, int64_t g, int64_t b);
+
+int64_t lx_ligame_mesh_new(void);
+void lx_ligame_mesh_clear(int64_t id);
+void lx_ligame_mesh_add_tri(int64_t id,
+                            double x1, double y1, double z1,
+                            double x2, double y2, double z2,
+                            double x3, double y3, double z3,
+                            int64_t r, int64_t g, int64_t b);
+void lx_ligame_mesh_draw(int64_t id, double tx, double ty, double tz,
+                         double rx, double ry, double rz, double sx, double sy, double sz);
+
+// LiGame 3D math, collision, raycast & projection
+double lx_ligame_dist3d(double x1, double y1, double z1, double x2, double y2, double z2);
+uint8_t lx_ligame_collide_aabb3d(double x1, double y1, double z1, double w1, double h1, double d1,
+                                 double x2, double y2, double z2, double w2, double h2, double d2);
+uint8_t lx_ligame_collide_sphere3d(double x1, double y1, double z1, double r1,
+                                   double x2, double y2, double z2, double r2);
+double lx_ligame_ray_sphere_hit(double ox, double oy, double oz, double dx, double dy, double dz,
+                                double cx, double cy, double cz, double r);
+int64_t lx_ligame_project_x3d(double x, double y, double z);
+int64_t lx_ligame_project_y3d(double x, double y, double z);
+int64_t lx_ligame_triangle_count(void);
+
+// LiGame 3D Ultra: Textures, Materials, Shadows, Bloom, Tone Mapping & Anti-Aliasing
+void lx_ligame_end_3d(void);
+void lx_ligame_set_aa(int64_t mode);
+void lx_ligame_set_shadows(uint8_t enabled);
+void lx_ligame_set_shadow_res(int64_t res);
+void lx_ligame_set_bloom(uint8_t enabled, double threshold, double intensity);
+void lx_ligame_set_tonemap(uint8_t enabled);
+void lx_ligame_set_material(double roughness, double metallic, double emissive);
+int64_t lx_ligame_tex_new(int64_t width, int64_t height);
+void lx_ligame_tex_free(int64_t id);
+void lx_ligame_tex_set_pixel(int64_t id, int64_t x, int64_t y, int64_t r, int64_t g, int64_t b, int64_t a);
+int64_t lx_ligame_tex_load_bmp(const LxString* path);
+int64_t lx_ligame_tex_procedural(int64_t kind, int64_t size,
+                                 int64_t r1, int64_t g1, int64_t b1,
+                                 int64_t r2, int64_t g2, int64_t b2);
+void lx_ligame_bind_texture(int64_t id);
+void lx_ligame_mesh_add_tri_uv(int64_t id,
+                               double x1, double y1, double z1, double u1, double v1,
+                               double x2, double y2, double z2, double u2, double v2,
+                               double x3, double y3, double z3, double u3, double v3,
+                               int64_t r, int64_t g, int64_t b);
+void lx_ligame_mesh_recompute_normals(int64_t id);
+
+// LiGame lifecycle, input & frame stats
 void lx_ligame_present(void);
 void lx_ligame_close(void);
 uint8_t lx_ligame_save_frame(const LxString* path);
 uint8_t lx_ligame_key_down(const LxString* key);
+uint8_t lx_ligame_key_pressed(const LxString* key);
+uint8_t lx_ligame_key_released(const LxString* key);
 void lx_ligame_mock_key(const LxString* key, uint8_t down);
 int64_t lx_ligame_mouse_x(void);
 int64_t lx_ligame_mouse_y(void);
+int64_t lx_ligame_mouse_dx(void);
+int64_t lx_ligame_mouse_dy(void);
+int64_t lx_ligame_mouse_wheel(void);
 uint8_t lx_ligame_mouse_down(const LxString* btn);
 uint8_t lx_ligame_collide_rect(int64_t x1, int64_t y1, int64_t w1, int64_t h1,
                                int64_t x2, int64_t y2, int64_t w2, int64_t h2);
+uint8_t lx_ligame_collide_point_rect(int64_t px, int64_t py, int64_t x, int64_t y, int64_t w, int64_t h);
 uint8_t lx_ligame_collide_circle(double x1, double y1, double r1, double x2, double y2, double r2);
 double lx_ligame_fps(void);
 double lx_ligame_delta(void);
+double lx_ligame_time_elapsed(void);
 int64_t lx_ligame_frame_count(void);
 int64_t lx_ligame_width(void);
 int64_t lx_ligame_height(void);
@@ -279,6 +396,21 @@ void lx_exit(int64_t code);
 void lx_assert(uint8_t cond, const LxString* msg);
 int64_t lx_gc_live_count(void);
 int64_t lx_gc_bytes(void);
+
+// Standard library: ffi (Foreign Function Interface — load C/C++/Rust/C# shared libraries)
+int64_t lx_ffi_load(const LxString* path);
+uint8_t lx_ffi_close(int64_t handle);
+uint8_t lx_ffi_has(int64_t handle, const LxString* symbol);
+int64_t lx_ffi_call_i64_0(int64_t handle, const LxString* symbol);
+int64_t lx_ffi_call_i64_1(int64_t handle, const LxString* symbol, int64_t a);
+int64_t lx_ffi_call_i64_2(int64_t handle, const LxString* symbol, int64_t a, int64_t b);
+int64_t lx_ffi_call_i64_3(int64_t handle, const LxString* symbol, int64_t a, int64_t b, int64_t c);
+double lx_ffi_call_f64_0(int64_t handle, const LxString* symbol);
+double lx_ffi_call_f64_1(int64_t handle, const LxString* symbol, double a);
+double lx_ffi_call_f64_2(int64_t handle, const LxString* symbol, double a, double b);
+double lx_ffi_call_f64_3(int64_t handle, const LxString* symbol, double a, double b, double c);
+LxString* lx_ffi_call_str_0(int64_t handle, const LxString* symbol);
+LxString* lx_ffi_call_str_1(int64_t handle, const LxString* symbol, const LxString* a);
 
 #ifdef __cplusplus
 }

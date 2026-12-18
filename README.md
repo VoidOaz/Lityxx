@@ -1,23 +1,8 @@
-#!/usr/bin/env bash
-set -euo pipefail
+# Lityx Programming Language
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CPP_DIR="$ROOT_DIR/compiler/cpp-runtime"
-RUST_DIR="$ROOT_DIR/compiler/rust-frontend"
-OUT_BIN_DIR="$ROOT_DIR/vscode-lityx/bin"
+Lityx is a standalone programming language with its own English-keyword syntax, lexer, parser, semantic analyzer, Mark-and-Sweep GC runtime, native C++ Fast-VM (`lx-fast`), and Rust + LLVM native compiler backend (`lx-native`).
 
-echo "[Lityx] Building C++ Mark-and-Sweep GC & Runtime..."
-mkdir -p "$CPP_DIR/build"
-g++ -std=c++17 -O2 -Wall -Wextra -I"$CPP_DIR/include" -c "$CPP_DIR/src/lityx_gc.cpp" -o "$CPP_DIR/build/lityx_gc.o"
-g++ -std=c++17 -O2 -Wall -Wextra -I"$CPP_DIR/include" -c "$CPP_DIR/src/lityx_runtime.cpp" -o "$CPP_DIR/build/lityx_runtime.o"
-g++ -std=c++17 -O2 -Wall -Wextra -I"$CPP_DIR/include" -c "$CPP_DIR/src/lityx_stdlib.cpp" -o "$CPP_DIR/build/lityx_stdlib.o"
-ar rcs "$CPP_DIR/build/liblityx_rt.a" "$CPP_DIR/build/lityx_gc.o" "$CPP_DIR/build/lityx_runtime.o" "$CPP_DIR/build/lityx_stdlib.o"
-
-echo "[Lityx] Building Rust Compiler Frontend (Lexer + Parser + Sema + LLVM IR)..."
-cargo build --release --manifest-path "$RUST_DIR/Cargo.toml"
-
-mkdir -p "$OUT_BIN_DIR" "$ROOT_DIR/vscode-lityx/lib"
-cp "$RUST_DIR/target/release/lx" "$OUT_BIN_DIR/lx-native"
-cp "$CPP_DIR/build/liblityx_rt.a" "$ROOT_DIR/vscode-lityx/lib/liblityx_rt.a"
-
-echo "[Lityx] Toolchain build complete: $OUT_BIN_DIR/lx-native"
+- **LiGame 2D & 3D Engine**: See [`docs/LIGAME_3D.md`](docs/LIGAME_3D.md) and [`examples/src/main/game_3d_showcase.lx`](examples/src/main/game_3d_showcase.lx).
+- **VS Code Extension**: Located in [`vscode-lityx/`](vscode-lityx/).
+- **Compiler & Runtime**: Located in [`compiler/`](compiler/) (mirrored to `vscode-lityx/compiler/`).
+- **Rebuild Windows `lx-native.exe`**: Run `scripts\rebuild-embedded-compiler.ps1` on Windows with Rust (`cargo`) and C++ (`clang++`/`g++`).

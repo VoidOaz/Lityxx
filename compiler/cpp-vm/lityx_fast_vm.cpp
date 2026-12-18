@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -65,6 +66,7 @@
 #endif
 #else
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -139,83 +141,845 @@ static int edit_distance(const std::string& a, const std::string& b) {
   return dp[a.size()][b.size()];
 }
 
+struct LxfVec3 { double x, y, z; };
+struct LxfScreenPt { double x, y, z, inv_z; };
+
+struct LxfTexture {
+  int width = 0, height = 0;
+  std::vector<uint8_t> rgba;
+  bool alive = false;
+};
+
+struct LxfFrameTri {
+  LxfVec3 p[3];
+  LxfVec3 n[3];
+  double u[3], v[3];
+  double r, g, b;
+  int64_t tex_id;
+  double roughness, metallic, emissive;
+  bool allow_cull, unlit, cast_shadow;
+};
+
+struct LxfFrameLine {
+  LxfVec3 p0, p1;
+  double r, g, b;
+};
+
 struct FastGameFB {
   int width = 640, height = 480;
-  std::string title = "Lityx 2D";
+  int render_w = 640, render_h = 480;
+  std::string title = "Lityx Game";
   std::vector<uint8_t> rgb;
+  std::vector<float> hdr_rgb;
+  std::vector<float> inv_depth;
+  std::vector<float> bloom_a;
+  std::vector<float> bloom_b;
+  std::vector<float> shadow_map;
+  std::vector<uint8_t> aa_tmp;
+  double camera_x = 0.0, camera_y = 1.8, camera_z = 6.0;
+  double camera_yaw = 0.0, camera_pitch = 0.0, camera_roll = 0.0;
+  double camera_fov = 70.0;
+  double near_clip = 0.1, far_clip = 250.0;
+  bool backface_cull = true, wireframe = false;
+  // LiGame 3D Ultra state
+  bool in_3d_pass = false;
+  bool sky_drawn_in_pass = false;
+  int aa_mode = 1; // 0=off, 1=FXAA, 2=2x SSAA
+  bool shadows_enabled = true;
+  int shadow_res = 512;
+  bool bloom_enabled = true;
+  double bloom_threshold = 0.88;
+  double bloom_intensity = 0.42;
+  bool tonemap_enabled = true;
+  int64_t bound_tex = 0;
+  double mat_roughness = 0.55;
+  double mat_metallic = 0.08;
+  double mat_emissive = 0.0;
+  std::vector<LxfTexture> textures;
+  std::vector<LxfFrameTri> frame_tris;
+  std::vector<LxfFrameLine> frame_lines;
+  // Lighting
+  double ambient_intensity = 0.30;
+  double ambient_r = 0.82, ambient_g = 0.90, ambient_b = 1.0;
+  double light_dx = -0.35, light_dy = 0.82, light_dz = 0.44;
+  double light_r = 1.0, light_g = 0.96, light_b = 0.88;
+  double light_intensity = 1.05;
+  struct PointLight {
+    double x, y, z, radius;
+    double r, g, b, intensity;
+  };
+  std::vector<PointLight> point_lights;
+  bool fog_enabled = false;
+  double fog_start = 18.0, fog_end = 55.0;
+  double fog_r = 14.0, fog_g = 18.0, fog_b = 34.0;
+  int64_t sky_top_r = 12, sky_top_g = 18, sky_top_b = 42;
+  int64_t sky_bot_r = 34, sky_bot_g = 52, sky_bot_b = 88;
+  struct MeshTri {
+    double x1, y1, z1, u1, v1;
+    double x2, y2, z2, u2, v2;
+    double x3, y3, z3, u3, v3;
+    LxfVec3 n1, n2, n3;
+    bool has_normals = false;
+    int64_t r, g, b;
+  };
+  std::vector<std::vector<MeshTri>> meshes;
   bool initialized = false, open = false, headless = false, cursor_visible = true;
   int target_fps = 0;
-  int64_t frame_count = 0;
+  int64_t frame_count = 0, tri_count = 0;
   int64_t mouse_x = 0, mouse_y = 0;
-  bool mouse_left = false, mouse_right = false;
+  int64_t prev_mouse_x = 0, prev_mouse_y = 0;
+  int64_t mouse_dx = 0, mouse_dy = 0;
+  int64_t mouse_wheel_accum = 0, mouse_wheel_frame = 0;
+  bool mouse_left = false, mouse_right = false, mouse_middle = false;
   double last_delta = 0.016, current_fps = 60.0;
-  std::chrono::steady_clock::time_point last_tp;
-  std::map<std::string, bool> mock_keys;
+  std::chrono::steady_clock::time_point start_tp, last_tp;
+  std::map<std::string, bool> mock_keys, prev_mock_keys;
+  std::array<bool, 256> key_state{}, prev_key_state{};
+  bool first_mouse_move = true;
 #ifdef _WIN32
   HWND hwnd = nullptr;
   std::vector<uint8_t> bgra;
 #endif
 };
 
+static constexpr double LXF_PI = 3.14159265358979323846;
+static constexpr double LXF_DEG2RAD = LXF_PI / 180.0;
+static constexpr double LXF_RAD2DEG = 180.0 / LXF_PI;
+
+static inline LxfVec3 lxf_add(LxfVec3 a, LxfVec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+static inline LxfVec3 lxf_sub(LxfVec3 a, LxfVec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+static inline LxfVec3 lxf_scale(LxfVec3 a, double s) { return {a.x * s, a.y * s, a.z * s}; }
+static inline LxfVec3 lxf_lerp(LxfVec3 a, LxfVec3 b, double t) {
+  return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
+}
+static inline LxfVec3 lxf_cross(LxfVec3 a, LxfVec3 b) {
+  return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+static inline double lxf_dot(LxfVec3 a, LxfVec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline LxfVec3 lxf_norm(LxfVec3 v) {
+  double n = std::sqrt(lxf_dot(v, v));
+  return n > 1e-12 ? LxfVec3{v.x / n, v.y / n, v.z / n} : LxfVec3{0.0, 1.0, 0.0};
+}
+static inline LxfVec3 lxf_rot(LxfVec3 p, double rx, double ry, double rz) {
+  double x = rx * LXF_DEG2RAD, y = ry * LXF_DEG2RAD, z = rz * LXF_DEG2RAD;
+  double c = std::cos(x), s = std::sin(x);
+  p = {p.x, p.y * c - p.z * s, p.y * s + p.z * c};
+  c = std::cos(y); s = std::sin(y);
+  p = {p.x * c + p.z * s, p.y, -p.x * s + p.z * c};
+  c = std::cos(z); s = std::sin(z);
+  return {p.x * c - p.y * s, p.x * s + p.y * c, p.z};
+}
+static inline float lxf_srgb_to_lin(float c) { c = std::clamp(c, 0.0f, 1.0f); return c * c; }
+static inline float lxf_lin_to_srgb(float c) { return std::clamp(std::sqrt(std::max(0.0f, c)), 0.0f, 1.0f); }
+static inline float lxf_aces(float x) {
+  x = std::max(0.0f, x);
+  return std::clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f, 1.0f);
+}
+static inline double lxf_hash2(int ix, int iy, int seed = 0) {
+  uint32_t h = static_cast<uint32_t>(ix) * 374761393u +
+               static_cast<uint32_t>(iy) * 668265263u +
+               static_cast<uint32_t>(seed) * 2147483647u;
+  h = (h ^ (h >> 13)) * 1274126177u;
+  h = h ^ (h >> 16);
+  return static_cast<double>(h & 0xFFFFFFu) / static_cast<double>(0xFFFFFFu);
+}
+static inline double lxf_smooth_noise(double x, double y, int period = 0, int seed = 0) {
+  int ix = static_cast<int>(std::floor(x)), iy = static_cast<int>(std::floor(y));
+  double fx = x - ix, fy = y - iy;
+  fx = fx * fx * (3.0 - 2.0 * fx); fy = fy * fy * (3.0 - 2.0 * fy);
+  int x0 = ix, x1 = ix + 1, y0 = iy, y1 = iy + 1;
+  if (period > 0) {
+    x0 = ((x0 % period) + period) % period; x1 = ((x1 % period) + period) % period;
+    y0 = ((y0 % period) + period) % period; y1 = ((y1 % period) + period) % period;
+  }
+  double a = lxf_hash2(x0, y0, seed) + (lxf_hash2(x1, y0, seed) - lxf_hash2(x0, y0, seed)) * fx;
+  double b = lxf_hash2(x0, y1, seed) + (lxf_hash2(x1, y1, seed) - lxf_hash2(x0, y1, seed)) * fx;
+  return a + (b - a) * fy;
+}
+static inline double lxf_fbm_tile(double u, double v, int freq, int octs, int seed = 0) {
+  double sum = 0.0, amp = 0.5, norm = 0.0;
+  for (int i = 0; i < octs; ++i) {
+    sum += amp * lxf_smooth_noise(u * freq, v * freq, freq, seed + i * 17);
+    norm += amp; amp *= 0.5; freq *= 2;
+  }
+  return norm > 0.0 ? sum / norm : 0.5;
+}
+static inline void lxf_sample_tex_lin(const FastGameFB& g, int64_t tid, double u, double v,
+                                      float& out_r, float& out_g, float& out_b) {
+  if (tid <= 0 || static_cast<size_t>(tid) >= g.textures.size()) { out_r = out_g = out_b = 1.0f; return; }
+  const auto& tex = g.textures[static_cast<size_t>(tid)];
+  if (!tex.alive || tex.width <= 0 || tex.height <= 0 || tex.rgba.empty()) { out_r = out_g = out_b = 1.0f; return; }
+  double fu = u - std::floor(u), fv = v - std::floor(v);
+  double px = fu * tex.width - 0.5, py = fv * tex.height - 0.5;
+  int x0 = static_cast<int>(std::floor(px)), y0 = static_cast<int>(std::floor(py));
+  float tx = static_cast<float>(px - x0), ty = static_cast<float>(py - y0);
+  auto wrap = [](int i, int n) { int r = i % n; return r < 0 ? r + n : r; };
+  int ix0 = wrap(x0, tex.width), ix1 = wrap(x0 + 1, tex.width);
+  int iy0 = wrap(y0, tex.height), iy1 = wrap(y0 + 1, tex.height);
+  const uint8_t* p00 = &tex.rgba[(static_cast<size_t>(iy0) * tex.width + ix0) * 4];
+  const uint8_t* p10 = &tex.rgba[(static_cast<size_t>(iy0) * tex.width + ix1) * 4];
+  const uint8_t* p01 = &tex.rgba[(static_cast<size_t>(iy1) * tex.width + ix0) * 4];
+  const uint8_t* p11 = &tex.rgba[(static_cast<size_t>(iy1) * tex.width + ix1) * 4];
+  constexpr float inv = 1.0f / 255.0f;
+  float r0 = (p00[0] * (1.0f - tx) + p10[0] * tx) * inv, r1 = (p01[0] * (1.0f - tx) + p11[0] * tx) * inv;
+  float g0 = (p00[1] * (1.0f - tx) + p10[1] * tx) * inv, g1 = (p01[1] * (1.0f - tx) + p11[1] * tx) * inv;
+  float b0 = (p00[2] * (1.0f - tx) + p10[2] * tx) * inv, b1 = (p01[2] * (1.0f - tx) + p11[2] * tx) * inv;
+  out_r = lxf_srgb_to_lin(r0 * (1.0f - ty) + r1 * ty);
+  out_g = lxf_srgb_to_lin(g0 * (1.0f - ty) + g1 * ty);
+  out_b = lxf_srgb_to_lin(b0 * (1.0f - ty) + b1 * ty);
+}
+static inline LxfVec3 lxf_world_to_cam(const FastGameFB& g, LxfVec3 p) {
+  LxfVec3 d{p.x - g.camera_x, p.y - g.camera_y, p.z - g.camera_z};
+  double yaw = g.camera_yaw * LXF_DEG2RAD, pitch = g.camera_pitch * LXF_DEG2RAD;
+  double cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+  double vx = d.x * cy + d.z * sy, vz = -d.x * sy + d.z * cy;
+  double vy = d.y * cp + vz * sp, vz2 = -d.y * sp + vz * cp;
+  if (std::abs(g.camera_roll) > 1e-6) {
+    double roll = g.camera_roll * LXF_DEG2RAD, cr = std::cos(roll), sr = std::sin(roll);
+    return {vx * cr + vy * sr, -vx * sr + vy * cr, -vz2};
+  }
+  return {vx, vy, -vz2};
+}
+static inline void lxf_cam_basis(const FastGameFB& g, LxfVec3& fwd, LxfVec3& right, LxfVec3& up) {
+  double yaw = g.camera_yaw * LXF_DEG2RAD, pitch = g.camera_pitch * LXF_DEG2RAD;
+  double cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+  fwd = {sy * cp, sp, -cy * cp};
+  right = {cy, 0.0, sy};
+  up = lxf_norm(lxf_cross(right, fwd));
+}
+static inline bool lxf_proj_dim(const FastGameFB& g, LxfVec3 p, int vw, int vh, LxfScreenPt& out) {
+  if (p.z < g.near_clip * 0.5) return false;
+  double fov = std::clamp(g.camera_fov, 20.0, 130.0);
+  double focal = (static_cast<double>(vh) * 0.5) / std::tan(fov * 0.5 * LXF_DEG2RAD);
+  double iz = 1.0 / p.z;
+  out.x = static_cast<double>(vw) * 0.5 + (p.x * focal * iz);
+  out.y = static_cast<double>(vh) * 0.5 - (p.y * focal * iz);
+  out.z = p.z; out.inv_z = iz;
+  return std::isfinite(out.x) && std::isfinite(out.y) &&
+         std::abs(out.x) <= 10000000.0 && std::abs(out.y) <= 10000000.0;
+}
+static inline bool lxf_proj(const FastGameFB& g, LxfVec3 p, LxfScreenPt& out) {
+  return lxf_proj_dim(g, p, g.width, g.height, out);
+}
+static inline void lxf_put_hdr_depth_px(FastGameFB& g, int x, int y, float iz, float hr, float hg, float hb) {
+  if (x < 0 || y < 0 || x >= g.render_w || y >= g.render_h) return;
+  size_t idx = static_cast<size_t>(y) * g.render_w + x;
+  if (iz <= g.inv_depth[idx]) return;
+  g.inv_depth[idx] = iz;
+  size_t ci = idx * 3;
+  g.hdr_rgb[ci] = hr; g.hdr_rgb[ci + 1] = hg; g.hdr_rgb[ci + 2] = hb;
+}
+static inline void lxf_draw_line_hdr_depth(FastGameFB& g, const LxfScreenPt& a, const LxfScreenPt& b,
+                                           float hr, float hg, float hb) {
+  double dx = b.x - a.x, dy = b.y - a.y, sf = std::max(std::abs(dx), std::abs(dy));
+  if (sf < 1.0) { lxf_put_hdr_depth_px(g, int(a.x), int(a.y), float(a.inv_z), hr, hg, hb); return; }
+  int steps = std::min<int>(int(std::ceil(sf)), std::max(g.render_w, g.render_h) * 2);
+  double inv_s = 1.0 / double(steps);
+  for (int i = 0; i <= steps; ++i) {
+    double t = i * inv_s;
+    lxf_put_hdr_depth_px(g, int(std::lround(a.x + dx * t)), int(std::lround(a.y + dy * t)),
+                         float(a.inv_z + (b.inv_z - a.inv_z) * t + 2e-4), hr, hg, hb);
+  }
+}
+struct LxfClipVert { LxfVec3 cam, world, normal; double u, v; };
+static inline int lxf_clip_near_full(const LxfClipVert* in_pts, int in_n, double near_z, LxfClipVert* out_pts) {
+  auto lv = [](const LxfClipVert& a, const LxfClipVert& b, double t) -> LxfClipVert {
+    return {lxf_lerp(a.cam, b.cam, t), lxf_lerp(a.world, b.world, t), lxf_lerp(a.normal, b.normal, t),
+            a.u + (b.u - a.u) * t, a.v + (b.v - a.v) * t};
+  };
+  int out_n = 0;
+  for (int i = 0; i < in_n; ++i) {
+    const auto& cur = in_pts[i]; const auto& prv = in_pts[(i + in_n - 1) % in_n];
+    bool ci = cur.cam.z >= near_z, pi = prv.cam.z >= near_z;
+    if (ci) {
+      if (!pi) { double den = cur.cam.z - prv.cam.z; out_pts[out_n++] = lv(prv, cur, std::abs(den) > 1e-9 ? (near_z - prv.cam.z) / den : 0.0); }
+      out_pts[out_n++] = cur;
+    } else if (pi) {
+      double den = cur.cam.z - prv.cam.z; out_pts[out_n++] = lv(prv, cur, std::abs(den) > 1e-9 ? (near_z - prv.cam.z) / den : 0.0);
+    }
+  }
+  return out_n;
+}
+struct LxfShadowFrame {
+  bool active = false;
+  int res = 512;
+  LxfVec3 center{0, 0, 0}, right{1, 0, 0}, up{0, 1, 0}, ldir{0, 1, 0};
+  double half_extent = 28.0, depth_min = -48.0, depth_max = 48.0;
+  void project(LxfVec3 wp, double& sx, double& sy, double& sz) const {
+    LxfVec3 d{wp.x - center.x, wp.y - center.y, wp.z - center.z};
+    sx = (lxf_dot(d, right) / half_extent * 0.5 + 0.5) * res;
+    sy = (lxf_dot(d, up) / half_extent * 0.5 + 0.5) * res;
+    sz = (depth_max - lxf_dot(d, ldir)) / (depth_max - depth_min);
+  }
+  float sample_pcf(const std::vector<float>& smap, LxfVec3 wp, double ndl) const {
+    if (!active || smap.empty()) return 1.0f;
+    double sx, sy, sz; project(wp, sx, sy, sz);
+    int ix = int(std::floor(sx)), iy = int(std::floor(sy));
+    if (ix < 1 || iy < 1 || ix >= res - 1 || iy >= res - 1) return 1.0f;
+    float bias = float(0.0045 + 0.009 * (1.0 - std::clamp(ndl, 0.0, 1.0)));
+    float cur = float(sz) - bias;
+    int lit = 0;
+    for (int dy = -1; dy <= 1; ++dy)
+      for (int dx = -1; dx <= 1; ++dx)
+        if (cur <= smap[(iy + dy) * res + ix + dx]) lit++;
+    return float(lit) / 9.0f;
+  }
+};
+static inline void lxf_raster_shadow_tri(std::vector<float>& smap, const LxfShadowFrame& sf,
+                                         LxfVec3 w0, LxfVec3 w1, LxfVec3 w2) {
+  double x0, y0, z0, x1, y1, z1, x2, y2, z2;
+  sf.project(w0, x0, y0, z0); sf.project(w1, x1, y1, z1); sf.project(w2, x2, y2, z2);
+  double area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+  if (std::abs(area) < 1e-4) return;
+  int minx = std::max(0, int(std::floor(std::min({x0, x1, x2}))));
+  int maxx = std::min(sf.res - 1, int(std::ceil(std::max({x0, x1, x2}))));
+  int miny = std::max(0, int(std::floor(std::min({y0, y1, y2}))));
+  int maxy = std::min(sf.res - 1, int(std::ceil(std::max({y0, y1, y2}))));
+  if (minx > maxx || miny > maxy) return;
+  double ia = 1.0 / area, dx0 = (y1 - y2) * ia, dy0 = (x2 - x1) * ia, dx1 = (y2 - y0) * ia, dy1 = (x0 - x2) * ia;
+  double sx = minx + 0.5, sy = miny + 0.5;
+  double rw0 = ((x1 - sx) * (y2 - sy) - (y1 - sy) * (x2 - sx)) * ia;
+  double rw1 = ((x2 - sx) * (y0 - sy) - (y2 - sy) * (x0 - sx)) * ia;
+  for (int y = miny; y <= maxy; ++y) {
+    double bw0 = rw0, bw1 = rw1; size_t ro = size_t(y) * sf.res;
+    for (int x = minx; x <= maxx; ++x) {
+      double bw2 = 1.0 - bw0 - bw1;
+      if (bw0 >= -1e-5 && bw1 >= -1e-5 && bw2 >= -1e-5) {
+        float dz = float(bw0 * z0 + bw1 * z1 + bw2 * z2);
+        if (dz >= 0.0f && dz < smap[ro + x]) smap[ro + x] = dz;
+      }
+      bw0 += dx0; bw1 += dx1;
+    }
+    rw0 += dy0; rw1 += dy1;
+  }
+}
+static inline void lxf_raster_tri_hdr(FastGameFB& g, const LxfClipVert& v0, const LxfClipVert& v1, const LxfClipVert& v2,
+                                      const LxfScreenPt& a, const LxfScreenPt& b, const LxfScreenPt& c,
+                                      const LxfFrameTri& tri, const LxfShadowFrame& sf) {
+  if (g.wireframe) {
+    float hr = lxf_srgb_to_lin(float(tri.r / 255.0)), hg = lxf_srgb_to_lin(float(tri.g / 255.0)), hb = lxf_srgb_to_lin(float(tri.b / 255.0));
+    lxf_draw_line_hdr_depth(g, a, b, hr, hg, hb);
+    lxf_draw_line_hdr_depth(g, b, c, hr, hg, hb);
+    lxf_draw_line_hdr_depth(g, c, a, hr, hg, hb);
+    g.tri_count++; return;
+  }
+  double area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+  if (std::abs(area) < 1e-6) return;
+  int minx = std::max(0, int(std::floor(std::min({a.x, b.x, c.x}))));
+  int maxx = std::min(g.render_w - 1, int(std::ceil(std::max({a.x, b.x, c.x}))));
+  int miny = std::max(0, int(std::floor(std::min({a.y, b.y, c.y}))));
+  int maxy = std::min(g.render_h - 1, int(std::ceil(std::max({a.y, b.y, c.y}))));
+  if (minx > maxx || miny > maxy) return;
+  double ia = 1.0 / area, dx0 = (b.y - c.y) * ia, dy0 = (c.x - b.x) * ia, dx1 = (c.y - a.y) * ia, dy1 = (a.x - c.x) * ia;
+  double sx = minx + 0.5, sy = miny + 0.5;
+  double rw0 = ((b.x - sx) * (c.y - sy) - (b.y - sy) * (c.x - sx)) * ia;
+  double rw1 = ((c.x - sx) * (a.y - sy) - (c.y - sy) * (a.x - sx)) * ia;
+  double iz0 = a.inv_z, iz1 = b.inv_z, iz2 = c.inv_z;
+  double min_iz = g.far_clip > 0.0 ? (1.0 / g.far_clip) : 0.0;
+  double u0z = v0.u * iz0, u1z = v1.u * iz1, u2z = v2.u * iz2;
+  double v0z = v0.v * iz0, v1z = v1.v * iz1, v2z = v2.v * iz2;
+  double wx0z = v0.world.x * iz0, wx1z = v1.world.x * iz1, wx2z = v2.world.x * iz2;
+  double wy0z = v0.world.y * iz0, wy1z = v1.world.y * iz1, wy2z = v2.world.y * iz2;
+  double wz0z = v0.world.z * iz0, wz1z = v1.world.z * iz1, wz2z = v2.world.z * iz2;
+  double nx0z = v0.normal.x * iz0, nx1z = v1.normal.x * iz1, nx2z = v2.normal.x * iz2;
+  double ny0z = v0.normal.y * iz0, ny1z = v1.normal.y * iz1, ny2z = v2.normal.y * iz2;
+  double nz0z = v0.normal.z * iz0, nz1z = v1.normal.z * iz1, nz2z = v2.normal.z * iz2;
+  float br = lxf_srgb_to_lin(float(tri.r / 255.0)), bg = lxf_srgb_to_lin(float(tri.g / 255.0)), bb = lxf_srgb_to_lin(float(tri.b / 255.0));
+  float flr = lxf_srgb_to_lin(float(g.fog_r / 255.0)), flg = lxf_srgb_to_lin(float(g.fog_g / 255.0)), flb = lxf_srgb_to_lin(float(g.fog_b / 255.0));
+  bool use_fog = g.fog_enabled && (g.fog_end - g.fog_start > 1e-5);
+  double fog_inv = use_fog ? 1.0 / (g.fog_end - g.fog_start) : 0.0;
+  float sar = float(g.ambient_intensity * g.ambient_r), sag = float(g.ambient_intensity * g.ambient_g), sab = float(g.ambient_intensity * g.ambient_b);
+  float gar = sar * 0.38f + 0.02f, gag = sag * 0.34f + 0.02f, gab = sab * 0.30f + 0.03f;
+  LxfVec3 ldir = lxf_norm({g.light_dx, g.light_dy, g.light_dz});
+  float slr = float(g.light_r * g.light_intensity), slg = float(g.light_g * g.light_intensity), slb = float(g.light_b * g.light_intensity);
+  float rough = float(std::clamp(tri.roughness, 0.05, 1.0)), metal = float(std::clamp(tri.metallic, 0.0, 1.0)), emiss = float(std::max(0.0, tri.emissive));
+  float sp_pow = 8.0f + (1.0f - rough) * (1.0f - rough) * 120.0f;
+  float sp_str = (0.14f + 0.72f * (1.0f - rough)) * (0.45f + 0.95f * metal);
+  bool has_tex = (tri.tex_id > 0 && size_t(tri.tex_id) < g.textures.size() && g.textures[size_t(tri.tex_id)].alive);
+
+  for (int y = miny; y <= maxy; ++y) {
+    double w0 = rw0, w1 = rw1; size_t ro = size_t(y) * g.render_w;
+    for (int x = minx; x <= maxx; ++x) {
+      double w2 = 1.0 - w0 - w1;
+      if (w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6) {
+        float iz = float(w0 * iz0 + w1 * iz1 + w2 * iz2);
+        if (iz >= min_iz) {
+          size_t idx = ro + x;
+          if (iz > g.inv_depth[idx]) {
+            g.inv_depth[idx] = iz;
+            double z = 1.0 / double(iz);
+            double u = (w0 * u0z + w1 * u1z + w2 * u2z) * z;
+            double v = (w0 * v0z + w1 * v1z + w2 * v2z) * z;
+            float ar_c = br, ag_c = bg, ab_c = bb, mr = rough;
+            if (has_tex) {
+              float tr, tg, tb; lxf_sample_tex_lin(g, tri.tex_id, u, v, tr, tg, tb);
+              ar_c *= tr; ag_c *= tg; ab_c *= tb;
+            } else if (!tri.unlit) {
+              double lu = u - std::floor(u), lv = v - std::floor(v);
+              double ed = std::min({lu, 1.0 - lu, lv, 1.0 - lv});
+              double bev = ed < 0.045 ? (0.88 + 0.12 * (ed / 0.045)) : 1.0;
+              double grn = 0.94 + 0.11 * std::sin(u * 25.1327 + v * 12.566) * std::cos(v * 31.4159 - u * 6.283);
+              float d = float(bev * grn);
+              ar_c *= d; ag_c *= d; ab_c *= d;
+              mr = std::clamp(rough + float((1.0 - grn) * 0.15), 0.05f, 1.0f);
+            }
+            float out_r, out_g, out_b;
+            if (tri.unlit) {
+              float bst = 1.0f + emiss * 2.2f;
+              out_r = ar_c * bst; out_g = ag_c * bst; out_b = ab_c * bst;
+            } else {
+              LxfVec3 wp{(w0 * wx0z + w1 * wx1z + w2 * wx2z) * z, (w0 * wy0z + w1 * wy1z + w2 * wy2z) * z, (w0 * wz0z + w1 * wz1z + w2 * wz2z) * z};
+              LxfVec3 n = lxf_norm({(w0 * nx0z + w1 * nx1z + w2 * nx2z) * z, (w0 * ny0z + w1 * ny1z + w2 * ny2z) * z, (w0 * nz0z + w1 * nz1z + w2 * nz2z) * z});
+              LxfVec3 vd = lxf_norm({g.camera_x - wp.x, g.camera_y - wp.y, g.camera_z - wp.z});
+              float hemi = float(0.5 + 0.5 * n.y);
+              float ds = 1.0f - 0.58f * metal;
+              out_r = ar_c * (gar + (sar - gar) * hemi) * ds;
+              out_g = ag_c * (gag + (sag - gag) * hemi) * ds;
+              out_b = ab_c * (gab + (sab - gab) * hemi) * ds;
+              double ndl = std::max(0.0, lxf_dot(n, ldir));
+              if (ndl > 0.0) {
+                float sh = sf.sample_pcf(g.shadow_map, wp, ndl);
+                float df = float(ndl) * sh * ds;
+                out_r += ar_c * df * slr; out_g += ag_c * df * slg; out_b += ab_c * df * slb;
+                LxfVec3 hv = lxf_norm(lxf_add(ldir, vd));
+                float sp = std::pow(float(std::max(0.0, lxf_dot(n, hv))), sp_pow * (1.0f - 0.25f * mr)) * sp_str * sh;
+                out_r += sp * ((1.0f - metal) + metal * ar_c) * slr;
+                out_g += sp * ((1.0f - metal) + metal * ag_c) * slg;
+                out_b += sp * ((1.0f - metal) + metal * ab_c) * slb;
+              }
+              for (const auto& pl : g.point_lights) {
+                if (pl.radius <= 0.001) continue;
+                LxfVec3 tol{pl.x - wp.x, pl.y - wp.y, pl.z - wp.z};
+                double d2 = lxf_dot(tol, tol);
+                if (d2 >= pl.radius * pl.radius) continue;
+                double dist = std::sqrt(d2);
+                float att = float(1.0 - dist / pl.radius); att = att * att * float(pl.intensity);
+                LxfVec3 l = dist > 1e-6 ? lxf_scale(tol, 1.0 / dist) : LxfVec3{0, 1, 0};
+                float pndl = float(std::max(0.0, lxf_dot(n, l)));
+                float pc = (0.12f + 0.88f * pndl) * att * ds;
+                out_r += ar_c * pc * float(pl.r); out_g += ag_c * pc * float(pl.g); out_b += ab_c * pc * float(pl.b);
+                if (pndl > 0.0f) {
+                  LxfVec3 phv = lxf_norm(lxf_add(l, vd));
+                  float psp = std::pow(float(std::max(0.0, lxf_dot(n, phv))), 28.0f) * att * sp_str * 0.6f;
+                  out_r += psp * float(pl.r); out_g += psp * float(pl.g); out_b += psp * float(pl.b);
+                }
+              }
+              float ndv = float(std::max(0.0, lxf_dot(n, vd)));
+              float fres = std::pow(1.0f - ndv, 3.0f) * (0.12f + 0.25f * metal + 0.14f * (1.0f - rough));
+              out_r += fres * sar * 0.85f; out_g += fres * sag * 0.95f; out_b += fres * sab * 1.15f;
+              if (emiss > 0.001f) { float eb = emiss * 2.4f; out_r += ar_c * eb; out_g += ag_c * eb; out_b += ab_c * eb; }
+            }
+            if (use_fog) {
+              float f = float(std::clamp((z - g.fog_start) * fog_inv, 0.0, 1.0));
+              f = f * f * (3.0f - 2.0f * f);
+              out_r += (flr - out_r) * f; out_g += (flg - out_g) * f; out_b += (flb - out_b) * f;
+            }
+            size_t ci = idx * 3;
+            g.hdr_rgb[ci] = out_r; g.hdr_rgb[ci + 1] = out_g; g.hdr_rgb[ci + 2] = out_b;
+          }
+        }
+      }
+      w0 += dx0; w1 += dx1;
+    }
+    rw0 += dy0; rw1 += dy1;
+  }
+  g.tri_count++;
+}
+static inline void lxf_apply_bloom(FastGameFB& g) {
+  if (!g.bloom_enabled || g.bloom_intensity <= 0.001) return;
+  int rw = g.render_w, rh = g.render_h, bw = std::max(1, rw / 4), bh = std::max(1, rh / 4);
+  size_t bpx = size_t(bw) * bh;
+  if (g.bloom_a.size() != bpx * 3) g.bloom_a.assign(bpx * 3, 0.0f);
+  if (g.bloom_b.size() != bpx * 3) g.bloom_b.assign(bpx * 3, 0.0f);
+  float thr = float(std::max(0.05, g.bloom_threshold)), knee = thr * 0.45f;
+  for (int y = 0; y < bh; ++y) {
+    int sy0 = y * 4, sy1 = std::min(rh, sy0 + 4);
+    for (int x = 0; x < bw; ++x) {
+      int sx0 = x * 4, sx1 = std::min(rw, sx0 + 4), cnt = 0;
+      float sr = 0, sg = 0, sb = 0;
+      for (int sy = sy0; sy < sy1; sy += 2) {
+        size_t ro = size_t(sy) * rw * 3;
+        for (int sx = sx0; sx < sx1; sx += 2) { size_t ci = ro + sx * 3; sr += g.hdr_rgb[ci]; sg += g.hdr_rgb[ci + 1]; sb += g.hdr_rgb[ci + 2]; cnt++; }
+      }
+      if (cnt > 0) { float iv = 1.0f / cnt; sr *= iv; sg *= iv; sb *= iv; }
+      float lum = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb, wt = 0.0f;
+      if (lum > thr + knee) wt = (lum - thr) / std::max(lum, 1e-4f);
+      else if (lum > thr - knee) { float d = lum - (thr - knee); wt = (d * d) / std::max(4.0f * knee, 1e-4f) / std::max(lum, 1e-4f); }
+      wt = std::min(wt, 1.5f);
+      size_t bi = (size_t(y) * bw + x) * 3;
+      g.bloom_a[bi] = sr * wt; g.bloom_a[bi + 1] = sg * wt; g.bloom_a[bi + 2] = sb * wt;
+    }
+  }
+  constexpr float kW[4] = {0.266f, 0.215f, 0.114f, 0.038f};
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int y = 0; y < bh; ++y) {
+      size_t row = size_t(y) * bw;
+      for (int x = 0; x < bw; ++x) {
+        size_t ci = (row + x) * 3;
+        float ar = g.bloom_a[ci] * kW[0], ag = g.bloom_a[ci + 1] * kW[0], ab = g.bloom_a[ci + 2] * kW[0];
+        for (int k = 1; k <= 3; ++k) {
+          size_t i0 = (row + std::max(0, x - k)) * 3, i1 = (row + std::min(bw - 1, x + k)) * 3;
+          ar += (g.bloom_a[i0] + g.bloom_a[i1]) * kW[k]; ag += (g.bloom_a[i0 + 1] + g.bloom_a[i1 + 1]) * kW[k]; ab += (g.bloom_a[i0 + 2] + g.bloom_a[i1 + 2]) * kW[k];
+        }
+        g.bloom_b[ci] = ar; g.bloom_b[ci + 1] = ag; g.bloom_b[ci + 2] = ab;
+      }
+    }
+    for (int y = 0; y < bh; ++y) {
+      size_t row = size_t(y) * bw;
+      for (int x = 0; x < bw; ++x) {
+        size_t ci = (row + x) * 3;
+        float ar = g.bloom_b[ci] * kW[0], ag = g.bloom_b[ci + 1] * kW[0], ab = g.bloom_b[ci + 2] * kW[0];
+        for (int k = 1; k <= 3; ++k) {
+          size_t i0 = (size_t(std::max(0, y - k)) * bw + x) * 3, i1 = (size_t(std::min(bh - 1, y + k)) * bw + x) * 3;
+          ar += (g.bloom_b[i0] + g.bloom_b[i1]) * kW[k]; ag += (g.bloom_b[i0 + 1] + g.bloom_b[i1 + 1]) * kW[k]; ab += (g.bloom_b[i0 + 2] + g.bloom_b[i1 + 2]) * kW[k];
+        }
+        g.bloom_a[ci] = ar; g.bloom_a[ci + 1] = ag; g.bloom_a[ci + 2] = ab;
+      }
+    }
+  }
+  float inten = float(g.bloom_intensity), sx_s = float(bw) / rw, sy_s = float(bh) / rh;
+  for (int y = 0; y < rh; ++y) {
+    float fy = std::clamp((y + 0.5f) * sy_s - 0.5f, 0.0f, float(bh - 1));
+    int y0 = int(fy), y1 = std::min(bh - 1, y0 + 1); float ty = fy - y0;
+    size_t dr = size_t(y) * rw * 3, br0 = size_t(y0) * bw * 3, br1 = size_t(y1) * bw * 3;
+    for (int x = 0; x < rw; ++x) {
+      float fx = std::clamp((x + 0.5f) * sx_s - 0.5f, 0.0f, float(bw - 1));
+      int x0 = int(fx), x1 = std::min(bw - 1, x0 + 1); float tx = fx - x0;
+      size_t i00 = br0 + x0 * 3, i10 = br0 + x1 * 3, i01 = br1 + x0 * 3, i11 = br1 + x1 * 3, di = dr + x * 3;
+      for (int c = 0; c < 3; ++c) {
+        float v0 = g.bloom_a[i00 + c] + (g.bloom_a[i10 + c] - g.bloom_a[i00 + c]) * tx;
+        float v1 = g.bloom_a[i01 + c] + (g.bloom_a[i11 + c] - g.bloom_a[i01 + c]) * tx;
+        g.hdr_rgb[di + c] += (v0 + (v1 - v0) * ty) * inten;
+      }
+    }
+  }
+}
+static inline void lxf_apply_fxaa(FastGameFB& g) {
+  int w = g.width, h = g.height;
+  if (w < 4 || h < 4) return;
+  size_t sz = size_t(w) * h * 3;
+  if (g.aa_tmp.size() != sz) g.aa_tmp.resize(sz);
+  std::memcpy(g.aa_tmp.data(), g.rgb.data(), sz);
+  auto lum = [&](int x, int y) { size_t i = (size_t(y) * w + x) * 3; return 0.299f * g.aa_tmp[i] + 0.587f * g.aa_tmp[i + 1] + 0.114f * g.aa_tmp[i + 2]; };
+  for (int y = 1; y < h - 1; ++y) {
+    for (int x = 1; x < w - 1; ++x) {
+      float lM = lum(x, y), lN = lum(x, y - 1), lS = lum(x, y + 1), lW = lum(x - 1, y), lE = lum(x + 1, y);
+      float lMin = std::min({lM, lN, lS, lW, lE}), lMax = std::max({lM, lN, lS, lW, lE}), rng = lMax - lMin;
+      if (rng < std::max(10.0f, lMax * 0.08f)) continue;
+      float lNW = lum(x - 1, y - 1), lNE = lum(x + 1, y - 1), lSW = lum(x - 1, y + 1), lSE = lum(x + 1, y + 1);
+      float eH = std::abs(-2 * lW + lNW + lSW) + 2 * std::abs(-2 * lM + lN + lS) + std::abs(-2 * lE + lNE + lSE);
+      float eV = std::abs(-2 * lN + lNW + lNE) + 2 * std::abs(-2 * lM + lW + lE) + std::abs(-2 * lS + lSW + lSE);
+      bool horz = eH >= eV;
+      float sp = std::clamp(std::abs((lN + lS + lW + lE) * 0.25f - lM) / std::max(rng, 1.0f), 0.0f, 1.0f);
+      float bl = sp * sp * (3.0f - 2.0f * sp) * 0.65f, inv = 1.0f - bl;
+      bool pick0 = horz ? (std::abs(lN - lM) >= std::abs(lS - lM)) : (std::abs(lW - lM) >= std::abs(lE - lM));
+      int px = horz ? x : (pick0 ? x - 1 : x + 1), py = horz ? (pick0 ? y - 1 : y + 1) : y;
+      size_t iM = (size_t(y) * w + x) * 3, iP = (size_t(py) * w + px) * 3;
+      for (int c = 0; c < 3; ++c) g.rgb[iM + c] = uint8_t(std::clamp(g.aa_tmp[iM + c] * inv + g.aa_tmp[iP + c] * bl, 0.0f, 255.0f));
+    }
+  }
+}
+static inline void lxf_flush_3d(FastGameFB& g) {
+  if (!g.initialized || !g.in_3d_pass) return;
+  g.in_3d_pass = false;
+  int ss = (g.aa_mode == 2) ? 2 : 1;
+  g.render_w = g.width * ss; g.render_h = g.height * ss;
+  size_t rpx = size_t(g.render_w) * g.render_h;
+  if (g.hdr_rgb.size() != rpx * 3) g.hdr_rgb.resize(rpx * 3);
+  if (g.inv_depth.size() != rpx) g.inv_depth.resize(rpx);
+  std::fill(g.inv_depth.begin(), g.inv_depth.end(), 0.0f);
+  for (int y = 0; y < g.height; ++y) {
+    for (int x = 0; x < g.width; ++x) {
+      size_t si = (size_t(y) * g.width + x) * 3;
+      float lr = lxf_srgb_to_lin(g.rgb[si] / 255.0f), lg = lxf_srgb_to_lin(g.rgb[si + 1] / 255.0f), lb = lxf_srgb_to_lin(g.rgb[si + 2] / 255.0f);
+      if (ss == 1) { g.hdr_rgb[si] = lr; g.hdr_rgb[si + 1] = lg; g.hdr_rgb[si + 2] = lb; }
+      else {
+        for (int sy = 0; sy < ss; ++sy) for (int sx = 0; sx < ss; ++sx) {
+          size_t di = (size_t(y * ss + sy) * g.render_w + x * ss + sx) * 3;
+          g.hdr_rgb[di] = lr; g.hdr_rgb[di + 1] = lg; g.hdr_rgb[di + 2] = lb;
+        }
+      }
+    }
+  }
+  if (g.sky_drawn_in_pass && g.light_intensity > 0.05) {
+    LxfVec3 ldir = lxf_norm({g.light_dx, g.light_dy, g.light_dz});
+    LxfVec3 sc = lxf_world_to_cam(g, {g.camera_x + ldir.x * 120, g.camera_y + ldir.y * 120, g.camera_z + ldir.z * 120});
+    LxfScreenPt sp{};
+    if (sc.z > 1.0 && lxf_proj_dim(g, sc, g.render_w, g.render_h, sp)) {
+      float rad = float(g.render_h) * 0.16f, ir2 = 1.0f / (rad * rad);
+      for (int y = std::max(0, int(sp.y - rad)); y <= std::min(g.render_h - 1, int(sp.y + rad)); ++y)
+        for (int x = std::max(0, int(sp.x - rad)); x <= std::min(g.render_w - 1, int(sp.x + rad)); ++x) {
+          float dx = float(x - sp.x), dy = float(y - sp.y), d2 = (dx * dx + dy * dy) * ir2;
+          if (d2 >= 1.0f) continue;
+          float add = std::pow(1.0f - d2, 4.0f) * 0.85f + (d2 < 0.022f ? (1.0f - d2 / 0.022f) * 2.4f : 0.0f);
+          size_t di = (size_t(y) * g.render_w + x) * 3;
+          g.hdr_rgb[di] += add * float(g.light_r); g.hdr_rgb[di + 1] += add * float(g.light_g); g.hdr_rgb[di + 2] += add * float(g.light_b);
+        }
+    }
+  }
+  g.sky_drawn_in_pass = false;
+  LxfShadowFrame sf{};
+  if (g.shadows_enabled && !g.wireframe && !g.frame_tris.empty()) {
+    sf.res = std::clamp(g.shadow_res, 128, 1024);
+    sf.ldir = lxf_norm({g.light_dx, g.light_dy, g.light_dz});
+    sf.right = std::abs(sf.ldir.y) < 0.99 ? lxf_norm(lxf_cross({0, 1, 0}, sf.ldir)) : lxf_norm(lxf_cross({0, 0, 1}, sf.ldir));
+    sf.up = lxf_norm(lxf_cross(sf.ldir, sf.right));
+    LxfVec3 fwd, rgt, up; lxf_cam_basis(g, fwd, rgt, up);
+    sf.center = {g.camera_x + fwd.x * 14.0, g.camera_y * 0.25, g.camera_z + fwd.z * 14.0};
+    sf.half_extent = 28.0; sf.depth_min = -48.0; sf.depth_max = 48.0; sf.active = true;
+    size_t spx = size_t(sf.res) * sf.res;
+    if (g.shadow_map.size() != spx) g.shadow_map.assign(spx, 1.0f);
+    else std::fill(g.shadow_map.begin(), g.shadow_map.end(), 1.0f);
+    for (const auto& t : g.frame_tris) if (t.cast_shadow && !t.unlit) lxf_raster_shadow_tri(g.shadow_map, sf, t.p[0], t.p[1], t.p[2]);
+  }
+  g.tri_count = 0;
+  for (const auto& t : g.frame_tris) {
+    LxfVec3 fn = lxf_norm(lxf_cross(lxf_sub(t.p[1], t.p[0]), lxf_sub(t.p[2], t.p[0])));
+    double facing = lxf_dot(fn, {g.camera_x - t.p[0].x, g.camera_y - t.p[0].y, g.camera_z - t.p[0].z});
+    if (t.allow_cull && g.backface_cull && !g.wireframe && facing <= 0.0) continue;
+    LxfVec3 n0 = t.n[0], n1 = t.n[1], n2 = t.n[2];
+    if (!t.allow_cull && facing < 0.0) { n0 = lxf_scale(n0, -1); n1 = lxf_scale(n1, -1); n2 = lxf_scale(n2, -1); }
+    LxfClipVert vin[3] = {{lxf_world_to_cam(g, t.p[0]), t.p[0], n0, t.u[0], t.v[0]},
+                          {lxf_world_to_cam(g, t.p[1]), t.p[1], n1, t.u[1], t.v[1]},
+                          {lxf_world_to_cam(g, t.p[2]), t.p[2], n2, t.u[2], t.v[2]}};
+    if (vin[0].cam.z < g.near_clip && vin[1].cam.z < g.near_clip && vin[2].cam.z < g.near_clip) continue;
+    if (vin[0].cam.z > g.far_clip && vin[1].cam.z > g.far_clip && vin[2].cam.z > g.far_clip) continue;
+    LxfClipVert clp[6]; int n = lxf_clip_near_full(vin, 3, g.near_clip, clp);
+    if (n < 3) continue;
+    LxfScreenPt sp[6]; bool ok = true;
+    for (int i = 0; i < n; ++i) if (!lxf_proj_dim(g, clp[i].cam, g.render_w, g.render_h, sp[i])) { ok = false; break; }
+    if (!ok) continue;
+    for (int i = 1; i + 1 < n; ++i) lxf_raster_tri_hdr(g, clp[0], clp[i], clp[i + 1], sp[0], sp[i], sp[i + 1], t, sf);
+  }
+  for (const auto& ln : g.frame_lines) {
+    LxfVec3 ca = lxf_world_to_cam(g, ln.p0), cb = lxf_world_to_cam(g, ln.p1);
+    if (ca.z < g.near_clip && cb.z < g.near_clip) continue;
+    if (ca.z > g.far_clip && cb.z > g.far_clip) continue;
+    if (ca.z < g.near_clip) ca = lxf_lerp(ca, cb, (g.near_clip - ca.z) / (cb.z - ca.z));
+    else if (cb.z < g.near_clip) cb = lxf_lerp(cb, ca, (g.near_clip - cb.z) / (ca.z - cb.z));
+    LxfScreenPt pa{}, pb{};
+    if (!lxf_proj_dim(g, ca, g.render_w, g.render_h, pa) || !lxf_proj_dim(g, cb, g.render_w, g.render_h, pb)) continue;
+    float hr = lxf_srgb_to_lin(float(ln.r / 255.0)) * 1.15f, hg = lxf_srgb_to_lin(float(ln.g / 255.0)) * 1.15f, hb = lxf_srgb_to_lin(float(ln.b / 255.0)) * 1.15f;
+    if (g.fog_enabled && g.fog_end - g.fog_start > 1e-5) {
+      float f = float(std::clamp(((ca.z + cb.z) * 0.5 - g.fog_start) / (g.fog_end - g.fog_start), 0.0, 1.0));
+      hr += (lxf_srgb_to_lin(float(g.fog_r / 255.0)) - hr) * f;
+      hg += (lxf_srgb_to_lin(float(g.fog_g / 255.0)) - hg) * f;
+      hb += (lxf_srgb_to_lin(float(g.fog_b / 255.0)) - hb) * f;
+    }
+    lxf_draw_line_hdr_depth(g, pa, pb, hr, hg, hb);
+  }
+  lxf_apply_bloom(g);
+  float iw = g.width > 1 ? 1.0f / g.width : 0.0f, ih = g.height > 1 ? 1.0f / g.height : 0.0f;
+  for (int y = 0; y < g.height; ++y) {
+    float vy = (y + 0.5f) * ih * 2.0f - 1.0f;
+    for (int x = 0; x < g.width; ++x) {
+      float lr, lg, lb;
+      if (ss == 1) {
+        size_t si = (size_t(y) * g.width + x) * 3;
+        lr = g.hdr_rgb[si]; lg = g.hdr_rgb[si + 1]; lb = g.hdr_rgb[si + 2];
+      } else {
+        size_t r0 = (size_t(y * 2) * g.render_w + x * 2) * 3, r1 = (size_t(y * 2 + 1) * g.render_w + x * 2) * 3;
+        lr = (g.hdr_rgb[r0] + g.hdr_rgb[r0 + 3] + g.hdr_rgb[r1] + g.hdr_rgb[r1 + 3]) * 0.25f;
+        lg = (g.hdr_rgb[r0 + 1] + g.hdr_rgb[r0 + 4] + g.hdr_rgb[r1 + 1] + g.hdr_rgb[r1 + 4]) * 0.25f;
+        lb = (g.hdr_rgb[r0 + 2] + g.hdr_rgb[r0 + 5] + g.hdr_rgb[r1 + 2] + g.hdr_rgb[r1 + 5]) * 0.25f;
+      }
+      if (g.tonemap_enabled) {
+        float vx = (x + 0.5f) * iw * 2.0f - 1.0f;
+        float vig = 1.0f - 0.13f * std::clamp(vx * vx + vy * vy, 0.0f, 1.5f);
+        lr = lxf_aces(lr * 1.12f) * vig; lg = lxf_aces(lg * 1.12f) * vig; lb = lxf_aces(lb * 1.12f) * vig;
+      }
+      size_t di = (size_t(y) * g.width + x) * 3;
+      g.rgb[di] = uint8_t(std::clamp(lxf_lin_to_srgb(lr) * 255.0f + 0.5f, 0.0f, 255.0f));
+      g.rgb[di + 1] = uint8_t(std::clamp(lxf_lin_to_srgb(lg) * 255.0f + 0.5f, 0.0f, 255.0f));
+      g.rgb[di + 2] = uint8_t(std::clamp(lxf_lin_to_srgb(lb) * 255.0f + 0.5f, 0.0f, 255.0f));
+    }
+  }
+  if (g.aa_mode == 1) lxf_apply_fxaa(g);
+  g.frame_tris.clear(); g.frame_lines.clear();
+}
+static inline void lxf_blend_px(FastGameFB& g, int64_t x, int64_t y, int64_t r, int64_t gr, int64_t b, int64_t a) {
+  if (!g.initialized || x < 0 || y < 0 || x >= g.width || y >= g.height || a <= 0) return;
+  size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(g.width) + static_cast<size_t>(x)) * 3;
+  int64_t cr = std::clamp<int64_t>(r, 0, 255), cg = std::clamp<int64_t>(gr, 0, 255), cb = std::clamp<int64_t>(b, 0, 255);
+  if (a >= 255) { g.rgb[idx] = uint8_t(cr); g.rgb[idx + 1] = uint8_t(cg); g.rgb[idx + 2] = uint8_t(cb); return; }
+  int64_t al = std::clamp<int64_t>(a, 0, 255), inv = 255 - al;
+  g.rgb[idx] = uint8_t((cr * al + g.rgb[idx] * inv) / 255);
+  g.rgb[idx + 1] = uint8_t((cg * al + g.rgb[idx + 1] * inv) / 255);
+  g.rgb[idx + 2] = uint8_t((cb * al + g.rgb[idx + 2] * inv) / 255);
+}
+static inline void lxf_submit_tri_full(FastGameFB& g, LxfVec3 a, LxfVec3 b, LxfVec3 c,
+                                       LxfVec3 na, LxfVec3 nb, LxfVec3 nc,
+                                       double ua, double va, double ub, double vb, double uc, double vc,
+                                       int64_t r, int64_t gr, int64_t bl,
+                                       bool allow_cull, bool unlit = false, bool cast_shadow = true) {
+  if (!g.initialized) return;
+  LxfFrameTri t{};
+  t.p[0] = a; t.p[1] = b; t.p[2] = c; t.n[0] = na; t.n[1] = nb; t.n[2] = nc;
+  t.u[0] = ua; t.v[0] = va; t.u[1] = ub; t.v[1] = vb; t.u[2] = uc; t.v[2] = vc;
+  t.r = double(std::clamp<int64_t>(r, 0, 255)); t.g = double(std::clamp<int64_t>(gr, 0, 255)); t.b = double(std::clamp<int64_t>(bl, 0, 255));
+  t.tex_id = g.bound_tex; t.roughness = g.mat_roughness; t.metallic = g.mat_metallic; t.emissive = g.mat_emissive;
+  t.allow_cull = allow_cull; t.unlit = unlit; t.cast_shadow = cast_shadow;
+  if (!g.in_3d_pass) { g.in_3d_pass = true; g.frame_tris.push_back(t); lxf_flush_3d(g); }
+  else g.frame_tris.push_back(t);
+}
+static inline void lxf_draw_tri3d(FastGameFB& g, LxfVec3 a, LxfVec3 b, LxfVec3 c,
+                                  int64_t r, int64_t gr, int64_t bl,
+                                  bool allow_cull, bool unlit = false) {
+  LxfVec3 n = lxf_norm(lxf_cross(lxf_sub(b, a), lxf_sub(c, a)));
+  lxf_submit_tri_full(g, a, b, c, n, n, n, 0, 0, 1, 0, 0.5, 1, r, gr, bl, allow_cull, unlit, true);
+}
+static inline void lxf_draw_quad3d_uv_n(FastGameFB& g, LxfVec3 a, LxfVec3 b, LxfVec3 c, LxfVec3 d,
+                                        LxfVec3 na, LxfVec3 nb, LxfVec3 nc, LxfVec3 nd,
+                                        double ua, double va, double ub, double vb, double uc, double vc, double ud, double vd,
+                                        int64_t r, int64_t gr, int64_t bl, bool allow_cull = true,
+                                        bool unlit = false, bool cast_shadow = true) {
+  lxf_submit_tri_full(g, a, b, c, na, nb, nc, ua, va, ub, vb, uc, vc, r, gr, bl, allow_cull, unlit, cast_shadow);
+  lxf_submit_tri_full(g, a, c, d, na, nc, nd, ua, va, uc, vc, ud, vd, r, gr, bl, allow_cull, unlit, cast_shadow);
+}
+static inline void lxf_draw_quad3d(FastGameFB& g, LxfVec3 a, LxfVec3 b, LxfVec3 c, LxfVec3 d,
+                                   int64_t r, int64_t gr, int64_t bl, bool allow_cull = true,
+                                   double us = 1.0, double vs = 1.0, bool cast_shadow = true) {
+  LxfVec3 n = lxf_norm(lxf_cross(lxf_sub(b, a), lxf_sub(c, a)));
+  lxf_draw_quad3d_uv_n(g, a, b, c, d, n, n, n, n, 0, 0, us, 0, us, vs, 0, vs, r, gr, bl, allow_cull, false, cast_shadow);
+}
+static inline void lxf_draw_line3d(FastGameFB& g, LxfVec3 a, LxfVec3 b, int64_t r, int64_t gr, int64_t bl) {
+  if (!g.initialized) return;
+  LxfFrameLine ln{a, b, double(std::clamp<int64_t>(r, 0, 255)), double(std::clamp<int64_t>(gr, 0, 255)), double(std::clamp<int64_t>(bl, 0, 255))};
+  if (!g.in_3d_pass) { g.in_3d_pass = true; g.frame_lines.push_back(ln); lxf_flush_3d(g); }
+  else g.frame_lines.push_back(ln);
+}
+static inline int lxf_key_to_vk(const std::string& k) {
+  if (k.size() == 1 && ((k[0] >= 'A' && k[0] <= 'Z') || (k[0] >= '0' && k[0] <= '9'))) return static_cast<unsigned char>(k[0]);
+  if (k == "SPACE") return 0x20;
+  if (k == "LEFT") return 0x25;
+  if (k == "UP") return 0x26;
+  if (k == "RIGHT") return 0x27;
+  if (k == "DOWN") return 0x28;
+  if (k == "ESC" || k == "ESCAPE") return 0x1B;
+  if (k == "ENTER" || k == "RETURN") return 0x0D;
+  if (k == "SHIFT") return 0x10;
+  if (k == "LSHIFT") return 0xA0;
+  if (k == "RSHIFT") return 0xA1;
+  if (k == "CTRL" || k == "CONTROL") return 0x11;
+  if (k == "ALT") return 0x12;
+  if (k == "TAB") return 0x09;
+  if (k == "BACKSPACE") return 0x08;
+  if (k == "DELETE" || k == "DEL") return 0x2E;
+  if (k == "HOME") return 0x24;
+  if (k == "END") return 0x23;
+  if (k == "PGUP" || k == "PAGEUP") return 0x21;
+  if (k == "PGDN" || k == "PAGEDOWN") return 0x22;
+  if (k.size() >= 2 && k[0] == 'F') {
+    int n = std::atoi(k.c_str() + 1);
+    if (n >= 1 && n <= 12) return 0x70 + (n - 1);
+  }
+  return 0;
+}
+
 #ifdef _WIN32
+static inline void lxf_enable_dpi() {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  HMODULE u32 = GetModuleHandleA("user32.dll");
+  if (!u32) return;
+  using SetDpiFn = BOOL(WINAPI*)();
+  auto fn = reinterpret_cast<SetDpiFn>(GetProcAddress(u32, "SetProcessDPIAware"));
+  if (fn) fn();
+}
+static inline void lxf_blit_bgra(FastGameFB* g, HWND hwnd, HDC hdc) {
+  if (!g || !g->initialized || g->bgra.size() != static_cast<size_t>(g->width) * static_cast<size_t>(g->height) * 4) return;
+  RECT cr{};
+  int cw = g->width, ch = g->height;
+  if (GetClientRect(hwnd, &cr)) {
+    cw = std::max<int>(1, static_cast<int>(cr.right - cr.left));
+    ch = std::max<int>(1, static_cast<int>(cr.bottom - cr.top));
+  }
+  BITMAPINFO bmi{};
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = g->width;
+  bmi.bmiHeader.biHeight = -g->height;
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+  SetStretchBltMode(hdc, COLORONCOLOR);
+  StretchDIBits(hdc, 0, 0, cw, ch, 0, 0, g->width, g->height, g->bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+}
 static LRESULT CALLBACK lx_fast_win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   if (msg == WM_NCCREATE) {
     auto* cs = reinterpret_cast<CREATESTRUCTA*>(lp);
-    if (cs) {
-      SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-    }
+    if (cs) SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
     return DefWindowProcA(hwnd, msg, wp, lp);
   }
   auto* g = reinterpret_cast<FastGameFB*>(GetWindowLongPtrA(hwnd, GWLP_USERDATA));
   switch (msg) {
     case WM_CLOSE:
-      if (g) {
-        g->open = false;
-        g->hwnd = nullptr;
-      }
+      if (g) { g->open = false; g->hwnd = nullptr; }
       DestroyWindow(hwnd);
       return 0;
     case WM_DESTROY:
-      if (g) {
-        g->open = false;
-        g->hwnd = nullptr;
-      }
+      if (g) { g->open = false; g->hwnd = nullptr; }
       PostQuitMessage(0);
       return 0;
     case WM_ERASEBKGND:
       return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      HDC hdc = BeginPaint(hwnd, &ps);
+      if (hdc) lxf_blit_bgra(g, hwnd, hdc);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
     case WM_GETMINMAXINFO: {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-      if (mmi) {
-        mmi->ptMinTrackSize.x = 320;
-        mmi->ptMinTrackSize.y = 240;
-      }
+      if (mmi) { mmi->ptMinTrackSize.x = 320; mmi->ptMinTrackSize.y = 240; }
       return 0;
     }
     case WM_SETCURSOR:
       if (LOWORD(lp) == HTCLIENT) {
-        bool vis = g ? g->cursor_visible : true;
-        SetCursor(vis ? LoadCursorA(nullptr, IDC_ARROW) : nullptr);
+        SetCursor((!g || g->cursor_visible) ? LoadCursorA(nullptr, IDC_ARROW) : nullptr);
         return TRUE;
       }
       break;
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+      if (g && wp < 256) {
+        g->key_state[wp] = true;
+        if (wp == VK_SHIFT) {
+          if (GetAsyncKeyState(VK_LSHIFT) & 0x8000) g->key_state[VK_LSHIFT] = true;
+          if (GetAsyncKeyState(VK_RSHIFT) & 0x8000) g->key_state[VK_RSHIFT] = true;
+        }
+      }
+      return 0;
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+      if (g && wp < 256) {
+        g->key_state[wp] = false;
+        if (wp == VK_SHIFT) { g->key_state[VK_LSHIFT] = false; g->key_state[VK_RSHIFT] = false; }
+      }
+      return 0;
     case WM_MOUSEMOVE:
       if (g) {
         RECT cr{};
-        int cw = g->width > 0 ? g->width : 1;
-        int ch = g->height > 0 ? g->height : 1;
+        int cw = g->width > 0 ? g->width : 1, ch = g->height > 0 ? g->height : 1;
         if (GetClientRect(hwnd, &cr)) {
           cw = std::max<int>(1, static_cast<int>(cr.right - cr.left));
           ch = std::max<int>(1, static_cast<int>(cr.bottom - cr.top));
         }
         int cx = static_cast<int>(static_cast<int16_t>(LOWORD(lp)));
         int cy = static_cast<int>(static_cast<int16_t>(HIWORD(lp)));
-        g->mouse_x = std::clamp<int64_t>((static_cast<int64_t>(cx) * g->width) / cw, 0, g->width - 1);
-        g->mouse_y = std::clamp<int64_t>((static_cast<int64_t>(cy) * g->height) / ch, 0, g->height - 1);
+        int64_t nx = std::clamp<int64_t>((static_cast<int64_t>(cx) * g->width) / cw, 0, g->width - 1);
+        int64_t ny = std::clamp<int64_t>((static_cast<int64_t>(cy) * g->height) / ch, 0, g->height - 1);
+        if (g->first_mouse_move) { g->prev_mouse_x = nx; g->prev_mouse_y = ny; g->first_mouse_move = false; }
+        g->mouse_x = nx; g->mouse_y = ny;
       }
+      return 0;
+    case WM_MOUSEWHEEL:
+      if (g) g->mouse_wheel_accum += GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
       return 0;
     case WM_LBUTTONDOWN:
       if (g) g->mouse_left = true;
+      SetFocus(hwnd);
       return 0;
     case WM_LBUTTONUP:
       if (g) g->mouse_left = false;
@@ -226,10 +990,16 @@ static LRESULT CALLBACK lx_fast_win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     case WM_RBUTTONUP:
       if (g) g->mouse_right = false;
       return 0;
+    case WM_MBUTTONDOWN:
+      if (g) g->mouse_middle = true;
+      return 0;
+    case WM_MBUTTONUP:
+      if (g) g->mouse_middle = false;
+      return 0;
     case WM_KILLFOCUS:
       if (g) {
-        g->mouse_left = false;
-        g->mouse_right = false;
+        g->mouse_left = false; g->mouse_right = false; g->mouse_middle = false;
+        g->key_state.fill(false);
       }
       return 0;
     default:
@@ -2024,7 +2794,9 @@ class VM {
     // ---- ligame (2D Game Engine) ----
     auto g = std::make_shared<FastGameFB>();
     auto put_px = [g](int64_t x, int64_t y, int64_t r, int64_t gr, int64_t b) {
-      if (!g->initialized || x < 0 || y < 0 || x >= g->width || y >= g->height) return;
+      if (!g->initialized) return;
+      if (g->in_3d_pass) lxf_flush_3d(*g);
+      if (x < 0 || y < 0 || x >= g->width || y >= g->height) return;
       size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(g->width) + static_cast<size_t>(x)) * 3;
       g->rgb[idx] = static_cast<uint8_t>(std::clamp<int64_t>(r, 0, 255));
       g->rgb[idx + 1] = static_cast<uint8_t>(std::clamp<int64_t>(gr, 0, 255));
@@ -2075,6 +2847,10 @@ class VM {
     };
 
     auto ligame_mod = make_module();
+    auto upper_str = [](std::string k) {
+      for (char& ch : k) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+      return k;
+    };
     ligame_mod->entries["set_headless"] = fn_val([g](const auto& a) -> Value {
       g->headless = !a.empty() && a[0].truthy();
       return Value();
@@ -2107,56 +2883,94 @@ class VM {
       return Value();
     });
     ligame_mod->entries["init"] = fn_val([g](const auto& a) -> Value {
-      g->title = a.size() > 0 ? a[0].to_str() : "Lityx 2D";
-      g->width = (a.size() > 1 && a[1].as_int() > 0) ? static_cast<int>(a[1].as_int()) : 640;
-      g->height = (a.size() > 2 && a[2].as_int() > 0) ? static_cast<int>(a[2].as_int()) : 480;
-      g->rgb.assign(static_cast<size_t>(g->width) * static_cast<size_t>(g->height) * 3, 0);
+      g->title = a.size() > 0 ? a[0].to_str() : "Lityx Game";
+      if (g->title.empty()) g->title = "Lityx Game";
+      g->width = (a.size() > 1 && a[1].as_int() > 0) ? static_cast<int>(std::min<int64_t>(a[1].as_int(), 4096)) : 640;
+      g->height = (a.size() > 2 && a[2].as_int() > 0) ? static_cast<int>(std::min<int64_t>(a[2].as_int(), 4096)) : 480;
+      size_t px_count = static_cast<size_t>(g->width) * static_cast<size_t>(g->height);
+      g->rgb.assign(px_count * 3, 0);
+      g->inv_depth.assign(px_count, 0.0f);
       g->initialized = true;
       g->open = true;
       g->frame_count = 0;
-      g->last_tp = std::chrono::steady_clock::now();
+      g->tri_count = 0;
+      g->key_state.fill(false);
+      g->prev_key_state.fill(false);
+      g->prev_mock_keys.clear();
+      g->mouse_dx = 0; g->mouse_dy = 0;
+      g->mouse_wheel_accum = 0; g->mouse_wheel_frame = 0;
+      g->first_mouse_move = true;
+      g->start_tp = std::chrono::steady_clock::now();
+      g->last_tp = g->start_tp;
 #ifdef _WIN32
-      g->bgra.assign(static_cast<size_t>(g->width) * static_cast<size_t>(g->height) * 4, 0);
+      g->bgra.assign(px_count * 4, 0);
+      for (size_t i = 0; i < px_count; ++i) g->bgra[i * 4 + 3] = 255;
       if (!g->headless && g->hwnd == nullptr) {
+        lxf_enable_dpi();
+        MSG stale{};
+        while (PeekMessageA(&stale, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
         HINSTANCE hi = GetModuleHandleA(nullptr);
         static bool cls_reg = false;
         if (!cls_reg) {
-          WNDCLASSA wc{};
+          WNDCLASSEXA wc{};
+          wc.cbSize = sizeof(WNDCLASSEXA);
           wc.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
           wc.lpfnWndProc = lx_fast_win_proc;
           wc.hInstance = hi;
           wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
           wc.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
+          wc.hIconSm = LoadIconA(nullptr, IDI_APPLICATION);
           wc.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
           wc.lpszClassName = "LityxFastGameWin";
-          RegisterClassA(&wc);
+          if (!RegisterClassExA(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            std::fprintf(stderr, "[LiGame] RegisterClassExA failed (err=%lu)\n", GetLastError());
+            OutputDebugStringA("[LiGame] RegisterClassExA failed\n");
+            g->open = false;
+            return false;
+          }
           cls_reg = true;
         }
         RECT rc{0, 0, g->width, g->height};
-        AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+        DWORD style = WS_OVERLAPPEDWINDOW;
+        AdjustWindowRect(&rc, style, FALSE);
         int win_w = rc.right - rc.left;
         int win_h = rc.bottom - rc.top;
-        int scr_w = GetSystemMetrics(SM_CXSCREEN);
-        int scr_h = GetSystemMetrics(SM_CYSCREEN);
-        int pos_x = scr_w > win_w ? (scr_w - win_w) / 2 : CW_USEDEFAULT;
-        int pos_y = scr_h > win_h ? (scr_h - win_h) / 2 : CW_USEDEFAULT;
-        g->hwnd = CreateWindowExA(0, "LityxFastGameWin", g->title.c_str(),
-                                  WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        RECT wa{};
+        int pos_x = CW_USEDEFAULT, pos_y = CW_USEDEFAULT;
+        if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
+          pos_x = wa.left + std::max(0, static_cast<int>(wa.right - wa.left) - win_w) / 2;
+          pos_y = wa.top + std::max(0, static_cast<int>(wa.bottom - wa.top) - win_h) / 2;
+        } else {
+          int scr_w = GetSystemMetrics(SM_CXSCREEN), scr_h = GetSystemMetrics(SM_CYSCREEN);
+          pos_x = scr_w > win_w ? (scr_w - win_w) / 2 : 0;
+          pos_y = scr_h > win_h ? (scr_h - win_h) / 2 : 0;
+        }
+        g->hwnd = CreateWindowExA(WS_EX_APPWINDOW, "LityxFastGameWin", g->title.c_str(),
+                                  style | WS_VISIBLE,
                                   pos_x, pos_y, win_w, win_h,
                                   nullptr, nullptr, hi, g.get());
-        if (g->hwnd) {
-          ShowWindow(g->hwnd, SW_SHOWNORMAL);
-          UpdateWindow(g->hwnd);
-          SetForegroundWindow(g->hwnd);
-          MSG msg{};
-          while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageA(&msg);
-          }
+        if (!g->hwnd) {
+          std::fprintf(stderr, "[LiGame] CreateWindowExA failed (err=%lu)\n", GetLastError());
+          OutputDebugStringA("[LiGame] CreateWindowExA failed\n");
+          g->open = false;
+          return false;
+        }
+        ShowWindow(g->hwnd, SW_SHOWNORMAL);
+        ShowWindow(g->hwnd, SW_SHOW);
+        SetWindowPos(g->hwnd, HWND_TOP, pos_x, pos_y, win_w, win_h, SWP_SHOWWINDOW);
+        BringWindowToTop(g->hwnd);
+        UpdateWindow(g->hwnd);
+        SetForegroundWindow(g->hwnd);
+        SetFocus(g->hwnd);
+        MSG msg{};
+        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+          if (msg.message == WM_QUIT) { g->open = false; break; }
+          TranslateMessage(&msg);
+          DispatchMessageA(&msg);
         }
       }
 #endif
-      return true;
+      return g->open;
     });
     ligame_mod->entries["is_open"] = fn_val([g](const auto&) -> Value { return g->open; });
     ligame_mod->entries["pixel"] = fn_val([put_px](const auto& a) -> Value {
@@ -2165,6 +2979,10 @@ class VM {
     });
     ligame_mod->entries["clear"] = fn_val([g](const auto& a) -> Value {
       if (!g->initialized) return Value();
+      g->frame_tris.clear();
+      g->frame_lines.clear();
+      g->in_3d_pass = false;
+      g->sky_drawn_in_pass = false;
       uint8_t cr = a.size() > 0 ? static_cast<uint8_t>(std::clamp<int64_t>(a[0].as_int(), 0, 255)) : 0;
       uint8_t cg = a.size() > 1 ? static_cast<uint8_t>(std::clamp<int64_t>(a[1].as_int(), 0, 255)) : 0;
       uint8_t cb = a.size() > 2 ? static_cast<uint8_t>(std::clamp<int64_t>(a[2].as_int(), 0, 255)) : 0;
@@ -2173,12 +2991,31 @@ class VM {
       }
       return Value();
     });
-    ligame_mod->entries["rect"] = fn_val([put_px](const auto& a) -> Value {
-      if (a.size() < 7) return Value();
+    ligame_mod->entries["rect"] = fn_val([g](const auto& a) -> Value {
+      if (!g->initialized || a.size() < 7) return Value();
+      if (g->in_3d_pass) lxf_flush_3d(*g);
       int64_t x = a[0].as_int(), y = a[1].as_int(), w = a[2].as_int(), h = a[3].as_int();
-      int64_t r = a[4].as_int(), gr = a[5].as_int(), b = a[6].as_int();
-      for (int64_t py = y; py < y + h; ++py)
-        for (int64_t px = x; px < x + w; ++px) put_px(px, py, r, gr, b);
+      if (w <= 0 || h <= 0) return Value();
+      int64_t x0 = std::max<int64_t>(0, x), y0 = std::max<int64_t>(0, y);
+      int64_t x1 = std::min<int64_t>(g->width, x + w), y1 = std::min<int64_t>(g->height, y + h);
+      uint8_t r = static_cast<uint8_t>(std::clamp<int64_t>(a[4].as_int(), 0, 255));
+      uint8_t gr = static_cast<uint8_t>(std::clamp<int64_t>(a[5].as_int(), 0, 255));
+      uint8_t b = static_cast<uint8_t>(std::clamp<int64_t>(a[6].as_int(), 0, 255));
+      for (int64_t py = y0; py < y1; ++py) {
+        size_t idx = (static_cast<size_t>(py) * static_cast<size_t>(g->width) + static_cast<size_t>(x0)) * 3;
+        for (int64_t px = x0; px < x1; ++px) { g->rgb[idx] = r; g->rgb[idx + 1] = gr; g->rgb[idx + 2] = b; idx += 3; }
+      }
+      return Value();
+    });
+    ligame_mod->entries["rect_alpha"] = fn_val([g](const auto& a) -> Value {
+      if (!g->initialized || a.size() < 8) return Value();
+      if (g->in_3d_pass) lxf_flush_3d(*g);
+      int64_t x = a[0].as_int(), y = a[1].as_int(), w = a[2].as_int(), h = a[3].as_int();
+      int64_t x0 = std::max<int64_t>(0, x), y0 = std::max<int64_t>(0, y);
+      int64_t x1 = std::min<int64_t>(g->width, x + w), y1 = std::min<int64_t>(g->height, y + h);
+      for (int64_t py = y0; py < y1; ++py)
+        for (int64_t px = x0; px < x1; ++px)
+          lxf_blend_px(*g, px, py, a[4].as_int(), a[5].as_int(), a[6].as_int(), a[7].as_int());
       return Value();
     });
     ligame_mod->entries["rect_outline"] = fn_val([put_px](const auto& a) -> Value {
@@ -2189,6 +3026,47 @@ class VM {
       for (int64_t py = y; py < y + h; ++py) { put_px(x, py, r, gr, b); put_px(x + w - 1, py, r, gr, b); }
       return Value();
     });
+    ligame_mod->entries["rounded_rect"] = fn_val([put_px](const auto& a) -> Value {
+      if (a.size() < 8) return Value();
+      int64_t x = a[0].as_int(), y = a[1].as_int(), w = a[2].as_int(), h = a[3].as_int();
+      int64_t rad = std::clamp<int64_t>(a[4].as_int(), 0, std::min(w, h) / 2);
+      int64_t r = a[5].as_int(), gr = a[6].as_int(), b = a[7].as_int();
+      if (w <= 0 || h <= 0) return Value();
+      for (int64_t py = y; py < y + h; ++py) {
+        for (int64_t px = x; px < x + w; ++px) {
+          bool inside = true;
+          if (rad > 0) {
+            int64_t cx = (px < x + rad) ? (x + rad) : (px >= x + w - rad ? x + w - rad - 1 : px);
+            int64_t cy = (py < y + rad) ? (y + rad) : (py >= y + h - rad ? y + h - rad - 1 : py);
+            if (cx != px && cy != py) {
+              int64_t dx = px - cx, dy = py - cy;
+              inside = (dx * dx + dy * dy <= rad * rad);
+            }
+          }
+          if (inside) put_px(px, py, r, gr, b);
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["gradient_rect"] = fn_val([put_px](const auto& a) -> Value {
+      if (a.size() < 11) return Value();
+      int64_t x = a[0].as_int(), y = a[1].as_int(), w = a[2].as_int(), h = a[3].as_int();
+      int64_t r1 = a[4].as_int(), g1 = a[5].as_int(), b1 = a[6].as_int();
+      int64_t r2 = a[7].as_int(), g2 = a[8].as_int(), b2 = a[9].as_int();
+      bool vert = a[10].truthy();
+      if (w <= 0 || h <= 0) return Value();
+      for (int64_t py = 0; py < h; ++py) {
+        for (int64_t px = 0; px < w; ++px) {
+          double t = vert ? (h > 1 ? double(py) / double(h - 1) : 0.0)
+                          : (w > 1 ? double(px) / double(w - 1) : 0.0);
+          put_px(x + px, y + py,
+                 static_cast<int64_t>(r1 + (r2 - r1) * t),
+                 static_cast<int64_t>(g1 + (g2 - g1) * t),
+                 static_cast<int64_t>(b1 + (b2 - b1) * t));
+        }
+      }
+      return Value();
+    });
     ligame_mod->entries["circle"] = fn_val([put_px](const auto& a) -> Value {
       if (a.size() < 6) return Value();
       int64_t cx = a[0].as_int(), cy = a[1].as_int(), rad = a[2].as_int();
@@ -2197,6 +3075,56 @@ class VM {
       for (int64_t dy = -rad; dy <= rad; ++dy)
         for (int64_t dx = -rad; dx <= rad; ++dx)
           if (dx * dx + dy * dy <= r2) put_px(cx + dx, cy + dy, r, gr, b);
+      return Value();
+    });
+    ligame_mod->entries["circle_outline"] = fn_val([put_px](const auto& a) -> Value {
+      if (a.size() < 6) return Value();
+      int64_t cx = a[0].as_int(), cy = a[1].as_int(), rad = a[2].as_int();
+      int64_t r = a[3].as_int(), gr = a[4].as_int(), b = a[5].as_int();
+      if (rad <= 0) { put_px(cx, cy, r, gr, b); return Value(); }
+      int64_t x = rad, y = 0, err = 1 - rad;
+      while (x >= y) {
+        put_px(cx + x, cy + y, r, gr, b); put_px(cx + y, cy + x, r, gr, b);
+        put_px(cx - y, cy + x, r, gr, b); put_px(cx - x, cy + y, r, gr, b);
+        put_px(cx - x, cy - y, r, gr, b); put_px(cx - y, cy - x, r, gr, b);
+        put_px(cx + y, cy - x, r, gr, b); put_px(cx + x, cy - y, r, gr, b);
+        y++;
+        if (err < 0) err += 2 * y + 1;
+        else { x--; err += 2 * (y - x) + 1; }
+      }
+      return Value();
+    });
+    ligame_mod->entries["ellipse"] = fn_val([put_px](const auto& a) -> Value {
+      if (a.size() < 7) return Value();
+      int64_t cx = a[0].as_int(), cy = a[1].as_int(), rx = a[2].as_int(), ry = a[3].as_int();
+      int64_t r = a[4].as_int(), gr = a[5].as_int(), b = a[6].as_int();
+      if (rx <= 0 || ry <= 0) return Value();
+      double irx2 = 1.0 / (double(rx) * double(rx)), iry2 = 1.0 / (double(ry) * double(ry));
+      for (int64_t dy = -ry; dy <= ry; ++dy)
+        for (int64_t dx = -rx; dx <= rx; ++dx)
+          if (dx * dx * irx2 + dy * dy * iry2 <= 1.0) put_px(cx + dx, cy + dy, r, gr, b);
+      return Value();
+    });
+    ligame_mod->entries["triangle"] = fn_val([g, put_px](const auto& a) -> Value {
+      if (!g->initialized || a.size() < 9) return Value();
+      int64_t x1 = a[0].as_int(), y1 = a[1].as_int(), x2 = a[2].as_int(), y2 = a[3].as_int();
+      int64_t x3 = a[4].as_int(), y3 = a[5].as_int();
+      int64_t r = a[6].as_int(), gr = a[7].as_int(), b = a[8].as_int();
+      int64_t minx = std::max<int64_t>(0, std::min({x1, x2, x3}));
+      int64_t maxx = std::min<int64_t>(g->width - 1, std::max({x1, x2, x3}));
+      int64_t miny = std::max<int64_t>(0, std::min({y1, y2, y3}));
+      int64_t maxy = std::min<int64_t>(g->height - 1, std::max({y1, y2, y3}));
+      double area = static_cast<double>((x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1));
+      if (std::abs(area) < 1e-6) return Value();
+      double inv = 1.0 / area;
+      for (int64_t py = miny; py <= maxy; ++py) {
+        for (int64_t px = minx; px <= maxx; ++px) {
+          double w0 = ((x2 - px) * (y3 - py) - (y2 - py) * (x3 - px)) * inv;
+          double w1 = ((x3 - px) * (y1 - py) - (y3 - py) * (x1 - px)) * inv;
+          double w2 = 1.0 - w0 - w1;
+          if (w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6) put_px(px, py, r, gr, b);
+        }
+      }
       return Value();
     });
     ligame_mod->entries["line"] = fn_val([put_px](const auto& a) -> Value {
@@ -2213,6 +3141,56 @@ class VM {
         if (e2 >= dy) { err += dy; x1 += sx; }
         if (e2 <= dx) { err += dx; y1 += sy; }
       }
+      return Value();
+    });
+    ligame_mod->entries["line_thick"] = fn_val([put_px](const auto& a) -> Value {
+      if (a.size() < 8) return Value();
+      int64_t x1 = a[0].as_int(), y1 = a[1].as_int(), x2 = a[2].as_int(), y2 = a[3].as_int();
+      int64_t rad = std::max<int64_t>(0, (a[4].as_int() - 1) / 2);
+      int64_t r = a[5].as_int(), gr = a[6].as_int(), b = a[7].as_int();
+      int64_t dx = std::llabs(x2 - x1), sx = x1 < x2 ? 1 : -1;
+      int64_t dy = -std::llabs(y2 - y1), sy = y1 < y2 ? 1 : -1;
+      int64_t err = dx + dy, r2 = rad * rad;
+      for (;;) {
+        for (int64_t oy = -rad; oy <= rad; ++oy)
+          for (int64_t ox = -rad; ox <= rad; ++ox)
+            if (ox * ox + oy * oy <= r2) put_px(x1 + ox, y1 + oy, r, gr, b);
+        if (x1 == x2 && y1 == y2) break;
+        int64_t e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x1 += sx; }
+        if (e2 <= dx) { err += dx; y1 += sy; }
+      }
+      return Value();
+    });
+    ligame_mod->entries["bar"] = fn_val([put_px](const auto& a) -> Value {
+      if (a.size() < 11) return Value();
+      int64_t x = a[0].as_int(), y = a[1].as_int(), w = a[2].as_int(), h = a[3].as_int();
+      if (w <= 0 || h <= 0) return Value();
+      double t = std::clamp(a[4].as_double(), 0.0, 1.0);
+      int64_t fgr = a[5].as_int(), fgg = a[6].as_int(), fgb = a[7].as_int();
+      int64_t bgr = a[8].as_int(), bgg = a[9].as_int(), bgb = a[10].as_int();
+      for (int64_t py = y; py < y + h; ++py)
+        for (int64_t px = x; px < x + w; ++px) put_px(px, py, bgr, bgg, bgb);
+      int64_t fw = static_cast<int64_t>(std::lround(double(w - 2) * t));
+      if (fw > 0 && h > 2)
+        for (int64_t py = y + 1; py < y + h - 1; ++py)
+          for (int64_t px = x + 1; px < x + 1 + fw; ++px) put_px(px, py, fgr, fgg, fgb);
+      int64_t br = std::min<int64_t>(255, bgr + 60), bg = std::min<int64_t>(255, bgg + 60), bb = std::min<int64_t>(255, bgb + 60);
+      for (int64_t px = x; px < x + w; ++px) { put_px(px, y, br, bg, bb); put_px(px, y + h - 1, br, bg, bb); }
+      for (int64_t py = y; py < y + h; ++py) { put_px(x, py, br, bg, bb); put_px(x + w - 1, py, br, bg, bb); }
+      return Value();
+    });
+    ligame_mod->entries["panel"] = fn_val([g, put_px](const auto& a) -> Value {
+      if (!g->initialized || a.size() < 11) return Value();
+      int64_t x = a[0].as_int(), y = a[1].as_int(), w = a[2].as_int(), h = a[3].as_int();
+      int64_t bgr = a[4].as_int(), bgg = a[5].as_int(), bgb = a[6].as_int();
+      int64_t br = a[7].as_int(), bg = a[8].as_int(), bb = a[9].as_int(), al = a[10].as_int();
+      int64_t x0 = std::max<int64_t>(0, x), y0 = std::max<int64_t>(0, y);
+      int64_t x1 = std::min<int64_t>(g->width, x + w), y1 = std::min<int64_t>(g->height, y + h);
+      for (int64_t py = y0; py < y1; ++py)
+        for (int64_t px = x0; px < x1; ++px) lxf_blend_px(*g, px, py, bgr, bgg, bgb, al);
+      for (int64_t px = x; px < x + w; ++px) { put_px(px, y, br, bg, bb); put_px(px, y + h - 1, br, bg, bb); }
+      for (int64_t py = y; py < y + h; ++py) { put_px(x, py, br, bg, bb); put_px(x + w - 1, py, br, bg, bb); }
       return Value();
     });
     ligame_mod->entries["text"] = fn_val([put_px, glyph](const auto& a) -> Value {
@@ -2247,47 +3225,778 @@ class VM {
       }
       return Value();
     });
+    ligame_mod->entries["text_center"] = fn_val([put_px, glyph](const auto& a) -> Value {
+      if (a.size() < 7) return Value();
+      std::string msg = a[2].to_str();
+      int64_t sc = std::max<int64_t>(1, std::min<int64_t>(a[3].as_int(), 12));
+      int64_t total_w = static_cast<int64_t>(msg.size()) * 6 * sc - sc;
+      int64_t cx = a[0].as_int() - total_w / 2, y = a[1].as_int();
+      int64_t r = a[4].as_int(), gr = a[5].as_int(), b = a[6].as_int();
+      for (char ch : msg) {
+        const uint8_t* cols = glyph(ch);
+        for (int c = 0; c < 5; ++c)
+          for (int row = 0; row < 7; ++row)
+            if ((cols[c] >> row) & 1)
+              for (int64_t sy = 0; sy < sc; ++sy)
+                for (int64_t sx = 0; sx < sc; ++sx)
+                  put_px(cx + c * sc + sx, y + row * sc + sy, r, gr, b);
+        cx += 6 * sc;
+      }
+      return Value();
+    });
+
+    // ---- 3D Pipeline, Camera, Lighting, Fog, Sky ----
+    ligame_mod->entries["begin_3d"] = fn_val([g](const auto&) -> Value {
+      if (!g->initialized) return Value();
+      g->frame_tris.clear(); g->frame_lines.clear();
+      g->in_3d_pass = true; g->sky_drawn_in_pass = false;
+      g->tri_count = 0;
+      return Value();
+    });
+    ligame_mod->entries["end_3d"] = fn_val([g](const auto&) -> Value {
+      if (g->in_3d_pass) lxf_flush_3d(*g);
+      return Value();
+    });
+    ligame_mod->entries["set_camera3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 6) {
+        g->camera_x = a[0].as_double(); g->camera_y = a[1].as_double(); g->camera_z = a[2].as_double();
+        g->camera_yaw = a[3].as_double(); g->camera_pitch = std::clamp(a[4].as_double(), -89.0, 89.0);
+        g->camera_roll = 0.0; g->camera_fov = std::clamp(a[5].as_double(), 20.0, 130.0);
+      }
+      return Value();
+    });
+    ligame_mod->entries["set_camera3d_roll"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 7) {
+        g->camera_x = a[0].as_double(); g->camera_y = a[1].as_double(); g->camera_z = a[2].as_double();
+        g->camera_yaw = a[3].as_double(); g->camera_pitch = std::clamp(a[4].as_double(), -89.0, 89.0);
+        g->camera_roll = a[5].as_double(); g->camera_fov = std::clamp(a[6].as_double(), 20.0, 130.0);
+      }
+      return Value();
+    });
+    ligame_mod->entries["look_at3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 3) {
+        double dx = a[0].as_double() - g->camera_x;
+        double dy = a[1].as_double() - g->camera_y;
+        double dz = a[2].as_double() - g->camera_z;
+        double horiz = std::sqrt(dx * dx + dz * dz);
+        g->camera_yaw = std::atan2(dx, -dz) * LXF_RAD2DEG;
+        g->camera_pitch = std::clamp(std::atan2(dy, horiz) * LXF_RAD2DEG, -89.0, 89.0);
+      }
+      return Value();
+    });
+    ligame_mod->entries["camera_move"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 3) {
+        double fwd = a[0].as_double(), rgt = a[1].as_double(), up = a[2].as_double();
+        double yaw = g->camera_yaw * LXF_DEG2RAD;
+        double sy = std::sin(yaw), cy = std::cos(yaw);
+        g->camera_x += sy * fwd + cy * rgt;
+        g->camera_z += -cy * fwd + sy * rgt;
+        g->camera_y += up;
+      }
+      return Value();
+    });
+    ligame_mod->entries["camera_rotate"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 2) {
+        g->camera_yaw += a[0].as_double();
+        g->camera_pitch = std::clamp(g->camera_pitch + a[1].as_double(), -89.0, 89.0);
+      }
+      return Value();
+    });
+    ligame_mod->entries["camera_x"] = fn_val([g](const auto&) -> Value { return g->camera_x; });
+    ligame_mod->entries["camera_y"] = fn_val([g](const auto&) -> Value { return g->camera_y; });
+    ligame_mod->entries["camera_z"] = fn_val([g](const auto&) -> Value { return g->camera_z; });
+    ligame_mod->entries["camera_yaw"] = fn_val([g](const auto&) -> Value { return g->camera_yaw; });
+    ligame_mod->entries["camera_pitch"] = fn_val([g](const auto&) -> Value { return g->camera_pitch; });
+    ligame_mod->entries["set_fov"] = fn_val([g](const auto& a) -> Value {
+      if (!a.empty()) g->camera_fov = std::clamp(a[0].as_double(), 20.0, 130.0);
+      return Value();
+    });
+    ligame_mod->entries["set_clip_planes"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 2) {
+        g->near_clip = std::clamp(a[0].as_double(), 0.02, 50.0);
+        g->far_clip = std::max(g->near_clip + 1.0, a[1].as_double());
+      }
+      return Value();
+    });
+    ligame_mod->entries["set_backface_cull"] = fn_val([g](const auto& a) -> Value {
+      g->backface_cull = a.empty() ? true : a[0].truthy();
+      return Value();
+    });
+    ligame_mod->entries["set_wireframe"] = fn_val([g](const auto& a) -> Value {
+      g->wireframe = !a.empty() && a[0].truthy();
+      return Value();
+    });
+    ligame_mod->entries["set_ambient_light"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 4) {
+        g->ambient_intensity = std::clamp(a[0].as_double(), 0.0, 2.0);
+        g->ambient_r = std::clamp(a[1].as_double() / 255.0, 0.0, 1.0);
+        g->ambient_g = std::clamp(a[2].as_double() / 255.0, 0.0, 1.0);
+        g->ambient_b = std::clamp(a[3].as_double() / 255.0, 0.0, 1.0);
+      }
+      return Value();
+    });
+    ligame_mod->entries["set_light_dir"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 7) {
+        g->light_dx = a[0].as_double(); g->light_dy = a[1].as_double(); g->light_dz = a[2].as_double();
+        g->light_r = std::clamp(a[3].as_double() / 255.0, 0.0, 1.0);
+        g->light_g = std::clamp(a[4].as_double() / 255.0, 0.0, 1.0);
+        g->light_b = std::clamp(a[5].as_double() / 255.0, 0.0, 1.0);
+        g->light_intensity = std::clamp(a[6].as_double(), 0.0, 3.0);
+      }
+      return Value();
+    });
+    ligame_mod->entries["add_point_light"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 8) {
+        if (g->point_lights.size() >= 16) g->point_lights.erase(g->point_lights.begin());
+        g->point_lights.push_back({
+            a[0].as_double(), a[1].as_double(), a[2].as_double(), std::max(0.1, a[3].as_double()),
+            std::clamp(a[4].as_double() / 255.0, 0.0, 1.0),
+            std::clamp(a[5].as_double() / 255.0, 0.0, 1.0),
+            std::clamp(a[6].as_double() / 255.0, 0.0, 1.0),
+            std::clamp(a[7].as_double(), 0.0, 5.0)});
+      }
+      return Value();
+    });
+    ligame_mod->entries["clear_lights"] = fn_val([g](const auto&) -> Value {
+      g->point_lights.clear();
+      return Value();
+    });
+    ligame_mod->entries["set_fog"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 6) {
+        g->fog_enabled = a[0].truthy();
+        g->fog_start = std::max(0.0, a[1].as_double());
+        g->fog_end = std::max(g->fog_start + 0.1, a[2].as_double());
+        g->fog_r = std::clamp(a[3].as_double(), 0.0, 255.0);
+        g->fog_g = std::clamp(a[4].as_double(), 0.0, 255.0);
+        g->fog_b = std::clamp(a[5].as_double(), 0.0, 255.0);
+      }
+      return Value();
+    });
+    ligame_mod->entries["set_sky_gradient"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 6) {
+        g->sky_top_r = std::clamp<int64_t>(a[0].as_int(), 0, 255);
+        g->sky_top_g = std::clamp<int64_t>(a[1].as_int(), 0, 255);
+        g->sky_top_b = std::clamp<int64_t>(a[2].as_int(), 0, 255);
+        g->sky_bot_r = std::clamp<int64_t>(a[3].as_int(), 0, 255);
+        g->sky_bot_g = std::clamp<int64_t>(a[4].as_int(), 0, 255);
+        g->sky_bot_b = std::clamp<int64_t>(a[5].as_int(), 0, 255);
+      }
+      return Value();
+    });
+    ligame_mod->entries["draw_sky"] = fn_val([g](const auto&) -> Value {
+      if (!g->initialized) return Value();
+      double fov = std::clamp(g->camera_fov, 20.0, 130.0);
+      double focal = (double(g->height) * 0.5) / std::tan(fov * 0.5 * LXF_DEG2RAD);
+      int horizon = std::clamp<int>(int(std::lround(double(g->height) * 0.5 + focal * std::tan(g->camera_pitch * LXF_DEG2RAD))), 0, g->height);
+      for (int y = 0; y < g->height; ++y) {
+        double t = y < horizon ? (horizon > 0 ? double(y) / horizon : 1.0) : 1.0;
+        double sc = std::pow(t, 0.85);
+        double cr = g->sky_top_r + (g->sky_bot_r - g->sky_top_r) * sc;
+        double cg = g->sky_top_g + (g->sky_bot_g - g->sky_top_g) * sc;
+        double cb = g->sky_top_b + (g->sky_bot_b - g->sky_top_b) * sc;
+        if (y >= horizon) {
+          double gt = (g->height - horizon > 1) ? double(y - horizon) / (g->height - horizon) : 0.0;
+          double fade = std::pow(gt, 0.7);
+          cr *= (1.0 - 0.58 * fade); cg *= (1.0 - 0.56 * fade); cb *= (1.0 - 0.48 * fade);
+        } else if (horizon - y < g->height / 14) {
+          double haze = 1.0 - double(horizon - y) / std::max(1, g->height / 14);
+          haze = haze * haze * 0.25;
+          cr += (g->sky_bot_r + 32 - cr) * haze; cg += (g->sky_bot_g + 26 - cg) * haze; cb += (g->sky_bot_b + 38 - cb) * haze;
+        }
+        uint8_t ur = uint8_t(std::clamp(cr, 0.0, 255.0)), ug = uint8_t(std::clamp(cg, 0.0, 255.0)), ub = uint8_t(std::clamp(cb, 0.0, 255.0));
+        size_t idx = size_t(y) * g->width * 3;
+        for (int x = 0; x < g->width; ++x) { g->rgb[idx] = ur; g->rgb[idx + 1] = ug; g->rgb[idx + 2] = ub; idx += 3; }
+      }
+      g->sky_drawn_in_pass = true;
+      return Value();
+    });
+
+    // ---- 3D Primitives & Meshes ----
+    auto draw_box = [g](double x, double y, double z, double w, double h, double d,
+                        double rx, double ry, double rz, int64_t r, int64_t gr, int64_t bl) {
+      if (w <= 0.0 || h <= 0.0 || d <= 0.0 || w > 10000.0 || h > 10000.0 || d > 10000.0) return;
+      double hx = w * 0.5, hy = h * 0.5, hz = d * 0.5;
+      LxfVec3 v[8] = {{-hx,-hy,-hz},{hx,-hy,-hz},{hx,hy,-hz},{-hx,hy,-hz},
+                      {-hx,-hy,hz},{hx,-hy,hz},{hx,hy,hz},{-hx,hy,hz}};
+      for (auto& p : v) { p = lxf_rot(p, rx, ry, rz); p.x += x; p.y += y; p.z += z; }
+      const int faces[6][4] = {{3,2,1,0},{4,5,6,7},{0,4,7,3},{5,1,2,6},{3,7,6,2},{0,1,5,4}};
+      const double fu[6] = {w, w, d, d, w, w}, fv[6] = {h, h, h, h, d, d};
+      for (int i = 0; i < 6; ++i) {
+        const auto& f = faces[i];
+        lxf_draw_quad3d(*g, v[f[0]], v[f[1]], v[f[2]], v[f[3]], r, gr, bl, true,
+                        std::max(0.5, fu[i] * 0.5), std::max(0.5, fv[i] * 0.5), true);
+      }
+    };
+    ligame_mod->entries["box3d"] = fn_val([draw_box](const auto& a) -> Value {
+      if (a.size() >= 12) draw_box(a[0].as_double(), a[1].as_double(), a[2].as_double(),
+                                   a[3].as_double(), a[4].as_double(), a[5].as_double(),
+                                   a[6].as_double(), a[7].as_double(), a[8].as_double(),
+                                   a[9].as_int(), a[10].as_int(), a[11].as_int());
+      return Value();
+    });
+    ligame_mod->entries["cube3d"] = fn_val([draw_box](const auto& a) -> Value {
+      if (a.size() >= 10) {
+        double sz = a[3].as_double();
+        draw_box(a[0].as_double(), a[1].as_double(), a[2].as_double(), sz, sz, sz,
+                 a[4].as_double(), a[5].as_double(), a[6].as_double(),
+                 a[7].as_int(), a[8].as_int(), a[9].as_int());
+      }
+      return Value();
+    });
+    ligame_mod->entries["plane3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 8) {
+        double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double(), w = a[3].as_double(), d = a[4].as_double();
+        if (w <= 0.0 || d <= 0.0 || w > 100000.0 || d > 100000.0) return Value();
+        double hx = w * 0.5, hz = d * 0.5;
+        lxf_draw_quad3d(*g, {x-hx,y,z-hz}, {x-hx,y,z+hz}, {x+hx,y,z+hz}, {x+hx,y,z-hz},
+                        a[5].as_int(), a[6].as_int(), a[7].as_int(), false, std::max(1.0, w * 0.25), std::max(1.0, d * 0.25), false);
+      }
+      return Value();
+    });
+    ligame_mod->entries["floor_checker3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 11) {
+        double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double(), sz = a[3].as_double();
+        int64_t n = std::clamp<int64_t>(a[4].as_int(), 1, 40);
+        if (sz <= 0.0) return Value();
+        double step = sz / double(n), sx = x - sz * 0.5, sz0 = z - sz * 0.5;
+        for (int64_t iz = 0; iz < n; ++iz) {
+          double z0 = sz0 + iz * step, z1 = z0 + step;
+          for (int64_t ix = 0; ix < n; ++ix) {
+            double x0 = sx + ix * step, x1 = x0 + step;
+            bool alt = ((ix + iz) & 1) != 0;
+            lxf_draw_quad3d(*g, {x0,y,z0}, {x0,y,z1}, {x1,y,z1}, {x1,y,z0},
+                            alt ? a[8].as_int() : a[5].as_int(),
+                            alt ? a[9].as_int() : a[6].as_int(),
+                            alt ? a[10].as_int() : a[7].as_int(), false, 1.0, 1.0, false);
+          }
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["sphere3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 8) {
+        double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double(), rad = a[3].as_double();
+        if (rad <= 0.0 || rad > 10000.0) return Value();
+        int slices = int(std::clamp<int64_t>(a[4].as_int(), 6, 36)), rings = std::max(4, slices / 2);
+        int64_t r = a[5].as_int(), gr = a[6].as_int(), bl = a[7].as_int();
+        for (int iy = 0; iy < rings; ++iy) {
+          double p0 = -LXF_PI * 0.5 + LXF_PI * iy / rings, p1 = -LXF_PI * 0.5 + LXF_PI * (iy + 1) / rings;
+          double v0 = double(iy) / rings, v1 = double(iy + 1) / rings;
+          for (int ix = 0; ix < slices; ++ix) {
+            double t0 = 2.0 * LXF_PI * ix / slices, t1 = 2.0 * LXF_PI * (ix + 1) / slices;
+            double u0 = double(ix) / slices * 2.0, u1 = double(ix + 1) / slices * 2.0;
+            auto nrm = [](double p, double t) { return LxfVec3{std::cos(p) * std::cos(t), std::sin(p), std::cos(p) * std::sin(t)}; };
+            LxfVec3 na = nrm(p0, t0), nb = nrm(p0, t1), nc = nrm(p1, t1), nd = nrm(p1, t0);
+            lxf_draw_quad3d_uv_n(*g, {x + na.x*rad, y + na.y*rad, z + na.z*rad},
+                                 {x + nd.x*rad, y + nd.y*rad, z + nd.z*rad},
+                                 {x + nc.x*rad, y + nc.y*rad, z + nc.z*rad},
+                                 {x + nb.x*rad, y + nb.y*rad, z + nb.z*rad},
+                                 na, nd, nc, nb, u0, v0, u0, v1, u1, v1, u1, v0, r, gr, bl, true, false, true);
+          }
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["cylinder3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 9) {
+        double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double(), rad = a[3].as_double(), h = a[4].as_double();
+        if (rad <= 0.0 || h <= 0.0) return Value();
+        int segs = int(std::clamp<int64_t>(a[5].as_int(), 6, 40));
+        int64_t r = a[6].as_int(), gr = a[7].as_int(), bl = a[8].as_int();
+        double hy = h * 0.5, vs = std::max(1.0, h * 0.5);
+        LxfVec3 tc{x, y + hy, z}, bc{x, y - hy, z}, nt{0, 1, 0}, nb{0, -1, 0};
+        for (int i = 0; i < segs; ++i) {
+          double t0 = 2.0 * LXF_PI * i / segs, t1 = 2.0 * LXF_PI * (i + 1) / segs;
+          double u0 = double(i) / segs * 2.0, u1 = double(i + 1) / segs * 2.0;
+          LxfVec3 n0{std::cos(t0), 0, std::sin(t0)}, n1{std::cos(t1), 0, std::sin(t1)};
+          LxfVec3 b0{x + rad*n0.x, y - hy, z + rad*n0.z}, b1{x + rad*n1.x, y - hy, z + rad*n1.z};
+          LxfVec3 u0p{x + rad*n0.x, y + hy, z + rad*n0.z}, u1p{x + rad*n1.x, y + hy, z + rad*n1.z};
+          lxf_draw_quad3d_uv_n(*g, b0, u0p, u1p, b1, n0, n0, n1, n1, u0, 0, u0, vs, u1, vs, u1, 0, r, gr, bl, true, false, true);
+          lxf_submit_tri_full(*g, tc, u1p, u0p, nt, nt, nt, 0.5, 0.5, 0.5 + 0.5*n1.x, 0.5 + 0.5*n1.z, 0.5 + 0.5*n0.x, 0.5 + 0.5*n0.z, r, gr, bl, true, false, true);
+          lxf_submit_tri_full(*g, bc, b0, b1, nb, nb, nb, 0.5, 0.5, 0.5 + 0.5*n0.x, 0.5 + 0.5*n0.z, 0.5 + 0.5*n1.x, 0.5 + 0.5*n1.z, r, gr, bl, true, false, true);
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["cone3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 9) {
+        double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double(), rad = a[3].as_double(), h = a[4].as_double();
+        if (rad <= 0.0 || h <= 0.0) return Value();
+        int segs = int(std::clamp<int64_t>(a[5].as_int(), 6, 40));
+        int64_t r = a[6].as_int(), gr = a[7].as_int(), bl = a[8].as_int();
+        double hy = h * 0.5, len = std::sqrt(rad * rad + h * h), ny = rad / len, nr = h / len;
+        LxfVec3 apex{x, y + hy, z}, bc{x, y - hy, z}, nb{0, -1, 0};
+        for (int i = 0; i < segs; ++i) {
+          double t0 = 2.0 * LXF_PI * i / segs, t1 = 2.0 * LXF_PI * (i + 1) / segs;
+          double u0 = double(i) / segs * 2.0, u1 = double(i + 1) / segs * 2.0;
+          double c0 = std::cos(t0), s0 = std::sin(t0), c1 = std::cos(t1), s1 = std::sin(t1);
+          LxfVec3 b0{x + rad*c0, y - hy, z + rad*s0}, b1{x + rad*c1, y - hy, z + rad*s1};
+          LxfVec3 n0{nr*c0, ny, nr*s0}, n1{nr*c1, ny, nr*s1}, na = lxf_norm(lxf_add(n0, n1));
+          lxf_submit_tri_full(*g, b0, apex, b1, n0, na, n1, u0, 0, (u0 + u1) * 0.5, 1, u1, 0, r, gr, bl, true, false, true);
+          lxf_submit_tri_full(*g, bc, b0, b1, nb, nb, nb, 0.5, 0.5, 0.5 + 0.5*c0, 0.5 + 0.5*s0, 0.5 + 0.5*c1, 0.5 + 0.5*s1, r, gr, bl, true, false, true);
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["pyramid3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 9) {
+        double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double(), bs = a[3].as_double(), h = a[4].as_double(), ry = a[5].as_double();
+        if (bs <= 0.0 || h <= 0.0) return Value();
+        int64_t r = a[6].as_int(), gr = a[7].as_int(), bl = a[8].as_int();
+        double hb = bs * 0.5, hy = h * 0.5;
+        LxfVec3 base[4] = {{-hb,-hy,-hb},{hb,-hy,-hb},{hb,-hy,hb},{-hb,-hy,hb}};
+        for (auto& p : base) { p = lxf_rot(p, 0.0, ry, 0.0); p.x += x; p.y += y; p.z += z; }
+        LxfVec3 apex{x, y + hy, z};
+        lxf_draw_tri3d(*g, base[0], apex, base[1], r, gr, bl, true);
+        lxf_draw_tri3d(*g, base[1], apex, base[2], r, gr, bl, true);
+        lxf_draw_tri3d(*g, base[2], apex, base[3], r, gr, bl, true);
+        lxf_draw_tri3d(*g, base[3], apex, base[0], r, gr, bl, true);
+        lxf_draw_quad3d(*g, base[0], base[1], base[2], base[3], r, gr, bl, true);
+      }
+      return Value();
+    });
+    ligame_mod->entries["torus3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 13) {
+        double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double(), maj = a[3].as_double(), minr = a[4].as_double();
+        if (maj <= 0.0 || minr <= 0.0) return Value();
+        int su = int(std::clamp<int64_t>(a[5].as_int(), 6, 36)), sv = int(std::clamp<int64_t>(a[6].as_int(), 6, 24));
+        double rx = a[7].as_double(), ry = a[8].as_double(), rz = a[9].as_double();
+        int64_t r = a[10].as_int(), gr = a[11].as_int(), bl = a[12].as_int();
+        auto pn = [&](double u, double v, LxfVec3& po, LxfVec3& no) {
+          double cu = std::cos(u), s_u = std::sin(u), cv = std::cos(v), s_v = std::sin(v);
+          LxfVec3 p = lxf_rot({(maj + minr * cv) * cu, minr * s_v, (maj + minr * cv) * s_u}, rx, ry, rz);
+          po = {p.x + x, p.y + y, p.z + z};
+          no = lxf_norm(lxf_rot({cv * cu, s_v, cv * s_u}, rx, ry, rz));
+        };
+        for (int iu = 0; iu < su; ++iu) {
+          double u0 = 2.0 * LXF_PI * iu / su, u1 = 2.0 * LXF_PI * (iu + 1) / su;
+          double uv0 = double(iu) / su * 4.0, uv1 = double(iu + 1) / su * 4.0;
+          for (int iv = 0; iv < sv; ++iv) {
+            double v0 = 2.0 * LXF_PI * iv / sv, v1 = 2.0 * LXF_PI * (iv + 1) / sv;
+            double vv0 = double(iv) / sv * 2.0, vv1 = double(iv + 1) / sv * 2.0;
+            LxfVec3 pa, pb, pc, pd, na, nb, nc, nd;
+            pn(u0, v0, pa, na); pn(u1, v0, pb, nb); pn(u1, v1, pc, nc); pn(u0, v1, pd, nd);
+            lxf_draw_quad3d_uv_n(*g, pa, pb, pc, pd, na, nb, nc, nd, uv0, vv0, uv1, vv0, uv1, vv1, uv0, vv1, r, gr, bl, false, false, true);
+          }
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["terrain3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 10) {
+        double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double(), w = a[3].as_double(), d = a[4].as_double(), hs = a[6].as_double();
+        if (w <= 0.0 || d <= 0.0) return Value();
+        int n = int(std::clamp<int64_t>(a[5].as_int(), 2, 36));
+        int64_t r = a[7].as_int(), gr = a[8].as_int(), bl = a[9].as_int();
+        double dx = w / n, dz = d / n, sx = x - w * 0.5, sz = z - d * 0.5;
+        auto hfn = [&](double wx, double wz) { return y + hs * (std::sin(wx * 0.35) * std::cos(wz * 0.35) * 0.65 + std::sin(wx * 0.8 + wz * 0.5) * 0.35); };
+        auto nfn = [&](double wx, double wz) { return lxf_norm({hfn(wx - 0.25, wz) - hfn(wx + 0.25, wz), 0.5, hfn(wx, wz - 0.25) - hfn(wx, wz + 0.25)}); };
+        for (int iz = 0; iz < n; ++iz) {
+          double z0 = sz + iz * dz, z1 = z0 + dz, v0 = double(iz) / n * 4.0, v1 = double(iz + 1) / n * 4.0;
+          for (int ix = 0; ix < n; ++ix) {
+            double x0 = sx + ix * dx, x1 = x0 + dx, u0 = double(ix) / n * 4.0, u1 = double(ix + 1) / n * 4.0;
+            LxfVec3 qa{x0, hfn(x0, z0), z0}, qb{x0, hfn(x0, z1), z1}, qc{x1, hfn(x1, z1), z1}, qd{x1, hfn(x1, z0), z0};
+            double shade = std::clamp(1.0 + ((qa.y + qb.y + qc.y + qd.y) * 0.25 - y) * 0.12, 0.55, 1.35);
+            lxf_draw_quad3d_uv_n(*g, qa, qb, qc, qd, nfn(x0, z0), nfn(x0, z1), nfn(x1, z1), nfn(x1, z0),
+                                 u0, v0, u0, v1, u1, v1, u1, v0, int64_t(r * shade), int64_t(gr * shade), int64_t(bl * shade), false, false, false);
+          }
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["grid3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 8) {
+        double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double(), sz = a[3].as_double();
+        int64_t n = std::clamp<int64_t>(a[4].as_int(), 1, 80);
+        if (sz <= 0.0) return Value();
+        double half = sz * 0.5, step = sz / double(n);
+        for (int64_t i = 0; i <= n; ++i) {
+          double off = -half + i * step;
+          lxf_draw_line3d(*g, {x + off, y, z - half}, {x + off, y, z + half}, a[5].as_int(), a[6].as_int(), a[7].as_int());
+          lxf_draw_line3d(*g, {x - half, y, z + off}, {x + half, y, z + off}, a[5].as_int(), a[6].as_int(), a[7].as_int());
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["line3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 9)
+        lxf_draw_line3d(*g, {a[0].as_double(), a[1].as_double(), a[2].as_double()},
+                        {a[3].as_double(), a[4].as_double(), a[5].as_double()},
+                        a[6].as_int(), a[7].as_int(), a[8].as_int());
+      return Value();
+    });
+    ligame_mod->entries["triangle3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 12)
+        lxf_draw_tri3d(*g, {a[0].as_double(), a[1].as_double(), a[2].as_double()},
+                       {a[3].as_double(), a[4].as_double(), a[5].as_double()},
+                       {a[6].as_double(), a[7].as_double(), a[8].as_double()},
+                       a[9].as_int(), a[10].as_int(), a[11].as_int(), false, false);
+      return Value();
+    });
+    ligame_mod->entries["quad3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 15)
+        lxf_draw_quad3d(*g, {a[0].as_double(), a[1].as_double(), a[2].as_double()},
+                        {a[3].as_double(), a[4].as_double(), a[5].as_double()},
+                        {a[6].as_double(), a[7].as_double(), a[8].as_double()},
+                        {a[9].as_double(), a[10].as_double(), a[11].as_double()},
+                        a[12].as_int(), a[13].as_int(), a[14].as_int(), false);
+      return Value();
+    });
+    ligame_mod->entries["cube_wire3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 10 && a[3].as_double() > 0.0) {
+        double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double(), h = a[3].as_double() * 0.5;
+        LxfVec3 v[8] = {{-h,-h,-h},{h,-h,-h},{h,h,-h},{-h,h,-h},{-h,-h,h},{h,-h,h},{h,h,h},{-h,h,h}};
+        for (auto& p : v) { p = lxf_rot(p, a[4].as_double(), a[5].as_double(), a[6].as_double()); p.x += x; p.y += y; p.z += z; }
+        const int edges[12][2] = {{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}};
+        for (const auto& e : edges) lxf_draw_line3d(*g, v[e[0]], v[e[1]], a[7].as_int(), a[8].as_int(), a[9].as_int());
+      }
+      return Value();
+    });
+    ligame_mod->entries["axes3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 4 && a[3].as_double() > 0.0) {
+        double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double(), len = a[3].as_double();
+        lxf_draw_line3d(*g, {x, y, z}, {x + len, y, z}, 255, 70, 70);
+        lxf_draw_line3d(*g, {x, y, z}, {x, y + len, z}, 70, 255, 100);
+        lxf_draw_line3d(*g, {x, y, z}, {x, y, z + len}, 70, 140, 255);
+      }
+      return Value();
+    });
+    auto draw_bb = [g](double x, double y, double z, double sz, int64_t r, int64_t gr, int64_t bl) {
+      if (sz <= 0.0) return;
+      LxfVec3 fwd, right, up; lxf_cam_basis(*g, fwd, right, up);
+      double h = sz * 0.5;
+      LxfVec3 ctr{x, y, z}, rx = lxf_scale(right, h), uy = lxf_scale(up, h);
+      LxfVec3 qa = lxf_sub(lxf_sub(ctr, rx), uy), qb = lxf_sub(lxf_add(ctr, rx), uy);
+      LxfVec3 qc = lxf_add(lxf_add(ctr, rx), uy), qd = lxf_add(lxf_sub(ctr, rx), uy);
+      lxf_draw_tri3d(*g, qa, qb, qc, r, gr, bl, false, true);
+      lxf_draw_tri3d(*g, qa, qc, qd, r, gr, bl, false, true);
+    };
+    ligame_mod->entries["billboard3d"] = fn_val([draw_bb](const auto& a) -> Value {
+      if (a.size() >= 7) draw_bb(a[0].as_double(), a[1].as_double(), a[2].as_double(), a[3].as_double(), a[4].as_int(), a[5].as_int(), a[6].as_int());
+      return Value();
+    });
+    ligame_mod->entries["particle3d"] = fn_val([draw_bb](const auto& a) -> Value {
+      if (a.size() >= 7) draw_bb(a[0].as_double(), a[1].as_double(), a[2].as_double(), a[3].as_double(), a[4].as_int(), a[5].as_int(), a[6].as_int());
+      return Value();
+    });
+    ligame_mod->entries["mesh_new"] = fn_val([g](const auto&) -> Value {
+      g->meshes.emplace_back(); return static_cast<int64_t>(g->meshes.size() - 1);
+    });
+    ligame_mod->entries["mesh_clear"] = fn_val([g](const auto& a) -> Value {
+      if (!a.empty()) { int64_t id = a[0].as_int(); if (id >= 0 && size_t(id) < g->meshes.size()) g->meshes[size_t(id)].clear(); }
+      return Value();
+    });
+    ligame_mod->entries["mesh_add_tri"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 13) {
+        int64_t id = a[0].as_int();
+        if (id >= 0 && size_t(id) < g->meshes.size()) {
+          LxfVec3 p1{a[1].as_double(), a[2].as_double(), a[3].as_double()};
+          LxfVec3 p2{a[4].as_double(), a[5].as_double(), a[6].as_double()};
+          LxfVec3 p3{a[7].as_double(), a[8].as_double(), a[9].as_double()};
+          LxfVec3 n = lxf_norm(lxf_cross(lxf_sub(p2, p1), lxf_sub(p3, p1)));
+          g->meshes[size_t(id)].push_back({p1.x, p1.y, p1.z, 0, 0, p2.x, p2.y, p2.z, 1, 0, p3.x, p3.y, p3.z, 0.5, 1, n, n, n, false, a[10].as_int(), a[11].as_int(), a[12].as_int()});
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["mesh_add_tri_uv"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 19) {
+        int64_t id = a[0].as_int();
+        if (id >= 0 && size_t(id) < g->meshes.size()) {
+          LxfVec3 p1{a[1].as_double(), a[2].as_double(), a[3].as_double()};
+          LxfVec3 p2{a[6].as_double(), a[7].as_double(), a[8].as_double()};
+          LxfVec3 p3{a[11].as_double(), a[12].as_double(), a[13].as_double()};
+          LxfVec3 n = lxf_norm(lxf_cross(lxf_sub(p2, p1), lxf_sub(p3, p1)));
+          g->meshes[size_t(id)].push_back({p1.x, p1.y, p1.z, a[4].as_double(), a[5].as_double(),
+                                           p2.x, p2.y, p2.z, a[9].as_double(), a[10].as_double(),
+                                           p3.x, p3.y, p3.z, a[14].as_double(), a[15].as_double(),
+                                           n, n, n, false, a[16].as_int(), a[17].as_int(), a[18].as_int()});
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["mesh_recompute_normals"] = fn_val([g](const auto& a) -> Value {
+      if (a.empty()) return Value();
+      int64_t id = a[0].as_int();
+      if (id < 0 || size_t(id) >= g->meshes.size()) return Value();
+      auto& tris = g->meshes[size_t(id)];
+      auto key = [](double x, double y, double z) -> std::tuple<int64_t, int64_t, int64_t> {
+        return {int64_t(std::llround(x * 1000.0)), int64_t(std::llround(y * 1000.0)), int64_t(std::llround(z * 1000.0))};
+      };
+      std::map<std::tuple<int64_t, int64_t, int64_t>, LxfVec3> acc;
+      for (const auto& t : tris) {
+        LxfVec3 fn = lxf_cross(lxf_sub({t.x2, t.y2, t.z2}, {t.x1, t.y1, t.z1}), lxf_sub({t.x3, t.y3, t.z3}, {t.x1, t.y1, t.z1}));
+        acc[key(t.x1, t.y1, t.z1)] = lxf_add(acc[key(t.x1, t.y1, t.z1)], fn);
+        acc[key(t.x2, t.y2, t.z2)] = lxf_add(acc[key(t.x2, t.y2, t.z2)], fn);
+        acc[key(t.x3, t.y3, t.z3)] = lxf_add(acc[key(t.x3, t.y3, t.z3)], fn);
+      }
+      for (auto& t : tris) {
+        t.n1 = lxf_norm(acc[key(t.x1, t.y1, t.z1)]);
+        t.n2 = lxf_norm(acc[key(t.x2, t.y2, t.z2)]);
+        t.n3 = lxf_norm(acc[key(t.x3, t.y3, t.z3)]);
+        t.has_normals = true;
+      }
+      return Value();
+    });
+    ligame_mod->entries["mesh_draw"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 10) {
+        int64_t id = a[0].as_int();
+        if (id < 0 || size_t(id) >= g->meshes.size()) return Value();
+        double tx = a[1].as_double(), ty = a[2].as_double(), tz = a[3].as_double();
+        double rx = a[4].as_double(), ry = a[5].as_double(), rz = a[6].as_double();
+        double sx = a[7].as_double(), sy = a[8].as_double(), sz = a[9].as_double();
+        for (const auto& t : g->meshes[size_t(id)]) {
+          LxfVec3 pa = lxf_rot({t.x1 * sx, t.y1 * sy, t.z1 * sz}, rx, ry, rz);
+          LxfVec3 pb = lxf_rot({t.x2 * sx, t.y2 * sy, t.z2 * sz}, rx, ry, rz);
+          LxfVec3 pc = lxf_rot({t.x3 * sx, t.y3 * sy, t.z3 * sz}, rx, ry, rz);
+          pa.x += tx; pa.y += ty; pa.z += tz; pb.x += tx; pb.y += ty; pb.z += tz; pc.x += tx; pc.y += ty; pc.z += tz;
+          LxfVec3 na = t.has_normals ? lxf_norm(lxf_rot(t.n1, rx, ry, rz)) : lxf_norm(lxf_cross(lxf_sub(pb, pa), lxf_sub(pc, pa)));
+          LxfVec3 nb = t.has_normals ? lxf_norm(lxf_rot(t.n2, rx, ry, rz)) : na;
+          LxfVec3 nc = t.has_normals ? lxf_norm(lxf_rot(t.n3, rx, ry, rz)) : na;
+          lxf_submit_tri_full(*g, pa, pb, pc, na, nb, nc, t.u1, t.v1, t.u2, t.v2, t.u3, t.v3, t.r, t.g, t.b, false, false, true);
+        }
+      }
+      return Value();
+    });
+    // ---- LiGame 3D Ultra: Post-processing, AA, Shadows, Materials, Textures ----
+    ligame_mod->entries["set_aa"] = fn_val([g](const auto& a) -> Value {
+      if (!a.empty()) g->aa_mode = int(std::clamp<int64_t>(a[0].as_int(), 0, 2));
+      return Value();
+    });
+    ligame_mod->entries["set_shadows"] = fn_val([g](const auto& a) -> Value {
+      g->shadows_enabled = a.empty() ? true : a[0].truthy();
+      return Value();
+    });
+    ligame_mod->entries["set_shadow_res"] = fn_val([g](const auto& a) -> Value {
+      if (!a.empty()) g->shadow_res = int(std::clamp<int64_t>(a[0].as_int(), 128, 1024));
+      return Value();
+    });
+    ligame_mod->entries["set_bloom"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 1) g->bloom_enabled = a[0].truthy();
+      if (a.size() >= 2) g->bloom_threshold = std::clamp(a[1].as_double(), 0.05, 4.0);
+      if (a.size() >= 3) g->bloom_intensity = std::clamp(a[2].as_double(), 0.0, 2.5);
+      return Value();
+    });
+    ligame_mod->entries["set_tonemap"] = fn_val([g](const auto& a) -> Value {
+      g->tonemap_enabled = a.empty() ? true : a[0].truthy();
+      return Value();
+    });
+    ligame_mod->entries["set_material"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 3) {
+        g->mat_roughness = std::clamp(a[0].as_double(), 0.05, 1.0);
+        g->mat_metallic = std::clamp(a[1].as_double(), 0.0, 1.0);
+        g->mat_emissive = std::clamp(a[2].as_double(), 0.0, 5.0);
+      }
+      return Value();
+    });
+    ligame_mod->entries["tex_new"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() < 2) return int64_t(0);
+      int64_t w = a[0].as_int(), h = a[1].as_int();
+      if (w <= 0 || h <= 0 || w > 2048 || h > 2048) return int64_t(0);
+      if (g->textures.empty()) g->textures.emplace_back();
+      LxfTexture tex; tex.width = int(w); tex.height = int(h); tex.rgba.assign(size_t(w) * h * 4, 255); tex.alive = true;
+      g->textures.push_back(std::move(tex));
+      return int64_t(g->textures.size() - 1);
+    });
+    ligame_mod->entries["tex_free"] = fn_val([g](const auto& a) -> Value {
+      if (!a.empty()) {
+        int64_t id = a[0].as_int();
+        if (id > 0 && size_t(id) < g->textures.size()) {
+          g->textures[size_t(id)].alive = false; g->textures[size_t(id)].rgba.clear();
+          if (g->bound_tex == id) g->bound_tex = 0;
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["tex_set_pixel"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() >= 7) {
+        int64_t id = a[0].as_int(), x = a[1].as_int(), y = a[2].as_int();
+        if (id > 0 && size_t(id) < g->textures.size() && g->textures[size_t(id)].alive) {
+          auto& tex = g->textures[size_t(id)];
+          if (x >= 0 && y >= 0 && x < tex.width && y < tex.height) {
+            size_t i = (size_t(y) * tex.width + x) * 4;
+            tex.rgba[i] = uint8_t(std::clamp<int64_t>(a[3].as_int(), 0, 255));
+            tex.rgba[i + 1] = uint8_t(std::clamp<int64_t>(a[4].as_int(), 0, 255));
+            tex.rgba[i + 2] = uint8_t(std::clamp<int64_t>(a[5].as_int(), 0, 255));
+            tex.rgba[i + 3] = uint8_t(std::clamp<int64_t>(a[6].as_int(), 0, 255));
+          }
+        }
+      }
+      return Value();
+    });
+    ligame_mod->entries["tex_load_bmp"] = fn_val([g](const auto& a) -> Value {
+      if (a.empty()) return int64_t(0);
+      std::ifstream ifs(a[0].to_str(), std::ios::binary);
+      if (!ifs) return int64_t(0);
+      uint8_t hdr[54]{}; ifs.read(reinterpret_cast<char*>(hdr), 54);
+      if (ifs.gcount() != 54 || hdr[0] != 'B' || hdr[1] != 'M') return int64_t(0);
+      uint32_t off = 0, dib = 0, comp = 0; int32_t w = 0, h = 0; uint16_t bpp = 0;
+      std::memcpy(&off, hdr + 10, 4); std::memcpy(&dib, hdr + 14, 4);
+      std::memcpy(&w, hdr + 18, 4); std::memcpy(&h, hdr + 22, 4);
+      std::memcpy(&bpp, hdr + 28, 2); std::memcpy(&comp, hdr + 30, 4);
+      if (dib < 40 || w <= 0 || w > 2048 || h == 0 || std::abs(h) > 2048 || (bpp != 24 && bpp != 32) || comp != 0) return int64_t(0);
+      int ah = std::abs(h); bool td = h < 0;
+      if (g->textures.empty()) g->textures.emplace_back();
+      LxfTexture tex; tex.width = w; tex.height = ah; tex.rgba.assign(size_t(w) * ah * 4, 255); tex.alive = true;
+      uint32_t bp = bpp / 8, rb = ((uint32_t(w) * bp) + 3u) & ~3u;
+      std::vector<uint8_t> row(rb); ifs.seekg(off, std::ios::beg);
+      for (int sy = 0; sy < ah; ++sy) {
+        ifs.read(reinterpret_cast<char*>(row.data()), rb);
+        if (!ifs) return int64_t(0);
+        int dy = td ? sy : (ah - 1 - sy);
+        for (int x = 0; x < w; ++x) {
+          size_t di = (size_t(dy) * w + x) * 4;
+          tex.rgba[di] = row[x * bp + 2]; tex.rgba[di + 1] = row[x * bp + 1]; tex.rgba[di + 2] = row[x * bp];
+          tex.rgba[di + 3] = bp == 4 ? row[x * bp + 3] : 255;
+        }
+      }
+      g->textures.push_back(std::move(tex));
+      return int64_t(g->textures.size() - 1);
+    });
+    ligame_mod->entries["tex_procedural"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() < 8) return int64_t(0);
+      int k = int(a[0].as_int()) & 7, sz = int(std::clamp<int64_t>(a[1].as_int(), 16, 512));
+      int64_t r1 = a[2].as_int(), g1 = a[3].as_int(), b1 = a[4].as_int();
+      int64_t r2 = a[5].as_int(), g2 = a[6].as_int(), b2 = a[7].as_int();
+      if (g->textures.empty()) g->textures.emplace_back();
+      LxfTexture tex; tex.width = sz; tex.height = sz; tex.rgba.assign(size_t(sz) * sz * 4, 255); tex.alive = true;
+      for (int y = 0; y < sz; ++y) {
+        double v = double(y) / sz;
+        for (int x = 0; x < sz; ++x) {
+          double u = double(x) / sz, t = 0.5, shade = 1.0;
+          if (k == 0) {
+            double tu = u * 2 - std::floor(u * 2), tv = v * 2 - std::floor(v * 2);
+            int chk = (int(std::floor(u * 2)) + int(std::floor(v * 2))) & 1;
+            double ed = std::min({tu, 1 - tu, tv, 1 - tv}), n = lxf_fbm_tile(u, v, 8, 3, 11);
+            t = chk ? 0.85 : 0.12;
+            if (ed < 0.05) { t = 0.0; shade = 0.42; } else if (ed < 0.10) shade = 1.12; else shade = 0.88 + 0.24 * n;
+          } else if (k == 1) {
+            double br = lxf_fbm_tile(u * 0.25, v * 2.0, 16, 3, 23);
+            double pan = (u < 0.035 || u > 0.965 || v < 0.035 || v > 0.965 || std::abs(v - 0.5) < 0.02) ? 0.45 : 1.0;
+            double rx = std::min(std::abs(u - 0.09), std::abs(u - 0.91));
+            double ry = std::min({std::abs(v - 0.09), std::abs(v - 0.42), std::abs(v - 0.58), std::abs(v - 0.91)});
+            t = std::clamp(0.35 + 0.45 * br + (rx * rx + ry * ry < 0.00055 ? 0.35 : 0.0), 0.0, 1.0);
+            shade = pan * (0.86 + 0.28 * br);
+          } else if (k == 2) {
+            int row = int(std::floor(v * 4)); double bv = v * 4 - row, bu = u * 2 + (row & 1) * 0.5; bu -= std::floor(bu);
+            double n = lxf_fbm_tile(u, v, 8, 4, 37); bool m = (bv < 0.08 || bu < 0.05);
+            t = m ? 0.95 : (0.15 + 0.45 * n); shade = m ? 0.62 : (0.78 + 0.40 * n);
+          } else if (k == 3) {
+            double pl = std::floor(v * 4), pv = v * 4 - pl, n = lxf_fbm_tile(u, v, 6, 3, 53);
+            t = (0.5 + 0.5 * std::sin((u * 3 + pl * 0.7 + n * 1.4) * LXF_PI * 6)) * 0.75 + n * 0.25;
+            shade = pv < 0.05 ? 0.50 : 0.85 + 0.25 * n;
+          } else if (k == 4) {
+            double n1 = lxf_fbm_tile(u, v, 8, 4, 71), n2 = lxf_fbm_tile(u + 0.3, v + 0.7, 16, 2, 89);
+            t = std::clamp(n1 * 0.7 + n2 * 0.3, 0.0, 1.0); shade = 0.72 + 0.52 * n2;
+          } else if (k == 5) {
+            double hx = u * 6, hy = v * 6, gx = std::abs(std::fmod(hx, 1.0) - 0.5) * 2;
+            double gy = std::abs(std::fmod(hy + ((int(std::floor(hx)) & 1) ? 0.5 : 0.0), 1.0) - 0.5) * 2;
+            double d = std::max(gx * 0.866 + gy * 0.5, gy), fac = lxf_fbm_tile(u, v, 8, 2, 97);
+            if (d > 0.82) { t = 0.96; shade = 1.28; } else { t = 0.12 + 0.38 * fac; shade = 0.72 + 0.45 * (1 - d); }
+          } else if (k == 6) {
+            double a0 = std::sin(u * LXF_PI * 4 + std::cos(v * LXF_PI * 4) * 1.4), b0 = std::cos(v * LXF_PI * 6 - std::sin(u * LXF_PI * 4) * 1.2);
+            double c0 = lxf_fbm_tile(u, v, 6, 3, 113), cr = std::pow(std::clamp(0.5 + 0.25 * a0 + 0.25 * b0, 0.0, 1.0), 2.2);
+            t = std::clamp(cr * 0.75 + c0 * 0.35, 0.0, 1.0); shade = 0.80 + 0.45 * cr;
+          } else {
+            double n = lxf_fbm_tile(u, v, 4, 4, 131), vn = std::pow(std::abs(std::sin((u * 2 + v * 1.5 + n * 2.6) * LXF_PI)), 0.35);
+            t = 1 - vn; shade = 0.85 + 0.25 * vn;
+          }
+          t = std::clamp(t, 0.0, 1.0);
+          size_t i = (size_t(y) * sz + x) * 4;
+          tex.rgba[i]     = uint8_t(std::clamp<int64_t>(int64_t((r1 + (r2 - r1) * t) * shade), 0, 255));
+          tex.rgba[i + 1] = uint8_t(std::clamp<int64_t>(int64_t((g1 + (g2 - g1) * t) * shade), 0, 255));
+          tex.rgba[i + 2] = uint8_t(std::clamp<int64_t>(int64_t((b1 + (b2 - b1) * t) * shade), 0, 255));
+          tex.rgba[i + 3] = 255;
+        }
+      }
+      g->textures.push_back(std::move(tex));
+      return int64_t(g->textures.size() - 1);
+    });
+    ligame_mod->entries["bind_texture"] = fn_val([g](const auto& a) -> Value {
+      int64_t id = a.empty() ? 0 : a[0].as_int();
+      g->bound_tex = (id > 0 && size_t(id) < g->textures.size() && g->textures[size_t(id)].alive) ? id : 0;
+      return Value();
+    });
+    ligame_mod->entries["dist3d"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 6) return 0.0;
+      double dx = a[3].as_double() - a[0].as_double(), dy = a[4].as_double() - a[1].as_double(), dz = a[5].as_double() - a[2].as_double();
+      return std::sqrt(dx * dx + dy * dy + dz * dz);
+    });
+    ligame_mod->entries["collide_aabb3d"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 12) return false;
+      return (std::abs(a[0].as_double() - a[6].as_double()) * 2.0 < (a[3].as_double() + a[9].as_double()) &&
+              std::abs(a[1].as_double() - a[7].as_double()) * 2.0 < (a[4].as_double() + a[10].as_double()) &&
+              std::abs(a[2].as_double() - a[8].as_double()) * 2.0 < (a[5].as_double() + a[11].as_double()));
+    });
+    ligame_mod->entries["collide_sphere3d"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 8) return false;
+      double dx = a[0].as_double() - a[4].as_double(), dy = a[1].as_double() - a[5].as_double(), dz = a[2].as_double() - a[6].as_double();
+      double rr = a[3].as_double() + a[7].as_double();
+      return (dx * dx + dy * dy + dz * dz) <= rr * rr;
+    });
+    ligame_mod->entries["ray_sphere_hit"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 10) return -1.0;
+      LxfVec3 dir = lxf_norm({a[3].as_double(), a[4].as_double(), a[5].as_double()});
+      LxfVec3 oc{a[0].as_double() - a[6].as_double(), a[1].as_double() - a[7].as_double(), a[2].as_double() - a[8].as_double()};
+      double r = a[9].as_double(), b = lxf_dot(oc, dir), c = lxf_dot(oc, oc) - r * r;
+      double disc = b * b - c;
+      if (disc < 0.0) return -1.0;
+      double s = std::sqrt(disc), t0 = -b - s;
+      if (t0 >= 0.0) return t0;
+      double t1 = -b + s;
+      return t1 >= 0.0 ? t1 : -1.0;
+    });
+    ligame_mod->entries["project_x3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() < 3) return static_cast<int64_t>(-1);
+      LxfScreenPt sp{};
+      if (!lxf_proj(*g, lxf_world_to_cam(*g, {a[0].as_double(), a[1].as_double(), a[2].as_double()}), sp))
+        return static_cast<int64_t>(-1);
+      return static_cast<int64_t>(std::lround(sp.x));
+    });
+    ligame_mod->entries["project_y3d"] = fn_val([g](const auto& a) -> Value {
+      if (a.size() < 3) return static_cast<int64_t>(-1);
+      LxfScreenPt sp{};
+      if (!lxf_proj(*g, lxf_world_to_cam(*g, {a[0].as_double(), a[1].as_double(), a[2].as_double()}), sp))
+        return static_cast<int64_t>(-1);
+      return static_cast<int64_t>(std::lround(sp.y));
+    });
+    ligame_mod->entries["triangle_count"] = fn_val([g](const auto&) -> Value { return g->tri_count; });
+
     ligame_mod->entries["present"] = fn_val([g](const auto&) -> Value {
       if (!g->initialized) return Value();
+      if (g->in_3d_pass) lxf_flush_3d(*g);
+      g->prev_key_state = g->key_state;
+      g->prev_mock_keys = g->mock_keys;
+      g->mouse_wheel_frame = g->mouse_wheel_accum;
+      g->mouse_wheel_accum = 0;
 #ifdef _WIN32
       if (g->hwnd && !g->headless) {
         MSG msg{};
         while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
-          if (msg.message == WM_QUIT) g->open = false;
+          if (msg.message == WM_QUIT) { g->open = false; break; }
           TranslateMessage(&msg);
           DispatchMessageA(&msg);
         }
         if (g->hwnd && g->open && !IsIconic(g->hwnd)) {
           size_t px_count = static_cast<size_t>(g->width) * static_cast<size_t>(g->height);
+          const uint8_t* src = g->rgb.data();
+          uint8_t* dst = g->bgra.data();
           for (size_t i = 0; i < px_count; ++i) {
-            g->bgra[i * 4 + 0] = g->rgb[i * 3 + 2];
-            g->bgra[i * 4 + 1] = g->rgb[i * 3 + 1];
-            g->bgra[i * 4 + 2] = g->rgb[i * 3 + 0];
-            g->bgra[i * 4 + 3] = 255;
-          }
-          RECT cr{};
-          int cw = g->width, ch = g->height;
-          if (GetClientRect(g->hwnd, &cr)) {
-            cw = std::max<int>(1, static_cast<int>(cr.right - cr.left));
-            ch = std::max<int>(1, static_cast<int>(cr.bottom - cr.top));
+            dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = 255;
+            src += 3; dst += 4;
           }
           HDC hdc = GetDC(g->hwnd);
           if (hdc) {
-            BITMAPINFO bmi{};
-            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth = g->width;
-            bmi.bmiHeader.biHeight = -g->height;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-            SetStretchBltMode(hdc, COLORONCOLOR);
-            StretchDIBits(hdc, 0, 0, cw, ch, 0, 0, g->width, g->height,
-                          g->bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+            lxf_blit_bgra(g.get(), g->hwnd, hdc);
             ReleaseDC(g->hwnd, hdc);
           }
         }
       }
 #endif
+      g->mouse_dx = g->mouse_x - g->prev_mouse_x;
+      g->mouse_dy = g->mouse_y - g->prev_mouse_y;
+      g->prev_mouse_x = g->mouse_x;
+      g->prev_mouse_y = g->mouse_y;
       auto now = std::chrono::steady_clock::now();
       if (g->target_fps > 0 && !g->headless) {
         auto next_tp = g->last_tp + std::chrono::microseconds(1000000 / g->target_fps);
@@ -2297,7 +4006,7 @@ class VM {
         }
       }
       double dt = std::chrono::duration<double>(now - g->last_tp).count();
-      g->last_delta = dt > 0.0 ? dt : 0.001;
+      g->last_delta = dt > 0.0 ? std::min(dt, 0.25) : 0.001;
       g->current_fps = dt > 0.0001 ? 1.0 / dt : 60.0;
       g->last_tp = now;
       g->frame_count++;
@@ -2310,6 +4019,8 @@ class VM {
         HWND h = g->hwnd;
         g->hwnd = nullptr;
         DestroyWindow(h);
+        MSG msg{};
+        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {}
       }
 #endif
       return Value();
@@ -2317,9 +4028,11 @@ class VM {
     ligame_mod->entries["save_frame"] = fn_val([g](const auto& a) -> Value {
       if (!g->initialized || a.empty()) return false;
       std::string p = a[0].to_str();
+      std::string low = p;
+      for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
       std::ofstream ofs(p, std::ios::binary);
       if (!ofs) return false;
-      if (p.size() >= 4 && p.substr(p.size() - 4) == ".bmp") {
+      if (low.size() >= 4 && low.substr(low.size() - 4) == ".bmp") {
         uint32_t row_bytes = static_cast<uint32_t>((g->width * 3 + 3) & ~3);
         uint32_t img_size = row_bytes * static_cast<uint32_t>(g->height);
         uint32_t file_size = 54 + img_size;
@@ -2350,44 +4063,46 @@ class VM {
       ofs.write(reinterpret_cast<const char*>(g->rgb.data()), static_cast<std::streamsize>(g->rgb.size()));
       return ofs.good();
     });
-    ligame_mod->entries["key_down"] = fn_val([g](const auto& a) -> Value {
+    ligame_mod->entries["key_down"] = fn_val([g, upper_str](const auto& a) -> Value {
       if (a.empty()) return false;
-      std::string k = a[0].to_str();
-      for (char& ch : k) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+      std::string k = upper_str(a[0].to_str());
       if (g->mock_keys[k]) return true;
+      int vk = lxf_key_to_vk(k);
+      if (vk > 0 && vk < 256 && g->key_state[vk]) return true;
 #ifdef _WIN32
       if (g->hwnd == nullptr || g->headless || GetForegroundWindow() == g->hwnd) {
-        int vk = 0;
-        if (k.size() == 1 && ((k[0] >= 'A' && k[0] <= 'Z') || (k[0] >= '0' && k[0] <= '9'))) vk = k[0];
-        else if (k == "SPACE") vk = VK_SPACE;
-        else if (k == "LEFT") vk = VK_LEFT;
-        else if (k == "RIGHT") vk = VK_RIGHT;
-        else if (k == "UP") vk = VK_UP;
-        else if (k == "DOWN") vk = VK_DOWN;
-        else if (k == "ESC" || k == "ESCAPE") vk = VK_ESCAPE;
-        else if (k == "ENTER" || k == "RETURN") vk = VK_RETURN;
-        else if (k == "SHIFT") vk = VK_SHIFT;
-        else if (k == "CTRL" || k == "CONTROL") vk = VK_CONTROL;
-        else if (k == "TAB") vk = VK_TAB;
         if (vk != 0 && (GetAsyncKeyState(vk) & 0x8000)) return true;
       }
 #endif
       return false;
     });
-    ligame_mod->entries["mock_key"] = fn_val([g](const auto& a) -> Value {
-      if (a.size() >= 2) {
-        std::string k = a[0].to_str();
-        for (char& ch : k) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-        g->mock_keys[k] = a[1].truthy();
-      }
+    ligame_mod->entries["key_pressed"] = fn_val([g, upper_str](const auto& a) -> Value {
+      if (a.empty()) return false;
+      std::string k = upper_str(a[0].to_str());
+      if (g->mock_keys[k] && !g->prev_mock_keys[k]) return true;
+      int vk = lxf_key_to_vk(k);
+      return (vk > 0 && vk < 256 && g->key_state[vk] && !g->prev_key_state[vk]);
+    });
+    ligame_mod->entries["key_released"] = fn_val([g, upper_str](const auto& a) -> Value {
+      if (a.empty()) return false;
+      std::string k = upper_str(a[0].to_str());
+      if (!g->mock_keys[k] && g->prev_mock_keys[k]) return true;
+      int vk = lxf_key_to_vk(k);
+      return (vk > 0 && vk < 256 && !g->key_state[vk] && g->prev_key_state[vk]);
+    });
+    ligame_mod->entries["mock_key"] = fn_val([g, upper_str](const auto& a) -> Value {
+      if (a.size() >= 2) g->mock_keys[upper_str(a[0].to_str())] = a[1].truthy();
       return Value();
     });
     ligame_mod->entries["mouse_x"] = fn_val([g](const auto&) -> Value { return g->mouse_x; });
     ligame_mod->entries["mouse_y"] = fn_val([g](const auto&) -> Value { return g->mouse_y; });
-    ligame_mod->entries["mouse_down"] = fn_val([g](const auto& a) -> Value {
-      std::string b = a.empty() ? "LEFT" : a[0].to_str();
-      for (char& ch : b) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    ligame_mod->entries["mouse_dx"] = fn_val([g](const auto&) -> Value { return g->mouse_dx; });
+    ligame_mod->entries["mouse_dy"] = fn_val([g](const auto&) -> Value { return g->mouse_dy; });
+    ligame_mod->entries["mouse_wheel"] = fn_val([g](const auto&) -> Value { return g->mouse_wheel_frame; });
+    ligame_mod->entries["mouse_down"] = fn_val([g, upper_str](const auto& a) -> Value {
+      std::string b = a.empty() ? "LEFT" : upper_str(a[0].to_str());
       if (b == "RIGHT") return g->mouse_right;
+      if (b == "MIDDLE") return g->mouse_middle;
       return g->mouse_left;
     });
     ligame_mod->entries["collide_rect"] = fn_val([](const auto& a) -> Value {
@@ -2396,19 +4111,124 @@ class VM {
       int64_t x2 = a[4].as_int(), y2 = a[5].as_int(), w2 = a[6].as_int(), h2 = a[7].as_int();
       return (x1 < x2 + w2 && x1 + w1 > x2 && y1 < y2 + h2 && y1 + h1 > y2);
     });
+    ligame_mod->entries["collide_point_rect"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 6) return false;
+      int64_t px = a[0].as_int(), py = a[1].as_int();
+      int64_t x = a[2].as_int(), y = a[3].as_int(), w = a[4].as_int(), h = a[5].as_int();
+      return (px >= x && px < x + w && py >= y && py < y + h);
+    });
     ligame_mod->entries["collide_circle"] = fn_val([](const auto& a) -> Value {
       if (a.size() < 6) return false;
-      double dx = a[0].as_double() - a[3].as_double();
-      double dy = a[1].as_double() - a[4].as_double();
+      double dx = a[0].as_double() - a[3].as_double(), dy = a[1].as_double() - a[4].as_double();
       double sr = a[2].as_double() + a[5].as_double();
       return (dx * dx + dy * dy) <= sr * sr;
     });
     ligame_mod->entries["fps"] = fn_val([g](const auto&) -> Value { return g->current_fps; });
     ligame_mod->entries["delta"] = fn_val([g](const auto&) -> Value { return g->last_delta; });
+    ligame_mod->entries["time_elapsed"] = fn_val([g](const auto&) -> Value {
+      if (!g->initialized) return 0.0;
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - g->start_tp).count();
+    });
     ligame_mod->entries["frame_count"] = fn_val([g](const auto&) -> Value { return g->frame_count; });
     ligame_mod->entries["width"] = fn_val([g](const auto&) -> Value { return static_cast<int64_t>(g->width); });
     ligame_mod->entries["height"] = fn_val([g](const auto&) -> Value { return static_cast<int64_t>(g->height); });
     root->vars["ligame"] = ligame_mod;
+
+    // ---- ffi (Foreign Function Interface — C/C++/Rust/C# shared libraries) ----
+    auto ffi_handles = std::make_shared<std::vector<void*>>(1, nullptr);
+    auto ffi_sym = [ffi_handles](int64_t h, const std::string& sym) -> void* {
+      if (h <= 0 || size_t(h) >= ffi_handles->size() || !(*ffi_handles)[size_t(h)] || sym.empty()) return nullptr;
+#ifdef _WIN32
+      return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>((*ffi_handles)[size_t(h)]), sym.c_str()));
+#else
+      return dlsym((*ffi_handles)[size_t(h)], sym.c_str());
+#endif
+    };
+    auto ffi_mod = make_module();
+    ffi_mod->entries["load"] = fn_val([ffi_handles](const auto& a) -> Value {
+      if (a.empty()) return int64_t(0);
+      std::string p = a[0].to_str();
+      if (p.empty()) return int64_t(0);
+#ifdef _WIN32
+      void* lib = reinterpret_cast<void*>(LoadLibraryA(p.c_str()));
+#else
+      void* lib = dlopen(p.c_str(), RTLD_LAZY | RTLD_LOCAL);
+#endif
+      if (!lib) return int64_t(0);
+      ffi_handles->push_back(lib);
+      return int64_t(ffi_handles->size() - 1);
+    });
+    ffi_mod->entries["close"] = fn_val([ffi_handles](const auto& a) -> Value {
+      if (a.empty()) return false;
+      int64_t h = a[0].as_int();
+      if (h <= 0 || size_t(h) >= ffi_handles->size() || !(*ffi_handles)[size_t(h)]) return false;
+#ifdef _WIN32
+      BOOL ok = FreeLibrary(reinterpret_cast<HMODULE>((*ffi_handles)[size_t(h)]));
+      (*ffi_handles)[size_t(h)] = nullptr;
+      return bool(ok);
+#else
+      int rc = dlclose((*ffi_handles)[size_t(h)]);
+      (*ffi_handles)[size_t(h)] = nullptr;
+      return rc == 0;
+#endif
+    });
+    ffi_mod->entries["has"] = fn_val([ffi_sym](const auto& a) -> Value {
+      return (a.size() >= 2 && ffi_sym(a[0].as_int(), a[1].to_str()) != nullptr);
+    });
+    ffi_mod->entries["call_i64_0"] = fn_val([ffi_sym](const auto& a) -> Value {
+      if (a.size() < 2) return int64_t(0);
+      auto fn = reinterpret_cast<int64_t(*)()>(ffi_sym(a[0].as_int(), a[1].to_str()));
+      return fn ? fn() : int64_t(0);
+    });
+    ffi_mod->entries["call_i64_1"] = fn_val([ffi_sym](const auto& a) -> Value {
+      if (a.size() < 3) return int64_t(0);
+      auto fn = reinterpret_cast<int64_t(*)(int64_t)>(ffi_sym(a[0].as_int(), a[1].to_str()));
+      return fn ? fn(a[2].as_int()) : int64_t(0);
+    });
+    ffi_mod->entries["call_i64_2"] = fn_val([ffi_sym](const auto& a) -> Value {
+      if (a.size() < 4) return int64_t(0);
+      auto fn = reinterpret_cast<int64_t(*)(int64_t, int64_t)>(ffi_sym(a[0].as_int(), a[1].to_str()));
+      return fn ? fn(a[2].as_int(), a[3].as_int()) : int64_t(0);
+    });
+    ffi_mod->entries["call_i64_3"] = fn_val([ffi_sym](const auto& a) -> Value {
+      if (a.size() < 5) return int64_t(0);
+      auto fn = reinterpret_cast<int64_t(*)(int64_t, int64_t, int64_t)>(ffi_sym(a[0].as_int(), a[1].to_str()));
+      return fn ? fn(a[2].as_int(), a[3].as_int(), a[4].as_int()) : int64_t(0);
+    });
+    ffi_mod->entries["call_f64_0"] = fn_val([ffi_sym](const auto& a) -> Value {
+      if (a.size() < 2) return 0.0;
+      auto fn = reinterpret_cast<double(*)()>(ffi_sym(a[0].as_int(), a[1].to_str()));
+      return fn ? fn() : 0.0;
+    });
+    ffi_mod->entries["call_f64_1"] = fn_val([ffi_sym](const auto& a) -> Value {
+      if (a.size() < 3) return 0.0;
+      auto fn = reinterpret_cast<double(*)(double)>(ffi_sym(a[0].as_int(), a[1].to_str()));
+      return fn ? fn(a[2].as_double()) : 0.0;
+    });
+    ffi_mod->entries["call_f64_2"] = fn_val([ffi_sym](const auto& a) -> Value {
+      if (a.size() < 4) return 0.0;
+      auto fn = reinterpret_cast<double(*)(double, double)>(ffi_sym(a[0].as_int(), a[1].to_str()));
+      return fn ? fn(a[2].as_double(), a[3].as_double()) : 0.0;
+    });
+    ffi_mod->entries["call_f64_3"] = fn_val([ffi_sym](const auto& a) -> Value {
+      if (a.size() < 5) return 0.0;
+      auto fn = reinterpret_cast<double(*)(double, double, double)>(ffi_sym(a[0].as_int(), a[1].to_str()));
+      return fn ? fn(a[2].as_double(), a[3].as_double(), a[4].as_double()) : 0.0;
+    });
+    ffi_mod->entries["call_str_0"] = fn_val([ffi_sym](const auto& a) -> Value {
+      if (a.size() < 2) return std::string("");
+      auto fn = reinterpret_cast<const char*(*)()>(ffi_sym(a[0].as_int(), a[1].to_str()));
+      const char* r = fn ? fn() : nullptr;
+      return std::string(r ? r : "");
+    });
+    ffi_mod->entries["call_str_1"] = fn_val([ffi_sym](const auto& a) -> Value {
+      if (a.size() < 3) return std::string("");
+      auto fn = reinterpret_cast<const char*(*)(const char*)>(ffi_sym(a[0].as_int(), a[1].to_str()));
+      std::string in = a[2].to_str();
+      const char* r = fn ? fn(in.c_str()) : nullptr;
+      return std::string(r ? r : "");
+    });
+    root->vars["ffi"] = ffi_mod;
 
     // ---- crypto ----
     auto crypto_mod = make_module();

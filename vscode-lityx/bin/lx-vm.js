@@ -713,7 +713,7 @@ class LityxVM {
     const g = {
       width: 640,
       height: 480,
-      title: 'Lityx 2D',
+      title: 'Lityx Game',
       rgb: Buffer.alloc(640 * 480 * 3),
       initialized: false,
       open: false,
@@ -721,14 +721,25 @@ class LityxVM {
       cursorVisible: true,
       targetFps: 0,
       frameCount: 0,
+      triCount: 0,
       mouseX: 0,
       mouseY: 0,
+      mouseDx: 0,
+      mouseDy: 0,
+      mouseWheel: 0,
       mouseLeft: false,
       mouseRight: false,
+      mouseMiddle: false,
       lastDelta: 0.016,
       currentFps: 60.0,
+      startTp: process.hrtime.bigint(),
       lastTp: process.hrtime.bigint(),
       mockKeys: new Map(),
+      prevMockKeys: new Map(),
+      camX: 0, camY: 1.8, camZ: 6, camYaw: 0, camPitch: 0, camRoll: 0, camFov: 70,
+      nearClip: 0.1, farClip: 250, backfaceCull: true, wireframe: false,
+      skyTop: [12, 18, 42], skyBot: [34, 52, 88],
+      meshes: [],
     };
     const putPx = (x, y, r, gr, b) => {
       const ix = Math.trunc(x), iy = Math.trunc(y);
@@ -737,6 +748,19 @@ class LityxVM {
       g.rgb[idx] = Math.max(0, Math.min(255, Math.trunc(r)));
       g.rgb[idx + 1] = Math.max(0, Math.min(255, Math.trunc(gr)));
       g.rgb[idx + 2] = Math.max(0, Math.min(255, Math.trunc(b)));
+    };
+    const blendPx = (x, y, r, gr, b, a) => {
+      const ix = Math.trunc(x), iy = Math.trunc(y), ia = Math.trunc(a);
+      if (!g.initialized || ix < 0 || iy < 0 || ix >= g.width || iy >= g.height || ia <= 0) return;
+      if (ia >= 255) { putPx(ix, iy, r, gr, b); return; }
+      const idx = (iy * g.width + ix) * 3;
+      const cr = Math.max(0, Math.min(255, Math.trunc(r)));
+      const cg = Math.max(0, Math.min(255, Math.trunc(gr)));
+      const cb = Math.max(0, Math.min(255, Math.trunc(b)));
+      const al = Math.min(255, ia), inv = 255 - al;
+      g.rgb[idx] = Math.trunc((cr * al + g.rgb[idx] * inv) / 255);
+      g.rgb[idx + 1] = Math.trunc((cg * al + g.rgb[idx + 1] * inv) / 255);
+      g.rgb[idx + 2] = Math.trunc((cb * al + g.rgb[idx + 2] * inv) / 255);
     };
     const GLYPHS = {
       '0': [0x3E, 0x51, 0x49, 0x45, 0x3E], '1': [0x00, 0x42, 0x7F, 0x40, 0x00],
@@ -998,7 +1022,7 @@ class LityxVM {
         set_title: (t) => { g.title = String(t || 'Lityx 2D'); },
         set_cursor: (v) => { g.cursorVisible = Boolean(v); },
         limit_fps: (fps) => { const f = Math.trunc(Number(fps) || 0); g.targetFps = f > 0 ? Math.min(f, 240) : 0; },
-        init: (title = 'Lityx 2D', w = 640, h = 480) => {
+        init: (title = 'Lityx Game', w = 640, h = 480) => {
           g.title = String(title);
           g.width = Math.max(1, Math.trunc(Number(w) || 640));
           g.height = Math.max(1, Math.trunc(Number(h) || 480));
@@ -1006,7 +1030,10 @@ class LityxVM {
           g.initialized = true;
           g.open = true;
           g.frameCount = 0;
-          g.lastTp = process.hrtime.bigint();
+          g.triCount = 0;
+          g.prevMockKeys.clear();
+          g.startTp = process.hrtime.bigint();
+          g.lastTp = g.startTp;
           return true;
         },
         is_open: () => g.open,
@@ -1025,10 +1052,39 @@ class LityxVM {
           for (let py = y0; py < y0 + hh; py++)
             for (let px = x0; px < x0 + ww; px++) putPx(px, py, r, gr, b);
         },
+        rect_alpha: (x, y, w, h, r, gr, b, a) => {
+          const x0 = Math.trunc(x), y0 = Math.trunc(y), ww = Math.trunc(w), hh = Math.trunc(h);
+          for (let py = y0; py < y0 + hh; py++)
+            for (let px = x0; px < x0 + ww; px++) blendPx(px, py, r, gr, b, a);
+        },
         rect_outline: (x, y, w, h, r, gr, b) => {
           const x0 = Math.trunc(x), y0 = Math.trunc(y), ww = Math.trunc(w), hh = Math.trunc(h);
           for (let px = x0; px < x0 + ww; px++) { putPx(px, y0, r, gr, b); putPx(px, y0 + hh - 1, r, gr, b); }
           for (let py = y0; py < y0 + hh; py++) { putPx(x0, py, r, gr, b); putPx(x0 + ww - 1, py, r, gr, b); }
+        },
+        rounded_rect: (x, y, w, h, rad, r, gr, b) => {
+          const x0 = Math.trunc(x), y0 = Math.trunc(y), ww = Math.trunc(w), hh = Math.trunc(h);
+          const rr = Math.max(0, Math.min(Math.trunc(rad), Math.trunc(Math.min(ww, hh) / 2)));
+          for (let py = y0; py < y0 + hh; py++) {
+            for (let px = x0; px < x0 + ww; px++) {
+              let inside = true;
+              if (rr > 0) {
+                const cx = px < x0 + rr ? x0 + rr : (px >= x0 + ww - rr ? x0 + ww - rr - 1 : px);
+                const cy = py < y0 + rr ? y0 + rr : (py >= y0 + hh - rr ? y0 + hh - rr - 1 : py);
+                if (cx !== px && cy !== py) inside = (px - cx) * (px - cx) + (py - cy) * (py - cy) <= rr * rr;
+              }
+              if (inside) putPx(px, py, r, gr, b);
+            }
+          }
+        },
+        gradient_rect: (x, y, w, h, r1, g1, b1, r2, g2, b2, vert) => {
+          const x0 = Math.trunc(x), y0 = Math.trunc(y), ww = Math.trunc(w), hh = Math.trunc(h);
+          for (let py = 0; py < hh; py++) {
+            for (let px = 0; px < ww; px++) {
+              const t = vert ? (hh > 1 ? py / (hh - 1) : 0) : (ww > 1 ? px / (ww - 1) : 0);
+              putPx(x0 + px, y0 + py, r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t);
+            }
+          }
         },
         circle: (cx, cy, rad, r, gr, b) => {
           const icx = Math.trunc(cx), icy = Math.trunc(cy), ir = Math.trunc(rad);
@@ -1036,6 +1092,41 @@ class LityxVM {
           for (let dy = -ir; dy <= ir; dy++)
             for (let dx = -ir; dx <= ir; dx++)
               if (dx * dx + dy * dy <= r2) putPx(icx + dx, icy + dy, r, gr, b);
+        },
+        circle_outline: (cx, cy, rad, r, gr, b) => {
+          const icx = Math.trunc(cx), icy = Math.trunc(cy), ir = Math.trunc(rad);
+          if (ir <= 0) { putPx(icx, icy, r, gr, b); return; }
+          let x = ir, y = 0, err = 1 - ir;
+          while (x >= y) {
+            putPx(icx + x, icy + y, r, gr, b); putPx(icx + y, icy + x, r, gr, b);
+            putPx(icx - y, icy + x, r, gr, b); putPx(icx - x, icy + y, r, gr, b);
+            putPx(icx - x, icy - y, r, gr, b); putPx(icx - y, icy - x, r, gr, b);
+            putPx(icx + y, icy - x, r, gr, b); putPx(icx + x, icy - y, r, gr, b);
+            y++;
+            if (err < 0) err += 2 * y + 1; else { x--; err += 2 * (y - x) + 1; }
+          }
+        },
+        ellipse: (cx, cy, rx, ry, r, gr, b) => {
+          const icx = Math.trunc(cx), icy = Math.trunc(cy), irx = Math.trunc(rx), iry = Math.trunc(ry);
+          if (irx <= 0 || iry <= 0) return;
+          for (let dy = -iry; dy <= iry; dy++)
+            for (let dx = -irx; dx <= irx; dx++)
+              if ((dx * dx) / (irx * irx) + (dy * dy) / (iry * iry) <= 1.0) putPx(icx + dx, icy + dy, r, gr, b);
+        },
+        triangle: (x1, y1, x2, y2, x3, y3, r, gr, b) => {
+          if (!g.initialized) return;
+          const ax = Math.trunc(x1), ay = Math.trunc(y1), bx = Math.trunc(x2), by = Math.trunc(y2), cx = Math.trunc(x3), cy = Math.trunc(y3);
+          const minx = Math.max(0, Math.min(ax, bx, cx)), maxx = Math.min(g.width - 1, Math.max(ax, bx, cx));
+          const miny = Math.max(0, Math.min(ay, by, cy)), maxy = Math.min(g.height - 1, Math.max(ay, by, cy));
+          const area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+          if (Math.abs(area) < 1e-6) return;
+          for (let py = miny; py <= maxy; py++)
+            for (let px = minx; px <= maxx; px++) {
+              const w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) / area;
+              const w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) / area;
+              const w2 = 1 - w0 - w1;
+              if (w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6) putPx(px, py, r, gr, b);
+            }
         },
         line: (x1, y1, x2, y2, r, gr, b) => {
           let ax = Math.trunc(x1), ay = Math.trunc(y1);
@@ -1050,6 +1141,41 @@ class LityxVM {
             if (e2 >= dy) { err += dy; ax += sx; }
             if (e2 <= dx) { err += dx; ay += sy; }
           }
+        },
+        line_thick: (x1, y1, x2, y2, th, r, gr, b) => {
+          let ax = Math.trunc(x1), ay = Math.trunc(y1);
+          const bx = Math.trunc(x2), by = Math.trunc(y2);
+          const rad = Math.max(0, Math.trunc((Math.trunc(th) - 1) / 2)), r2 = rad * rad;
+          const dx = Math.abs(bx - ax), sx = ax < bx ? 1 : -1;
+          const dy = -Math.abs(by - ay), sy = ay < by ? 1 : -1;
+          let err = dx + dy;
+          while (true) {
+            for (let oy = -rad; oy <= rad; oy++)
+              for (let ox = -rad; ox <= rad; ox++)
+                if (ox * ox + oy * oy <= r2) putPx(ax + ox, ay + oy, r, gr, b);
+            if (ax === bx && ay === by) break;
+            const e2 = 2 * err;
+            if (e2 >= dy) { err += dy; ax += sx; }
+            if (e2 <= dx) { err += dx; ay += sy; }
+          }
+        },
+        bar: (x, y, w, h, ratio, fgr, fgg, fgb, bgr, bgg, bgb) => {
+          const x0 = Math.trunc(x), y0 = Math.trunc(y), ww = Math.trunc(w), hh = Math.trunc(h);
+          if (ww <= 0 || hh <= 0) return;
+          const t = Math.max(0, Math.min(1, Number(ratio) || 0));
+          for (let py = y0; py < y0 + hh; py++)
+            for (let px = x0; px < x0 + ww; px++) putPx(px, py, bgr, bgg, bgb);
+          const fw = Math.round((ww - 2) * t);
+          if (fw > 0 && hh > 2)
+            for (let py = y0 + 1; py < y0 + hh - 1; py++)
+              for (let px = x0 + 1; px < x0 + 1 + fw; px++) putPx(px, py, fgr, fgg, fgb);
+        },
+        panel: (x, y, w, h, bgr, bgg, bgb, br, bg, bb, a) => {
+          const x0 = Math.trunc(x), y0 = Math.trunc(y), ww = Math.trunc(w), hh = Math.trunc(h);
+          for (let py = y0; py < y0 + hh; py++)
+            for (let px = x0; px < x0 + ww; px++) blendPx(px, py, bgr, bgg, bgb, a);
+          for (let px = x0; px < x0 + ww; px++) { putPx(px, y0, br, bg, bb); putPx(px, y0 + hh - 1, br, bg, bb); }
+          for (let py = y0; py < y0 + hh; py++) { putPx(x0, py, br, bg, bb); putPx(x0 + ww - 1, py, br, bg, bb); }
         },
         text: (x, y, msg, r, gr, b) => {
           let cx = Math.trunc(x);
@@ -1076,11 +1202,139 @@ class LityxVM {
             cx += 6 * sc;
           }
         },
+        text_center: (cx, y, msg, scale, r, gr, b) => {
+          const s = String(msg);
+          const sc = Math.max(1, Math.min(12, Math.trunc(Number(scale) || 1)));
+          let x = Math.trunc(cx - (s.length * 6 * sc - sc) / 2);
+          const cy = Math.trunc(y);
+          for (const rawCh of s) {
+            const cols = GLYPHS[rawCh.toUpperCase()] || [0, 0, 0, 0, 0];
+            for (let c = 0; c < 5; c++)
+              for (let row = 0; row < 7; row++)
+                if ((cols[c] >> row) & 1)
+                  for (let sy = 0; sy < sc; sy++)
+                    for (let sx = 0; sx < sc; sx++) putPx(x + c * sc + sx, cy + row * sc + sy, r, gr, b);
+            x += 6 * sc;
+          }
+        },
+        begin_3d: () => { g.triCount = 0; },
+        end_3d: () => {},
+        set_aa: () => {},
+        set_shadows: () => {},
+        set_shadow_res: () => {},
+        set_bloom: () => {},
+        set_tonemap: () => {},
+        set_material: () => {},
+        tex_new: () => 0,
+        tex_free: () => {},
+        tex_set_pixel: () => {},
+        tex_load_bmp: () => 0,
+        tex_procedural: () => 0,
+        bind_texture: () => {},
+        set_camera3d: (x, y, z, yaw, pitch, fov) => {
+          g.camX = Number(x) || 0; g.camY = Number(y) || 0; g.camZ = Number(z) || 0;
+          g.camYaw = Number(yaw) || 0; g.camPitch = Math.max(-89, Math.min(89, Number(pitch) || 0));
+          g.camRoll = 0; g.camFov = Math.max(20, Math.min(130, Number(fov) || 70));
+        },
+        set_camera3d_roll: (x, y, z, yaw, pitch, roll, fov) => {
+          g.camX = Number(x) || 0; g.camY = Number(y) || 0; g.camZ = Number(z) || 0;
+          g.camYaw = Number(yaw) || 0; g.camPitch = Math.max(-89, Math.min(89, Number(pitch) || 0));
+          g.camRoll = Number(roll) || 0; g.camFov = Math.max(20, Math.min(130, Number(fov) || 70));
+        },
+        look_at3d: (tx, ty, tz) => {
+          const dx = tx - g.camX, dy = ty - g.camY, dz = tz - g.camZ;
+          g.camYaw = (Math.atan2(dx, -dz) * 180) / Math.PI;
+          g.camPitch = Math.max(-89, Math.min(89, (Math.atan2(dy, Math.hypot(dx, dz)) * 180) / Math.PI));
+        },
+        camera_move: (fwd, right, up) => {
+          const yr = (g.camYaw * Math.PI) / 180;
+          g.camX += Math.sin(yr) * fwd + Math.cos(yr) * right;
+          g.camZ += -Math.cos(yr) * fwd + Math.sin(yr) * right;
+          g.camY += up;
+        },
+        camera_rotate: (dyaw, dpitch) => {
+          g.camYaw += Number(dyaw) || 0;
+          g.camPitch = Math.max(-89, Math.min(89, g.camPitch + (Number(dpitch) || 0)));
+        },
+        camera_x: () => g.camX,
+        camera_y: () => g.camY,
+        camera_z: () => g.camZ,
+        camera_yaw: () => g.camYaw,
+        camera_pitch: () => g.camPitch,
+        set_fov: (fov) => { g.camFov = Math.max(20, Math.min(130, Number(fov) || 70)); },
+        set_clip_planes: (n, f) => { g.nearClip = Math.max(0.02, Number(n) || 0.1); g.farClip = Math.max(g.nearClip + 1, Number(f) || 250); },
+        set_backface_cull: (en) => { g.backfaceCull = Boolean(en); },
+        set_wireframe: (en) => { g.wireframe = Boolean(en); },
+        set_ambient_light: () => {},
+        set_light_dir: () => {},
+        add_point_light: () => {},
+        clear_lights: () => {},
+        set_fog: () => {},
+        set_sky_gradient: (tr, tg, tb, br, bg, bb) => { g.skyTop = [tr, tg, tb]; g.skyBot = [br, bg, bb]; },
+        draw_sky: () => {
+          if (!g.initialized) return;
+          const focal = (g.height * 0.5) / Math.tan((g.camFov * 0.5 * Math.PI) / 180);
+          const h = Math.max(0, Math.min(g.height, Math.trunc(g.height * 0.5 + focal * Math.tan((g.camPitch * Math.PI) / 180))));
+          for (let y = 0; y < g.height; y++) {
+            const t = y < h ? (h > 0 ? y / h : 1) : 1;
+            const cr = Math.trunc(g.skyTop[0] + (g.skyBot[0] - g.skyTop[0]) * t);
+            const cg = Math.trunc(g.skyTop[1] + (g.skyBot[1] - g.skyTop[1]) * t);
+            const cb = Math.trunc(g.skyTop[2] + (g.skyBot[2] - g.skyTop[2]) * t);
+            for (let x = 0; x < g.width; x++) putPx(x, y, cr, cg, cb);
+          }
+        },
+        box3d: () => { g.triCount += 12; },
+        cube3d: () => { g.triCount += 12; },
+        plane3d: () => { g.triCount += 2; },
+        floor_checker3d: (_x, _y, _z, _s, tiles) => { g.triCount += Math.max(1, Math.trunc(tiles || 1)) ** 2 * 2; },
+        sphere3d: () => { g.triCount += 64; },
+        cylinder3d: () => { g.triCount += 48; },
+        cone3d: () => { g.triCount += 24; },
+        pyramid3d: () => { g.triCount += 6; },
+        torus3d: () => { g.triCount += 96; },
+        terrain3d: () => { g.triCount += 64; },
+        grid3d: () => {},
+        line3d: () => {},
+        triangle3d: () => { g.triCount += 1; },
+        quad3d: () => { g.triCount += 2; },
+        cube_wire3d: () => {},
+        axes3d: () => {},
+        billboard3d: () => { g.triCount += 2; },
+        particle3d: () => { g.triCount += 2; },
+        mesh_new: () => { g.meshes.push([]); return g.meshes.length - 1; },
+        mesh_clear: (id) => { if (g.meshes[id]) g.meshes[id] = []; },
+        mesh_add_tri: (id, ...rest) => { if (g.meshes[id]) g.meshes[id].push(rest); },
+        mesh_add_tri_uv: (id, ...rest) => { if (g.meshes[id]) g.meshes[id].push(rest); },
+        mesh_recompute_normals: () => {},
+        mesh_draw: (id) => { if (g.meshes[id]) g.triCount += g.meshes[id].length; },
+        dist3d: (x1, y1, z1, x2, y2, z2) => Math.hypot(x2 - x1, y2 - y1, z2 - z1),
+        collide_aabb3d: (x1, y1, z1, w1, h1, d1, x2, y2, z2, w2, h2, d2) =>
+          Math.abs(x1 - x2) * 2 < (w1 + w2) && Math.abs(y1 - y2) * 2 < (h1 + h2) && Math.abs(z1 - z2) * 2 < (d1 + d2),
+        collide_sphere3d: (x1, y1, z1, r1, x2, y2, z2, r2) => {
+          const dx = x1 - x2, dy = y1 - y2, dz = z1 - z2;
+          return dx * dx + dy * dy + dz * dz <= (r1 + r2) * (r1 + r2);
+        },
+        ray_sphere_hit: (ox, oy, oz, dx, dy, dz, cx, cy, cz, r) => {
+          const len = Math.hypot(dx, dy, dz) || 1;
+          const ndx = dx / len, ndy = dy / len, ndz = dz / len;
+          const ocx = ox - cx, ocy = oy - cy, ocz = oz - cz;
+          const b = ocx * ndx + ocy * ndy + ocz * ndz;
+          const c = ocx * ocx + ocy * ocy + ocz * ocz - r * r;
+          const disc = b * b - c;
+          if (disc < 0) return -1;
+          const s = Math.sqrt(disc);
+          if (-b - s >= 0) return -b - s;
+          return -b + s >= 0 ? -b + s : -1;
+        },
+        project_x3d: () => -1,
+        project_y3d: () => -1,
+        triangle_count: () => g.triCount,
         present: () => {
           if (!g.initialized) return;
+          g.prevMockKeys = new Map(g.mockKeys);
           const now = process.hrtime.bigint();
           const dt = Number(now - g.lastTp) / 1e9;
-          g.lastDelta = dt > 0 ? dt : 0.001;
+          g.lastDelta = dt > 0 ? Math.min(dt, 0.25) : 0.001;
           g.currentFps = dt > 0.0001 ? 1.0 / dt : 60.0;
           g.lastTp = now;
           g.frameCount++;
@@ -1089,7 +1343,7 @@ class LityxVM {
         save_frame: (outPath) => {
           if (!g.initialized || !outPath) return false;
           const p = String(outPath);
-          if (p.endsWith('.bmp')) {
+          if (p.toLowerCase().endsWith('.bmp')) {
             const rowBytes = (g.width * 3 + 3) & ~3;
             const imgSize = rowBytes * g.height;
             const fileSize = 54 + imgSize;
@@ -1121,18 +1375,30 @@ class LityxVM {
           return true;
         },
         key_down: (k) => Boolean(g.mockKeys.get(String(k).toUpperCase())),
+        key_pressed: (k) => { const u = String(k).toUpperCase(); return Boolean(g.mockKeys.get(u)) && !Boolean(g.prevMockKeys.get(u)); },
+        key_released: (k) => { const u = String(k).toUpperCase(); return !Boolean(g.mockKeys.get(u)) && Boolean(g.prevMockKeys.get(u)); },
         mock_key: (k, down) => { g.mockKeys.set(String(k).toUpperCase(), Boolean(down)); },
         mouse_x: () => g.mouseX,
         mouse_y: () => g.mouseY,
-        mouse_down: (btn = 'LEFT') => String(btn).toUpperCase() === 'RIGHT' ? g.mouseRight : g.mouseLeft,
+        mouse_dx: () => g.mouseDx,
+        mouse_dy: () => g.mouseDy,
+        mouse_wheel: () => g.mouseWheel,
+        mouse_down: (btn = 'LEFT') => {
+          const u = String(btn).toUpperCase();
+          if (u === 'RIGHT') return g.mouseRight;
+          if (u === 'MIDDLE') return g.mouseMiddle;
+          return g.mouseLeft;
+        },
         collide_rect: (x1, y1, w1, h1, x2, y2, w2, h2) =>
           x1 < x2 + w2 && x1 + w1 > x2 && y1 < y2 + h2 && y1 + h1 > y2,
+        collide_point_rect: (px, py, x, y, w, h) => px >= x && px < x + w && py >= y && py < y + h,
         collide_circle: (x1, y1, r1, x2, y2, r2) => {
           const dx = x1 - x2, dy = y1 - y2;
           return dx * dx + dy * dy <= (r1 + r2) * (r1 + r2);
         },
         fps: () => g.currentFps,
         delta: () => g.lastDelta,
+        time_elapsed: () => g.initialized ? Number(process.hrtime.bigint() - g.startTp) / 1e9 : 0,
         frame_count: () => g.frameCount,
         width: () => g.width,
         height: () => g.height,
@@ -1148,6 +1414,21 @@ class LityxVM {
         basename: (p) => path.basename(String(p)),
         dirname: (p) => path.dirname(String(p)),
         ext: (p) => path.extname(String(p)),
+      },
+      ffi: {
+        load: () => 0,
+        close: () => false,
+        has: () => false,
+        call_i64_0: () => 0,
+        call_i64_1: () => 0,
+        call_i64_2: () => 0,
+        call_i64_3: () => 0,
+        call_f64_0: () => 0.0,
+        call_f64_1: () => 0.0,
+        call_f64_2: () => 0.0,
+        call_f64_3: () => 0.0,
+        call_str_0: () => '',
+        call_str_1: () => '',
       },
     };
   }

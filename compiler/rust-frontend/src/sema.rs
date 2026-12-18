@@ -7,7 +7,7 @@ use std::path::Path;
 
 const STDLIB_MODULES: &[&str] = &[
     "math", "io", "gc", "str", "sys", "random", "time", "os", "json", "http", "ligame", "crypto",
-    "path",
+    "path", "ffi",
 ];
 
 #[derive(Debug, Clone)]
@@ -656,12 +656,28 @@ impl SemanticContext {
                                 _ => Ok(TypeExpr::Void),
                             },
                             TypeExpr::Named(ref m) if m == "__mod_ligame" => match field.as_str() {
-                                "init" | "is_open" | "save_frame" | "key_down" | "mouse_down"
-                                | "collide_rect" | "collide_circle" => Ok(TypeExpr::Bool),
-                                "fps" | "delta" => Ok(TypeExpr::Float),
-                                "frame_count" | "width" | "height" | "mouse_x" | "mouse_y" => {
+                                "init" | "is_open" | "save_frame" | "key_down" | "key_pressed"
+                                | "key_released" | "mouse_down" | "collide_rect"
+                                | "collide_point_rect" | "collide_circle"
+                                | "collide_aabb3d" | "collide_sphere3d" => Ok(TypeExpr::Bool),
+                                "fps" | "delta" | "time_elapsed" | "camera_x" | "camera_y"
+                                | "camera_z" | "camera_yaw" | "camera_pitch" | "dist3d"
+                                | "ray_sphere_hit" => Ok(TypeExpr::Float),
+                                "frame_count" | "width" | "height" | "mouse_x" | "mouse_y"
+                                | "mouse_dx" | "mouse_dy" | "mouse_wheel" | "mesh_new"
+                                | "project_x3d" | "project_y3d" | "triangle_count"
+                                | "tex_new" | "tex_load_bmp" | "tex_procedural" => {
                                     Ok(TypeExpr::Int)
                                 }
+                                _ => Ok(TypeExpr::Void),
+                            },
+                            TypeExpr::Named(ref m) if m == "__mod_ffi" => match field.as_str() {
+                                "load" | "call_i64_0" | "call_i64_1" | "call_i64_2"
+                                | "call_i64_3" => Ok(TypeExpr::Int),
+                                "call_f64_0" | "call_f64_1" | "call_f64_2"
+                                | "call_f64_3" => Ok(TypeExpr::Float),
+                                "close" | "has" => Ok(TypeExpr::Bool),
+                                "call_str_0" | "call_str_1" => Ok(TypeExpr::Str),
                                 _ => Ok(TypeExpr::Void),
                             },
                             TypeExpr::Named(ref m) if m == "__mod_crypto" => Ok(TypeExpr::Str),

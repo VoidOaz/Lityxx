@@ -1,38 +1,70 @@
-## LiGame 3D API (initial renderer)
+# LiGame 2D & 3D Ultra Engine (Lityx)
 
-LiGame's initial 3D implementation is a CPU software rasterizer over the existing framebuffer. It provides a perspective camera, depth buffer, transformed cube meshes, flat directional lighting, planes, and UV-style latitude/longitude sphere tessellation. This is a foundational renderer, not yet a GPU renderer or a full production engine.
+`ligame` is Lityx's standalone native C++17 2D & 3D game engine — compiled directly into Lityx native executables via the Rust/LLVM backend and built into the sub-10ms `lx-fast` native runner (`1.2.0-ligame3d-ultra`).
 
-```lx
-import ligame;
+## What's New in 3D Ultra (`1.2.0-ligame3d-ultra`)
 
-ligame.init("3D Test", 1280, 720);
-ligame.set_camera3d(0.0, 1.7, 6.0, 0.0, 0.0, 70.0);
+1. **Deferred HDR Rendering Pipeline (`begin_3d()` / `end_3d()`)**:
+   - Calling `ligame.end_3d()` (or any 2D draw call / `present()`) executes the full multi-pass HDR pipeline before crisp 2D HUD overlays are drawn.
+2. **Real Shadows (Pass 1 — Directional PCF Shadow Map)**:
+   - Orthographic directional shadow map (`512x512` default, configurable via `set_shadow_res(res)`).
+   - Slope-scaled depth bias prevents shadow acne; `3x3` PCF sampling produces soft realistic shadow edges.
+3. **Perspective-Correct Textures & PBR-like Materials (Pass 2)**:
+   - Perspective-correct UV mapping (`u/z, v/z, 1/z`) with bilinear filtering.
+   - Smooth interpolated vertex normals on spheres, cylinders, cones, tori, terrain, and `mesh_recompute_normals()`.
+   - Built-in subtle surface grain and edge beveling even when `tex_id == 0` so objects never look like flat solid plastic.
+   - Hemisphere sky/ground ambient bounce, shadowed directional Blinn-Phong + metallic specular tint, dynamic point lights, Fresnel rim highlight, HDR emissive glow, smoothstep atmospheric fog, and sun disc + corona halo.
+4. **HDR Bloom, ACES Tone Mapping & Anti-Aliasing (Pass 3)**:
+   - **Bloom (`set_bloom`)**: Quarter-resolution soft bright-pass extract → 2× separable 7-tap H+V Gaussian blur → bilinear additive upsample.
+   - **ACES Filmic Tone Mapping (`set_tonemap`)**: Natural highlight roll-off, vignette, and fast linear↔sRGB gamma.
+   - **Anti-Aliasing (`set_aa`)**: `0` = Off, `1` = FXAA edge smoothing (default), `2` = 2× SSAA supersampling.
+5. **Exact Perspective Horizon Fix**:
+   - Replaced the old approximate sky formula with exact perspective projection (`height * 0.5 + focal * tan(pitch)`) + horizon scatter band so camera pitch and 3D ground geometry always align truthfully.
 
-while (ligame.is_open()) {
-    ligame.clear(8, 12, 24);
-    ligame.begin_3d();
-    ligame.plane3d(0.0, 0.0, -8.0, 20.0, 20.0, 30, 45, 65);
-    ligame.cube3d(0.0, 1.0, -8.0, 2.0, 0.0, 25.0, 0.0, 60, 180, 240);
-    ligame.sphere3d(3.0, 1.0, -10.0, 0.8, 12, 240, 90, 130);
-    ligame.present();
-}
+## 3D Ultra API Reference
 
-ligame.close();
+### Quality, Post-Processing & Materials
+- `ligame.end_3d()` — Flush queued 3D scene through shadows → HDR lighting → bloom → ACES → AA
+- `ligame.set_aa(mode)` — `0` = Off, `1` = FXAA (default), `2` = 2× SSAA
+- `ligame.set_shadows(enabled)` — Enable/disable directional PCF shadow mapping
+- `ligame.set_shadow_res(res)` — Shadow map resolution (`128`..`2048`, default `512`)
+- `ligame.set_bloom(enabled, threshold, intensity)` — HDR bloom glow controls
+- `ligame.set_tonemap(enabled)` — Toggle ACES filmic tone mapping
+- `ligame.set_material(roughness, metallic, emissive)` — Active PBR-like surface material
+
+### Textures & UV Meshes
+- `ligame.tex_new(width, height)` -> `int` texture ID
+- `ligame.tex_free(tex_id)`
+- `ligame.tex_set_pixel(tex_id, x, y, r, g, b, a)`
+- `ligame.tex_load_bmp(path)` -> `int` texture ID (24/32-bit uncompressed BMP)
+- `ligame.tex_procedural(kind, size, r1, g1, b1, r2, g2, b2)` -> `int` texture ID
+  - `0` = Beveled architectural deck tile
+  - `1` = Brushed sci-fi metal plating with rivets
+  - `2` = Stone / brick masonry with FBM grain
+  - `3` = Wood grain planks
+  - `4` = Organic grass / moss FBM
+  - `5` = Crystal / hexagonal energy grid
+  - `6` = Water / plasma caustic ripples
+  - `7` = Hazard stripes / carbon diagonal weave
+- `ligame.bind_texture(tex_id)` — Bind texture (`0` disables texture sampling)
+- `ligame.mesh_add_tri_uv(id, x1,y1,z1,u1,v1, x2,y2,z2,u2,v2, x3,y3,z3,u3,v3, r,g,b)`
+- `ligame.mesh_recompute_normals(id)` — Compute smooth area-weighted vertex normals
+
+### Camera, Lighting, Primitives & Collision
+- Camera: `begin_3d`, `set_camera3d`, `set_camera3d_roll`, `look_at3d`, `camera_move`, `camera_rotate`, `camera_x/y/z/yaw/pitch`, `set_fov`, `set_clip_planes`, `set_backface_cull`, `set_wireframe`
+- Atmosphere: `set_ambient_light`, `set_light_dir`, `add_point_light`, `clear_lights`, `set_fog`, `set_sky_gradient`, `draw_sky`
+- Primitives: `cube3d`, `box3d`, `plane3d`, `floor_checker3d`, `sphere3d`, `cylinder3d`, `cone3d`, `pyramid3d`, `torus3d`, `terrain3d`, `grid3d`, `line3d`, `triangle3d`, `quad3d`, `cube_wire3d`, `axes3d`, `billboard3d`, `particle3d`
+- Meshes: `mesh_new`, `mesh_clear`, `mesh_add_tri`, `mesh_add_tri_uv`, `mesh_recompute_normals`, `mesh_draw`
+- Math/Physics: `dist3d`, `collide_aabb3d`, `collide_sphere3d`, `ray_sphere_hit`, `project_x3d`, `project_y3d`, `triangle_count`
+
+## Interactive Demo
+
+See [`examples/src/main/sky_runner_3d.lx`](../examples/src/main/sky_runner_3d.lx) for a full 3D Ultra game with procedural textures, metallic hover craft, emissive bloom crystals, soft PCF shadows, FXAA/SSAA switching (`X`), shadow toggle (`G`), bloom toggle (`B`), and wireframe toggle (`F`).
+
+## Windows Rebuild Note
+
+To rebuild the bundled `vscode-lityx\bin\lx-native.exe` on Windows with Rust + LLVM:
+
+```powershell
+scripts\build-vsix-windows.ps1
 ```
-
-Available 3D calls:
-
-- `ligame.set_camera3d(x, y, z, yaw_degrees, pitch_degrees, fov_degrees)`
-- `ligame.begin_3d()` — clears the depth buffer for the new 3D pass.
-- `ligame.cube3d(x, y, z, size, rot_x, rot_y, rot_z, r, g, b)`
-- `ligame.plane3d(x, y, z, width, depth, r, g, b)` — horizontal plane.
-- `ligame.sphere3d(x, y, z, radius, segments, r, g, b)`
-
-Coordinates use Y as the up axis. Camera yaw and pitch are in degrees. FOV is clamped to 25–120 degrees. `begin_3d()` should be called once per frame before drawing 3D geometry. The 2D drawing functions can then be used for HUD overlays before `present()`.
-
-
-## Runtime selection
-
-The native C++ runtime contains the CPU 3D rasterizer. The Fast VM currently implements the 2D LiGame surface only. The VS Code extension and Windows launcher therefore detect `begin_3d`, `set_camera3d`, `cube3d`, `plane3d`, and `sphere3d` calls and route those files to the embedded native compiler (`lx-native.exe run <file>`). Native execution requires `clang++` and `llc` to be available in `PATH`, because the compiler builds the C++ runtime and links the generated LLVM IR at run time.
-
-The LiGame 3D smoke test checks actual framebuffer pixels against the configured clear color; it does not treat a correctly sized but empty framebuffer as a passing render.

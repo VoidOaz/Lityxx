@@ -8,11 +8,25 @@ add_library(lityx_rt STATIC
   src/lityx_gc.cpp
   src/lityx_runtime.cpp
   src/lityx_stdlib.cpp
+  src/lityx_c_api.cpp
 )
 
+add_library(lityx_rt_shared SHARED
+  src/lityx_gc.cpp
+  src/lityx_runtime.cpp
+  src/lityx_stdlib.cpp
+  src/lityx_c_api.cpp
+)
+target_compile_definitions(lityx_rt_shared PRIVATE LITYX_BUILD_SHARED)
+
 target_include_directories(lityx_rt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(lityx_rt_shared PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(WIN32)
   target_link_libraries(lityx_rt PUBLIC gdi32 user32 ws2_32)
+  target_link_libraries(lityx_rt_shared PUBLIC gdi32 user32 ws2_32)
+else()
+  target_link_libraries(lityx_rt PUBLIC ${CMAKE_DL_LIBS})
+  target_link_libraries(lityx_rt_shared PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
 include(CTest)

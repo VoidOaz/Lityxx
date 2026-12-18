@@ -242,6 +242,7 @@ impl Lexer {
         let kind = match word.as_str() {
             "package" => TokenKind::Package,
             "import" => TokenKind::Import,
+            "export" => TokenKind::Export,
             "fn" => TokenKind::Fn,
             "class" => TokenKind::Class,
             "enum" => TokenKind::Enum,

@@ -1,0 +1,36 @@
+package examples.interop.math_engine;
+
+import math;
+import crypto;
+
+// Build shared library + auto-generated C header:
+//   lx build math_engine.lx --shared -o libmath_engine.so   (Linux)
+//   lx build math_engine.lx --shared -o math_engine.dll     (Windows)
+
+export fn fast_add(int a, int b) -> int {
+    return a + b;
+}
+
+export fn compute_series(int n, float scale) -> float {
+    float acc = 0.0;
+    int i = 1;
+    while (i <= n) {
+        acc += math.sin(i * 0.01) * scale;
+        i += 1;
+    }
+    return acc;
+}
+
+export fn hash_label(str text) -> str {
+    return crypto.sha256(text);
+}
+
+export fn is_prime(int n) -> bool {
+    if (n < 2) { return false; }
+    int d = 2;
+    while (d * d <= n) {
+        if (n % d == 0) { return false; }
+        d += 1;
+    }
+    return true;
+}

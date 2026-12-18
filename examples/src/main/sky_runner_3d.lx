@@ -1,0 +1,630 @@
+package src.main.sky_runner_3d;
+
+import ligame;
+import math;
+
+const SCREEN_WIDTH = 960;
+const SCREEN_HEIGHT = 540;
+const ARENA_HALF = 18.0;
+const DEG2RAD = 0.0174532925;
+const TOTAL_CORES = 8;
+
+if (!ligame.init("Lityx: Sky Core 3D", SCREEN_WIDTH, SCREEN_HEIGHT)) {
+    print("Failed to initialize LiGame 3D window.");
+} else {
+    ligame.set_title("Lityx: Sky Core 3D");
+    ligame.limit_fps(60);
+
+    // Atmosphere, sky gradient, lighting & distance fog
+    ligame.set_sky_gradient(10, 20, 58, 56, 98, 162);
+    ligame.set_ambient_light(0.30, 210, 228, 255);
+    ligame.set_light_dir(-0.48, 0.82, 0.44, 255, 244, 218, 1.05);
+    ligame.set_fog(true, 26.0, 72.0, 38, 68, 118);
+    ligame.set_clip_planes(0.15, 160.0);
+
+    // LiGame 3D Ultra post-processing & anti-aliasing defaults
+    int aa_mode = 1; // 0 = OFF, 1 = FXAA, 2 = 2x SSAA
+    bool shadows_on = true;
+    bool bloom_on = true;
+    ligame.set_aa(aa_mode);
+    ligame.set_shadows(shadows_on);
+    ligame.set_shadow_res(512);
+    ligame.set_bloom(bloom_on, 0.72, 0.68);
+    ligame.set_tonemap(true);
+
+    // Procedural PBR-style surface textures (128x128 tileable)
+    int tex_deck = ligame.tex_procedural(0, 128, 30, 44, 70, 54, 78, 116);
+    int tex_metal = ligame.tex_procedural(1, 128, 66, 86, 118, 126, 152, 192);
+    int tex_masonry = ligame.tex_procedural(2, 128, 54, 74, 108, 86, 112, 154);
+    int tex_hills = ligame.tex_procedural(4, 128, 42, 92, 74, 74, 148, 106);
+    int tex_crystal = ligame.tex_procedural(5, 128, 48, 178, 245, 182, 252, 255);
+    int tex_hazard = ligame.tex_procedural(7, 128, 224, 58, 76, 48, 26, 36);
+    int tex_plasma = ligame.tex_procedural(6, 128, 55, 220, 140, 195, 255, 220);
+
+    // Custom faceted diamond mesh for collectible energy cores
+    int core_mesh = ligame.mesh_new();
+    ligame.mesh_add_tri_uv(core_mesh, -0.55, 0.0, 0.0, 0.0, 0.5, 0.55, 0.0, 0.0, 1.0, 0.5, 0.0, 0.95, 0.0, 0.5, 0.0, 110, 248, 255);
+    ligame.mesh_add_tri_uv(core_mesh, 0.55, 0.0, 0.0, 1.0, 0.5, -0.55, 0.0, 0.0, 0.0, 0.5, 0.0, -0.95, 0.0, 0.5, 1.0, 48, 175, 245);
+    ligame.mesh_add_tri_uv(core_mesh, 0.0, 0.0, -0.55, 0.0, 0.5, 0.0, 0.0, 0.55, 1.0, 0.5, 0.0, 0.95, 0.0, 0.5, 0.0, 190, 255, 255);
+    ligame.mesh_add_tri_uv(core_mesh, 0.0, 0.0, 0.55, 1.0, 0.5, 0.0, 0.0, -0.55, 0.0, 0.5, 0.0, -0.95, 0.0, 0.5, 1.0, 38, 130, 225);
+    ligame.mesh_recompute_normals(core_mesh);
+
+    // Custom swept-wing hover craft mesh for the player
+    int ship_mesh = ligame.mesh_new();
+    // Main fuselage nose & deck
+    ligame.mesh_add_tri_uv(ship_mesh, 0.0, 0.12, -1.2, 0.5, 0.0, -0.45, 0.05, 0.55, 0.2, 1.0, 0.45, 0.05, 0.55, 0.8, 1.0, 110, 225, 255);
+    ligame.mesh_add_tri_uv(ship_mesh, 0.0, 0.12, -1.2, 0.5, 0.0, 0.45, 0.05, 0.55, 1.0, 1.0, 0.0, 0.42, 0.15, 0.5, 0.6, 220, 246, 255);
+    ligame.mesh_add_tri_uv(ship_mesh, 0.0, 0.12, -1.2, 0.5, 0.0, 0.0, 0.42, 0.15, 0.5, 0.6, -0.45, 0.05, 0.55, 0.0, 1.0, 150, 232, 255);
+    // Swept wings
+    ligame.mesh_add_tri_uv(ship_mesh, -0.35, 0.08, -0.2, 0.2, 0.2, -1.25, -0.08, 0.65, 0.0, 1.0, -0.35, 0.08, 0.65, 0.4, 1.0, 75, 175, 245);
+    ligame.mesh_add_tri_uv(ship_mesh, 0.35, 0.08, -0.2, 0.8, 0.2, 0.35, 0.08, 0.65, 0.6, 1.0, 1.25, -0.08, 0.65, 1.0, 1.0, 75, 175, 245);
+    // Rear engine cowl & vertical fin
+    ligame.mesh_add_tri_uv(ship_mesh, -0.45, 0.05, 0.55, 0.0, 1.0, 0.0, 0.42, 0.15, 0.5, 0.0, 0.45, 0.05, 0.55, 1.0, 1.0, 48, 112, 192);
+    ligame.mesh_add_tri_uv(ship_mesh, 0.0, 0.42, 0.15, 0.2, 0.2, -0.06, 0.78, 0.72, 0.5, 0.0, 0.06, 0.08, 0.72, 0.8, 1.0, 255, 195, 85);
+    // Underbelly
+    ligame.mesh_add_tri_uv(ship_mesh, 0.0, 0.12, -1.2, 0.5, 0.0, 0.45, 0.05, 0.55, 1.0, 1.0, -0.45, 0.05, 0.55, 0.0, 1.0, 42, 88, 152);
+    ligame.mesh_recompute_normals(ship_mesh);
+
+    // Player state
+    float px = 0.0;
+    float py = 1.1;
+    float pz = 12.5;
+    float vy = 0.0;
+    float yaw = 0.0;
+    float tilt = 0.0;
+    int hp = 100;
+    int score = 0;
+    int collected = 0;
+    float hurt_timer = 0.0;
+    float pulse_timer = 0.0;
+    float pulse_cd = 0.0;
+    bool grounded = true;
+    bool wireframe = false;
+    bool top_cam = false;
+    int game_state = 0; // 0 = playing, 1 = victory, 2 = game over
+    float t_elapsed = 0.0;
+    float finish_time = 0.0;
+
+    // Spark burst state
+    float burst_x = 0.0;
+    float burst_y = 0.0;
+    float burst_z = 0.0;
+    float burst_timer = 0.0;
+    int burst_r = 120;
+    int burst_g = 245;
+    int burst_b = 255;
+
+    // 8 Energy Core flags & fixed arena coordinates
+    bool c0 = true; float c0x = -11.0; float c0z = 8.0;
+    bool c1 = true; float c1x = 11.0;  float c1z = 8.0;
+    bool c2 = true; float c2x = -13.0; float c2z = -2.0;
+    bool c3 = true; float c3x = 13.0;  float c3z = -2.0;
+    bool c4 = true; float c4x = -9.5;  float c4z = -12.0;
+    bool c5 = true; float c5x = 9.5;   float c5z = -12.0;
+    bool c6 = true; float c6x = 0.0;   float c6z = -14.0;
+    bool c7 = true; float c7x = 0.0;   float c7z = 5.5;
+
+    // 3 Patrolling Sentinel Drones
+    float d0x = -7.0; float d0z = 2.0;  float d0_stun = 0.0;
+    float d1x = 7.0;  float d1z = -6.0; float d1_stun = 0.0;
+    float d2x = 0.0;  float d2z = -9.0; float d2_stun = 0.0;
+
+    // Reusable frame locals
+    float dt = 0.016;
+    float rad = 0.0;
+    float fx = 0.0;
+    float fz = -1.0;
+    float move_speed = 11.5;
+    float turn_speed = 128.0;
+    float hover_y = 0.0;
+    float bob = 0.0;
+    float cam_x = 0.0;
+    float cam_y = 6.2;
+    float cam_z = 20.5;
+    float hit_d = -1.0;
+    float dx = 0.0;
+    float dz = 0.0;
+    float len_d = 1.0;
+    float hp_ratio = 1.0;
+    float core_ratio = 0.0;
+    float spin = 0.0;
+    float portal_r = 1.6;
+    int rx = 0;
+    int ry = 0;
+    int rmap_x = SCREEN_WIDTH - 138;
+    int rmap_y = 16;
+    int rmap_s = 122;
+    int rmap_cx = rmap_x + 61;
+    int rmap_cy = rmap_y + 61;
+    int b_px = 0;
+    int b_py = 0;
+    int i = 0;
+    float ang = 0.0;
+    float s_x = 0.0;
+    float s_y = 0.0;
+    float s_z = 0.0;
+    bool fire_pressed = false;
+    bool portal_ready = false;
+    bool hit_enemy = false;
+
+    while (ligame.is_open()) {
+        dt = ligame.delta();
+        if (dt > 0.05) {
+            dt = 0.05;
+        }
+        if (dt < 0.001) {
+            dt = 0.016;
+        }
+
+        if (ligame.key_down("ESC")) {
+            ligame.close();
+        }
+        if (ligame.key_pressed("F")) {
+            wireframe = !wireframe;
+            ligame.set_wireframe(wireframe);
+        }
+        if (ligame.key_pressed("C")) {
+            top_cam = !top_cam;
+        }
+        if (ligame.key_pressed("G")) {
+            shadows_on = !shadows_on;
+            ligame.set_shadows(shadows_on);
+        }
+        if (ligame.key_pressed("B")) {
+            bloom_on = !bloom_on;
+            ligame.set_bloom(bloom_on, 0.72, 0.68);
+        }
+        if (ligame.key_pressed("X")) {
+            aa_mode = (aa_mode + 1) % 3;
+            ligame.set_aa(aa_mode);
+        }
+
+        // Restart game with R
+        if (ligame.key_pressed("R")) {
+            px = 0.0;
+            py = 1.1;
+            pz = 12.5;
+            vy = 0.0;
+            yaw = 0.0;
+            tilt = 0.0;
+            hp = 100;
+            score = 0;
+            collected = 0;
+            hurt_timer = 0.0;
+            pulse_timer = 0.0;
+            pulse_cd = 0.0;
+            burst_timer = 0.0;
+            grounded = true;
+            game_state = 0;
+            t_elapsed = 0.0;
+            finish_time = 0.0;
+            c0 = true; c1 = true; c2 = true; c3 = true;
+            c4 = true; c5 = true; c6 = true; c7 = true;
+            d0_stun = 0.0; d1_stun = 0.0; d2_stun = 0.0;
+        }
+
+        if (game_state == 0) {
+            t_elapsed += dt;
+            if (hurt_timer > 0.0) { hurt_timer -= dt; }
+            if (pulse_timer > 0.0) { pulse_timer -= dt; }
+            if (pulse_cd > 0.0) { pulse_cd -= dt; }
+            if (burst_timer > 0.0) { burst_timer -= dt; }
+
+            // Steering
+            tilt = tilt * 0.85;
+            if (ligame.key_down("A") || ligame.key_down("LEFT")) {
+                yaw -= turn_speed * dt;
+                tilt = 22.0;
+            }
+            if (ligame.key_down("D") || ligame.key_down("RIGHT")) {
+                yaw += turn_speed * dt;
+                tilt = -22.0;
+            }
+
+            rad = yaw * DEG2RAD;
+            fx = math.sin(rad);
+            fz = -math.cos(rad);
+
+            if (ligame.key_down("W") || ligame.key_down("UP")) {
+                px += fx * move_speed * dt;
+                pz += fz * move_speed * dt;
+            }
+            if (ligame.key_down("S") || ligame.key_down("DOWN")) {
+                px -= fx * (move_speed * 0.65) * dt;
+                pz -= fz * (move_speed * 0.65) * dt;
+            }
+
+            // Clamp inside arena walls
+            if (px < -ARENA_HALF + 1.4) { px = -ARENA_HALF + 1.4; }
+            if (px > ARENA_HALF - 1.4)  { px = ARENA_HALF - 1.4; }
+            if (pz < -ARENA_HALF + 1.4) { pz = -ARENA_HALF + 1.4; }
+            if (pz > ARENA_HALF - 1.4)  { pz = ARENA_HALF - 1.4; }
+
+            // Jump & gravity
+            if (ligame.key_pressed("SPACE") && grounded) {
+                vy = 9.4;
+                grounded = false;
+            }
+            vy -= 22.0 * dt;
+            py += vy * dt;
+            if (py <= 1.1) {
+                py = 1.1;
+                vy = 0.0;
+                grounded = true;
+            }
+
+            // Pulse beam laser attack (raycast against sentinel drones)
+            fire_pressed = ligame.key_pressed("K") || ligame.mouse_down("LEFT");
+            if (fire_pressed && pulse_cd <= 0.0) {
+                pulse_timer = 0.22;
+                pulse_cd = 0.55;
+
+                hit_d = ligame.ray_sphere_hit(px, py, pz, fx, 0.0, fz, d0x, 1.3, d0z, 1.45);
+                if (hit_d >= 0.0 && hit_d <= 16.0 && d0_stun <= 0.0) {
+                    d0_stun = 3.6;
+                    score += 50;
+                    burst_x = d0x; burst_y = 1.3; burst_z = d0z;
+                    burst_r = 255; burst_g = 215; burst_b = 90; burst_timer = 0.45;
+                }
+                hit_d = ligame.ray_sphere_hit(px, py, pz, fx, 0.0, fz, d1x, 1.3, d1z, 1.45);
+                if (hit_d >= 0.0 && hit_d <= 16.0 && d1_stun <= 0.0) {
+                    d1_stun = 3.6;
+                    score += 50;
+                    burst_x = d1x; burst_y = 1.3; burst_z = d1z;
+                    burst_r = 255; burst_g = 215; burst_b = 90; burst_timer = 0.45;
+                }
+                hit_d = ligame.ray_sphere_hit(px, py, pz, fx, 0.0, fz, d2x, 1.3, d2z, 1.45);
+                if (hit_d >= 0.0 && hit_d <= 16.0 && d2_stun <= 0.0) {
+                    d2_stun = 3.6;
+                    score += 50;
+                    burst_x = d2x; burst_y = 1.3; burst_z = d2z;
+                    burst_r = 255; burst_g = 215; burst_b = 90; burst_timer = 0.45;
+                }
+            }
+
+            // Update sentinel patrols
+            if (d0_stun > 0.0) {
+                d0_stun -= dt;
+            } else {
+                d0x = -6.5 + math.sin(t_elapsed * 1.15) * 8.5;
+                d0z = 3.5 + math.cos(t_elapsed * 0.9) * 5.5;
+            }
+            if (d1_stun > 0.0) {
+                d1_stun -= dt;
+            } else {
+                d1x = 6.5 + math.cos(t_elapsed * 1.25) * 8.0;
+                d1z = -5.5 + math.sin(t_elapsed * 1.1) * 6.5;
+            }
+            if (d2_stun > 0.0) {
+                d2_stun -= dt;
+            } else {
+                d2x = math.sin(t_elapsed * 1.45) * 11.5;
+                d2z = -9.5 + math.cos(t_elapsed * 0.8) * 3.8;
+            }
+
+            // Collect energy cores
+            if (c0 && ligame.collide_sphere3d(px, py, pz, 1.35, c0x, 1.4, c0z, 0.95)) {
+                c0 = false; collected += 1; score += 100; if (hp < 100) { hp += 10; if (hp > 100) { hp = 100; } }
+                burst_x = c0x; burst_y = 1.5; burst_z = c0z; burst_r = 100; burst_g = 248; burst_b = 255; burst_timer = 0.45;
+            }
+            if (c1 && ligame.collide_sphere3d(px, py, pz, 1.35, c1x, 1.4, c1z, 0.95)) {
+                c1 = false; collected += 1; score += 100; if (hp < 100) { hp += 10; if (hp > 100) { hp = 100; } }
+                burst_x = c1x; burst_y = 1.5; burst_z = c1z; burst_r = 100; burst_g = 248; burst_b = 255; burst_timer = 0.45;
+            }
+            if (c2 && ligame.collide_sphere3d(px, py, pz, 1.35, c2x, 1.4, c2z, 0.95)) {
+                c2 = false; collected += 1; score += 100; if (hp < 100) { hp += 10; if (hp > 100) { hp = 100; } }
+                burst_x = c2x; burst_y = 1.5; burst_z = c2z; burst_r = 100; burst_g = 248; burst_b = 255; burst_timer = 0.45;
+            }
+            if (c3 && ligame.collide_sphere3d(px, py, pz, 1.35, c3x, 1.4, c3z, 0.95)) {
+                c3 = false; collected += 1; score += 100; if (hp < 100) { hp += 10; if (hp > 100) { hp = 100; } }
+                burst_x = c3x; burst_y = 1.5; burst_z = c3z; burst_r = 100; burst_g = 248; burst_b = 255; burst_timer = 0.45;
+            }
+            if (c4 && ligame.collide_sphere3d(px, py, pz, 1.35, c4x, 1.4, c4z, 0.95)) {
+                c4 = false; collected += 1; score += 100; if (hp < 100) { hp += 10; if (hp > 100) { hp = 100; } }
+                burst_x = c4x; burst_y = 1.5; burst_z = c4z; burst_r = 100; burst_g = 248; burst_b = 255; burst_timer = 0.45;
+            }
+            if (c5 && ligame.collide_sphere3d(px, py, pz, 1.35, c5x, 1.4, c5z, 0.95)) {
+                c5 = false; collected += 1; score += 100; if (hp < 100) { hp += 10; if (hp > 100) { hp = 100; } }
+                burst_x = c5x; burst_y = 1.5; burst_z = c5z; burst_r = 100; burst_g = 248; burst_b = 255; burst_timer = 0.45;
+            }
+            if (c6 && ligame.collide_sphere3d(px, py, pz, 1.35, c6x, 1.4, c6z, 0.95)) {
+                c6 = false; collected += 1; score += 100; if (hp < 100) { hp += 10; if (hp > 100) { hp = 100; } }
+                burst_x = c6x; burst_y = 1.5; burst_z = c6z; burst_r = 100; burst_g = 248; burst_b = 255; burst_timer = 0.45;
+            }
+            if (c7 && ligame.collide_sphere3d(px, py, pz, 1.35, c7x, 1.4, c7z, 0.95)) {
+                c7 = false; collected += 1; score += 100; if (hp < 100) { hp += 10; if (hp > 100) { hp = 100; } }
+                burst_x = c7x; burst_y = 1.5; burst_z = c7z; burst_r = 100; burst_g = 248; burst_b = 255; burst_timer = 0.45;
+            }
+
+            // Sentinel drone damage checks
+            hit_enemy = false;
+            if (hurt_timer <= 0.0) {
+                if (d0_stun <= 0.0 && ligame.collide_sphere3d(px, py, pz, 1.0, d0x, 1.3, d0z, 1.05)) {
+                    dx = px - d0x; dz = pz - d0z; hit_enemy = true;
+                } else if (d1_stun <= 0.0 && ligame.collide_sphere3d(px, py, pz, 1.0, d1x, 1.3, d1z, 1.05)) {
+                    dx = px - d1x; dz = pz - d1z; hit_enemy = true;
+                } else if (d2_stun <= 0.0 && ligame.collide_sphere3d(px, py, pz, 1.0, d2x, 1.3, d2z, 1.05)) {
+                    dx = px - d2x; dz = pz - d2z; hit_enemy = true;
+                }
+                if (hit_enemy) {
+                    hp -= 25;
+                    hurt_timer = 1.1;
+                    len_d = math.sqrt(dx * dx + dz * dz);
+                    if (len_d < 0.01) { len_d = 1.0; dx = 0.0; dz = 1.0; }
+                    px += (dx / len_d) * 2.4;
+                    pz += (dz / len_d) * 2.4;
+                    vy = 4.2;
+                    grounded = false;
+                    burst_x = px; burst_y = py; burst_z = pz;
+                    burst_r = 255; burst_g = 85; burst_b = 95; burst_timer = 0.45;
+                    if (hp <= 0) {
+                        hp = 0;
+                        game_state = 2;
+                        finish_time = t_elapsed;
+                    }
+                }
+            }
+
+            // Portal victory check
+            portal_ready = collected >= TOTAL_CORES;
+            if (portal_ready && ligame.collide_sphere3d(px, py, pz, 1.3, 0.0, 2.2, -1.5, 2.3)) {
+                score += 500 + hp * 5;
+                game_state = 1;
+                finish_time = t_elapsed;
+            }
+        } else {
+            t_elapsed += dt * 0.45;
+        }
+
+        // Camera setup (chase 3D or high tactical view)
+        rad = yaw * DEG2RAD;
+        fx = math.sin(rad);
+        fz = -math.cos(rad);
+        if (top_cam) {
+            cam_x = px * 0.65;
+            cam_y = 22.0;
+            cam_z = pz * 0.65 + 18.0;
+            ligame.set_camera3d(cam_x, cam_y, cam_z, 0.0, -48.0, 65.0);
+            ligame.look_at3d(px, 0.5, pz - 1.5);
+        } else {
+            cam_x = px - fx * 9.0;
+            cam_y = py + 4.2;
+            cam_z = pz - fz * 9.0;
+            ligame.set_camera3d(cam_x, cam_y, cam_z, yaw, -16.0, 68.0);
+            ligame.look_at3d(px + fx * 3.0, py + 0.3, pz + fz * 3.0);
+        }
+
+        // Dynamic point lights: player ship + central portal
+        ligame.clear_lights();
+        ligame.add_point_light(px, py + 1.2, pz, 12.0, 95, 220, 255, 1.35);
+        if (collected >= TOTAL_CORES) {
+            ligame.add_point_light(0.0, 3.0, -1.5, 22.0, 95, 255, 165, 2.0);
+        } else {
+            ligame.add_point_light(0.0, 3.0, -1.5, 16.0, 255, 195, 100, 1.3);
+        }
+
+        // Render 3D scene (deferred HDR shadow + lighting + bloom + ACES + FXAA pipeline)
+        ligame.begin_3d();
+        ligame.draw_sky();
+
+        // Ground deck (beveled sci-fi tile texture, semi-matte metallic)
+        ligame.bind_texture(tex_deck);
+        ligame.set_material(0.55, 0.18, 0.0);
+        ligame.floor_checker3d(0.0, 0.0, 0.0, ARENA_HALF * 2.0, 12, 210, 224, 244, 150, 168, 198);
+        ligame.bind_texture(0);
+        ligame.set_material(0.35, 0.25, 0.25);
+        ligame.grid3d(0.0, 0.03, 0.0, ARENA_HALF * 2.0, 12, 72, 138, 212);
+
+        // Distant sculpted terrain hills (organic grass/moss texture, matte)
+        ligame.bind_texture(tex_hills);
+        ligame.set_material(0.90, 0.0, 0.0);
+        ligame.terrain3d(0.0, -0.5, -28.0, 56.0, 16.0, 14, 3.4, 200, 232, 210);
+        ligame.terrain3d(-30.0, -0.5, -8.0, 14.0, 42.0, 10, 2.8, 175, 205, 225);
+        ligame.terrain3d(30.0, -0.5, -8.0, 14.0, 42.0, 10, 2.8, 175, 205, 225);
+
+        // Arena perimeter rails (stone masonry texture)
+        ligame.bind_texture(tex_masonry);
+        ligame.set_material(0.68, 0.12, 0.0);
+        ligame.box3d(0.0, 0.55, -ARENA_HALF, ARENA_HALF * 2.0, 1.1, 0.7, 0.0, 0.0, 0.0, 210, 224, 242);
+        ligame.box3d(0.0, 0.55, ARENA_HALF, ARENA_HALF * 2.0, 1.1, 0.7, 0.0, 0.0, 0.0, 210, 224, 242);
+        ligame.box3d(-ARENA_HALF, 0.55, 0.0, 0.7, 1.1, ARENA_HALF * 2.0, 0.0, 0.0, 0.0, 210, 224, 242);
+        ligame.box3d(ARENA_HALF, 0.55, 0.0, 0.7, 1.1, ARENA_HALF * 2.0, 0.0, 0.0, 0.0, 210, 224, 242);
+
+        // Four corner beacon towers (brushed metal shafts + emissive crystal tips)
+        ligame.bind_texture(tex_metal);
+        ligame.set_material(0.32, 0.68, 0.0);
+        ligame.cylinder3d(-ARENA_HALF, 2.6, -ARENA_HALF, 0.9, 5.2, 12, 195, 212, 232);
+        ligame.cylinder3d(ARENA_HALF, 2.6, -ARENA_HALF, 0.9, 5.2, 12, 195, 212, 232);
+        ligame.cylinder3d(-ARENA_HALF, 2.6, ARENA_HALF, 0.9, 5.2, 12, 195, 212, 232);
+        ligame.cylinder3d(ARENA_HALF, 2.6, ARENA_HALF, 0.9, 5.2, 12, 195, 212, 232);
+        ligame.bind_texture(tex_crystal);
+        ligame.set_material(0.20, 0.25, 1.35);
+        ligame.cone3d(-ARENA_HALF, 6.2, -ARENA_HALF, 1.2, 2.2, 12, 95, 225, 255);
+        ligame.cone3d(ARENA_HALF, 6.2, -ARENA_HALF, 1.2, 2.2, 12, 95, 225, 255);
+        ligame.cone3d(-ARENA_HALF, 6.2, ARENA_HALF, 1.2, 2.2, 12, 255, 185, 85);
+        ligame.cone3d(ARENA_HALF, 6.2, ARENA_HALF, 1.2, 2.2, 12, 255, 185, 85);
+
+        // Central extraction portal & monolith plinth
+        spin = t_elapsed * 65.0;
+        portal_r = 1.65;
+        ligame.bind_texture(tex_metal);
+        ligame.set_material(0.35, 0.65, 0.0);
+        ligame.cylinder3d(0.0, 0.25, -1.5, 2.7, 0.5, 16, 170, 190, 220);
+        if (collected >= TOTAL_CORES) {
+            portal_r = 2.0 + math.sin(t_elapsed * 4.0) * 0.15;
+            ligame.bind_texture(tex_plasma);
+            ligame.set_material(0.18, 0.30, 1.65);
+            ligame.torus3d(0.0, 2.55, -1.5, portal_r, 0.34, 20, 12, 0.0, spin * 1.4, 0.0, 90, 255, 165);
+            ligame.sphere3d(0.0, 2.55, -1.5, 0.72, 14, 195, 255, 225);
+            ligame.bind_texture(0);
+            ligame.billboard3d(0.0, 2.55, -1.5, 1.8, 120, 255, 190);
+        } else {
+            ligame.bind_texture(tex_metal);
+            ligame.set_material(0.26, 0.78, 0.25);
+            ligame.torus3d(0.0, 2.55, -1.5, portal_r, 0.28, 20, 12, spin * 0.4, spin, 0.0, 148, 182, 240);
+            ligame.bind_texture(tex_crystal);
+            ligame.set_material(0.18, 0.25, 1.25);
+            ligame.pyramid3d(0.0, 1.4, -1.5, 1.6, 1.9, spin * 0.5, 185, 138, 255);
+        }
+
+        // Collectible Energy Cores (textured emissive faceted mesh -> bloom halos)
+        bob = math.sin(t_elapsed * 3.4) * 0.28;
+        ligame.bind_texture(tex_crystal);
+        ligame.set_material(0.16, 0.30, 1.55);
+        if (c0) { ligame.mesh_draw(core_mesh, c0x, 1.45 + bob, c0z, 0.0, spin * 2.0, 0.0, 0.9, 0.9, 0.9); ligame.billboard3d(c0x, 1.45 + bob, c0z, 0.42, 155, 250, 255); }
+        if (c1) { ligame.mesh_draw(core_mesh, c1x, 1.45 - bob, c1z, 0.0, spin * 2.0, 0.0, 0.9, 0.9, 0.9); ligame.billboard3d(c1x, 1.45 - bob, c1z, 0.42, 155, 250, 255); }
+        if (c2) { ligame.mesh_draw(core_mesh, c2x, 1.45 + bob, c2z, 0.0, spin * 2.0, 0.0, 0.9, 0.9, 0.9); ligame.billboard3d(c2x, 1.45 + bob, c2z, 0.42, 155, 250, 255); }
+        if (c3) { ligame.mesh_draw(core_mesh, c3x, 1.45 - bob, c3z, 0.0, spin * 2.0, 0.0, 0.9, 0.9, 0.9); ligame.billboard3d(c3x, 1.45 - bob, c3z, 0.42, 155, 250, 255); }
+        if (c4) { ligame.mesh_draw(core_mesh, c4x, 1.45 + bob, c4z, 0.0, spin * 2.0, 0.0, 0.9, 0.9, 0.9); ligame.billboard3d(c4x, 1.45 + bob, c4z, 0.42, 155, 250, 255); }
+        if (c5) { ligame.mesh_draw(core_mesh, c5x, 1.45 - bob, c5z, 0.0, spin * 2.0, 0.0, 0.9, 0.9, 0.9); ligame.billboard3d(c5x, 1.45 - bob, c5z, 0.42, 155, 250, 255); }
+        if (c6) { ligame.mesh_draw(core_mesh, c6x, 1.45 + bob, c6z, 0.0, spin * 2.0, 0.0, 0.9, 0.9, 0.9); ligame.billboard3d(c6x, 1.45 + bob, c6z, 0.42, 155, 250, 255); }
+        if (c7) { ligame.mesh_draw(core_mesh, c7x, 1.45 - bob, c7z, 0.0, spin * 2.0, 0.0, 0.9, 0.9, 0.9); ligame.billboard3d(c7x, 1.45 - bob, c7z, 0.42, 155, 250, 255); }
+
+        // Sentinel Drones (hazard-weave textured cubes + glowing wireframe shield)
+        ligame.bind_texture(tex_hazard);
+        if (d0_stun > 0.0) {
+            ligame.set_material(0.28, 0.55, 0.95);
+            ligame.cube3d(d0x, 1.3, d0z, 1.35, spin * 5.0, spin * 6.0, 0.0, 255, 220, 90);
+            ligame.cube_wire3d(d0x, 1.3, d0z, 1.9, 0.0, spin * 4.0, 0.0, 255, 245, 165);
+        } else {
+            ligame.set_material(0.32, 0.62, 0.55);
+            ligame.cube3d(d0x, 1.3, d0z, 1.35, spin * 0.8, spin * 1.4, 0.0, 255, 160, 165);
+            ligame.cube_wire3d(d0x, 1.3, d0z, 1.9, 0.0, -spin * 1.6, 0.0, 255, 130, 115);
+            ligame.billboard3d(d0x, 1.3, d0z, 0.45, 255, 110, 110);
+        }
+        if (d1_stun > 0.0) {
+            ligame.set_material(0.28, 0.55, 0.95);
+            ligame.cube3d(d1x, 1.3, d1z, 1.35, spin * 5.0, spin * 6.0, 0.0, 255, 220, 90);
+            ligame.cube_wire3d(d1x, 1.3, d1z, 1.9, 0.0, spin * 4.0, 0.0, 255, 245, 165);
+        } else {
+            ligame.set_material(0.32, 0.62, 0.55);
+            ligame.cube3d(d1x, 1.3, d1z, 1.35, spin * 0.8, -spin * 1.4, 0.0, 255, 160, 165);
+            ligame.cube_wire3d(d1x, 1.3, d1z, 1.9, 0.0, spin * 1.6, 0.0, 255, 130, 115);
+            ligame.billboard3d(d1x, 1.3, d1z, 0.45, 255, 110, 110);
+        }
+        if (d2_stun > 0.0) {
+            ligame.set_material(0.28, 0.55, 0.95);
+            ligame.cube3d(d2x, 1.3, d2z, 1.35, spin * 5.0, spin * 6.0, 0.0, 255, 220, 90);
+            ligame.cube_wire3d(d2x, 1.3, d2z, 1.9, 0.0, spin * 4.0, 0.0, 255, 245, 165);
+        } else {
+            ligame.set_material(0.32, 0.62, 0.55);
+            ligame.cube3d(d2x, 1.3, d2z, 1.35, spin * 0.8, spin * 1.4, 0.0, 255, 160, 165);
+            ligame.cube_wire3d(d2x, 1.3, d2z, 1.9, 0.0, -spin * 1.6, 0.0, 255, 130, 115);
+            ligame.billboard3d(d2x, 1.3, d2z, 0.45, 255, 110, 110);
+        }
+
+        // Pulse Laser Beam (high emissive for HDR bloom)
+        ligame.bind_texture(0);
+        ligame.set_material(0.10, 0.0, 2.2);
+        if (pulse_timer > 0.0) {
+            ligame.line3d(px, py + 0.1, pz, px + fx * 16.0, py + 0.1, pz + fz * 16.0, 255, 245, 120);
+            ligame.line3d(px + 0.18, py + 0.05, pz, px + fx * 16.0, py + 0.05, pz + fz * 16.0, 110, 245, 255);
+            ligame.billboard3d(px + fx * 1.6, py + 0.1, pz + fz * 1.6, 0.55, 255, 255, 165);
+        }
+
+        // Particle spark burst
+        if (burst_timer > 0.0) {
+            i = 0;
+            while (i < 8) {
+                ang = i * 0.7854 + t_elapsed * 4.0;
+                s_x = burst_x + math.cos(ang) * ((0.5 - burst_timer) * 4.5);
+                s_y = burst_y + math.sin(ang * 2.0) * 0.9 + (0.5 - burst_timer) * 1.4;
+                s_z = burst_z + math.sin(ang) * ((0.5 - burst_timer) * 4.5);
+                ligame.particle3d(s_x, s_y, s_z, 0.34, burst_r, burst_g, burst_b);
+                i += 1;
+            }
+        }
+
+        // Player Hover Craft (brushed metallic hull + glowing thruster)
+        hover_y = py + math.sin(t_elapsed * 5.0) * 0.12;
+        ligame.set_material(0.15, 0.0, 2.0);
+        ligame.billboard3d(px - fx * 0.9, hover_y + 0.05, pz - fz * 0.9, 0.36, 95, 235, 255);
+        ligame.bind_texture(tex_metal);
+        ligame.set_material(0.22, 0.82, 0.12);
+        if (hurt_timer <= 0.0 || math.floor(hurt_timer * 14.0) % 2 == 0) {
+            ligame.mesh_draw(ship_mesh, px, hover_y, pz, 0.0, yaw, tilt, 1.0, 1.0, 1.0);
+        }
+        ligame.bind_texture(0);
+        ligame.set_material(0.55, 0.05, 0.0);
+
+        // Flush shadows + HDR bloom + ACES tone map + FXAA/SSAA before crisp 2D HUD
+        ligame.end_3d();
+
+        // ---- 2D HUD Overlay ----
+        hp_ratio = hp / 100.0;
+        core_ratio = collected / 8.0;
+
+        ligame.panel(16, 16, 286, 102, 10, 16, 30, 82, 178, 255, 195);
+        ligame.text_scaled(28, 25, "SKY CORE 3D ULTRA", 2, 232, 246, 255);
+        ligame.text(28, 46, "HP", 255, 145, 145);
+        ligame.bar(54, 45, 232, 10, hp_ratio, 245, 88, 96, 28, 34, 50);
+        ligame.text(28, 62, "CORE", 125, 242, 255);
+        ligame.bar(62, 61, 224, 10, core_ratio, 88, 235, 255, 28, 34, 50);
+        ligame.text(28, 79, "SCORE " + to_str(score) + "  CORES " + to_str(collected) + "/8", 188, 220, 255);
+        ligame.text(28, 93, "FPS " + to_str(math.floor(ligame.fps())) + "  TRIS " + to_str(ligame.triangle_count()) + "  AA " + to_str(aa_mode), 135, 178, 220);
+
+        // Top-center dynamic objective banner
+        if (game_state == 0) {
+            if (collected >= TOTAL_CORES) {
+                ligame.panel(SCREEN_WIDTH / 2 - 148, 16, 296, 30, 14, 44, 30, 95, 255, 165, 205);
+                ligame.text_center(SCREEN_WIDTH / 2, 26, "PORTAL OPEN! FLY TO CENTER!", 1, 145, 255, 185);
+            } else {
+                ligame.panel(SCREEN_WIDTH / 2 - 134, 16, 268, 30, 12, 20, 38, 86, 168, 245, 185);
+                ligame.text_center(SCREEN_WIDTH / 2, 26, "COLLECT " + to_str(TOTAL_CORES - collected) + " MORE ENERGY CORES", 1, 215, 240, 255);
+            }
+        }
+
+        // Top-right tactical mini-radar
+        ligame.panel(rmap_x, rmap_y, rmap_s, rmap_s, 10, 18, 34, 82, 180, 255, 195);
+        ligame.rect_outline(rmap_x + 6, rmap_y + 6, rmap_s - 12, rmap_s - 12, 52, 86, 130);
+        // Portal dot
+        b_px = rmap_cx;
+        b_py = rmap_cy - 5;
+        if (collected >= TOTAL_CORES) {
+            ligame.circle(b_px, b_py, 5, 95, 255, 165);
+        } else {
+            ligame.circle_outline(b_px, b_py, 4, 175, 145, 255);
+        }
+        // Core dots on radar
+        if (c0) { ligame.circle(rmap_cx + to_int(c0x * 2.8), rmap_cy + to_int(c0z * 2.8), 2, 105, 248, 255); }
+        if (c1) { ligame.circle(rmap_cx + to_int(c1x * 2.8), rmap_cy + to_int(c1z * 2.8), 2, 105, 248, 255); }
+        if (c2) { ligame.circle(rmap_cx + to_int(c2x * 2.8), rmap_cy + to_int(c2z * 2.8), 2, 105, 248, 255); }
+        if (c3) { ligame.circle(rmap_cx + to_int(c3x * 2.8), rmap_cy + to_int(c3z * 2.8), 2, 105, 248, 255); }
+        if (c4) { ligame.circle(rmap_cx + to_int(c4x * 2.8), rmap_cy + to_int(c4z * 2.8), 2, 105, 248, 255); }
+        if (c5) { ligame.circle(rmap_cx + to_int(c5x * 2.8), rmap_cy + to_int(c5z * 2.8), 2, 105, 248, 255); }
+        if (c6) { ligame.circle(rmap_cx + to_int(c6x * 2.8), rmap_cy + to_int(c6z * 2.8), 2, 105, 248, 255); }
+        if (c7) { ligame.circle(rmap_cx + to_int(c7x * 2.8), rmap_cy + to_int(c7z * 2.8), 2, 105, 248, 255); }
+        // Sentinel dots on radar
+        ligame.circle(rmap_cx + to_int(d0x * 2.8), rmap_cy + to_int(d0z * 2.8), 3, 255, 85, 95);
+        ligame.circle(rmap_cx + to_int(d1x * 2.8), rmap_cy + to_int(d1z * 2.8), 3, 255, 85, 95);
+        ligame.circle(rmap_cx + to_int(d2x * 2.8), rmap_cy + to_int(d2z * 2.8), 3, 255, 85, 95);
+        // Player dot + facing line on radar
+        rx = rmap_cx + to_int(px * 2.8);
+        ry = rmap_cy + to_int(pz * 2.8);
+        ligame.line(rx, ry, rx + to_int(fx * 9.0), ry + to_int(fz * 9.0), 255, 255, 160);
+        ligame.circle(rx, ry, 3, 255, 255, 255);
+
+        // Bottom control bar
+        ligame.panel(SCREEN_WIDTH / 2 - 335, SCREEN_HEIGHT - 36, 670, 24, 10, 16, 30, 72, 138, 210, 175);
+        ligame.text_center(SCREEN_WIDTH / 2, SCREEN_HEIGHT - 28, "WASD MOVE  SPACE JUMP  K PULSE  C CAM  G SHADOW  B BLOOM  X AA  F WIRE  R RESET", 1, 165, 208, 248);
+
+        // Victory / Game Over overlay
+        if (game_state == 1) {
+            ligame.panel(SCREEN_WIDTH / 2 - 190, SCREEN_HEIGHT / 2 - 74, 380, 148, 12, 36, 28, 95, 255, 165, 225);
+            ligame.text_center(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 48, "MISSION COMPLETE", 2, 135, 255, 185);
+            ligame.text_center(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 10, "FINAL SCORE: " + to_str(score), 2, 245, 250, 255);
+            ligame.text_center(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 + 22, "TIME: " + to_str(math.floor(finish_time)) + "S   HP: " + to_str(hp), 1, 185, 235, 210);
+            ligame.text_center(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 + 48, "PRESS R TO PLAY AGAIN   ESC EXIT", 1, 220, 255, 230);
+        } else if (game_state == 2) {
+            ligame.panel(SCREEN_WIDTH / 2 - 190, SCREEN_HEIGHT / 2 - 74, 380, 148, 42, 14, 20, 255, 95, 110, 225);
+            ligame.text_center(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 48, "SHIP DESTROYED", 2, 255, 120, 135);
+            ligame.text_center(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 10, "SCORE: " + to_str(score), 2, 245, 245, 255);
+            ligame.text_center(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 + 22, "CORES COLLECTED: " + to_str(collected) + "/8", 1, 245, 185, 190);
+            ligame.text_center(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 + 48, "PRESS R TO RETRY   ESC EXIT", 1, 255, 215, 220);
+        }
+
+        ligame.present();
+    }
+
+    ligame.close();
+}

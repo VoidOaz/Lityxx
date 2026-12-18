@@ -75,7 +75,7 @@
         },
         {
           "name": "keyword.declaration.lityx",
-          "match": "\\b(fn|class|enum|var|const|new)\\b"
+          "match": "\\b(export|fn|class|enum|var|const|new)\\b"
         },
         {
           "name": "variable.language.this.lityx",
@@ -107,7 +107,7 @@
         },
         {
           "name": "support.class.stdlib.lityx",
-          "match": "\\b(math|gc|io|str|sys|random|time|os|json|http|ligame|crypto|path)\\b(?=\\.)"
+          "match": "\\b(math|gc|io|str|sys|random|time|os|json|http|ligame|crypto|path|ffi)\\b(?=\\.)"
         }
       ]
     },

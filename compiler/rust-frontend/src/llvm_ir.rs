@@ -12,6 +12,8 @@ pub struct LlvmEmitter<'a> {
     label_counter: usize,
     block_terminated: bool,
     str_pool: HashMap<String, (String, usize)>,
+    current_label: String,
+    emit_shared: bool,
 }
 
 #[derive(Clone)]
@@ -31,7 +33,14 @@ impl<'a> LlvmEmitter<'a> {
             label_counter: 0,
             block_terminated: false,
             str_pool: HashMap::new(),
+            current_label: "entry".to_string(),
+            emit_shared: false,
         }
+    }
+
+    pub fn with_shared(mut self, shared: bool) -> Self {
+        self.emit_shared = shared;
+        self
     }
 
     fn next_reg(&mut self) -> String {
@@ -42,6 +51,12 @@ impl<'a> LlvmEmitter<'a> {
     fn next_label(&mut self, prefix: &str) -> String {
         self.label_counter += 1;
         format!("{}_{}", prefix, self.label_counter)
+    }
+
+    fn emit_label(&mut self, lbl: &str) {
+        writeln!(self.out, "{}:", lbl).unwrap();
+        self.current_label = lbl.to_string();
+        self.block_terminated = false;
     }
 
     fn intern_cstr(&mut self, text: &str) -> (String, usize) {
@@ -76,6 +91,7 @@ impl<'a> LlvmEmitter<'a> {
             TypeExpr::Float => "double",
             TypeExpr::Bool => "i1",
             TypeExpr::Void => "void",
+            TypeExpr::Named(n) if n.starts_with("__enum_") || n.starts_with("__mod_") => "i64",
             TypeExpr::Str | TypeExpr::Array(_) | TypeExpr::Map | TypeExpr::Dyn | TypeExpr::Named(_) => "ptr",
             _ => "i64",
         }
@@ -173,6 +189,7 @@ impl<'a> LlvmEmitter<'a> {
         writeln!(body, "declare double @lx_math_sqrt(double)").unwrap();
         writeln!(body, "declare double @lx_math_hypot(double, double)").unwrap();
         writeln!(body, "declare i64 @lx_math_abs(i64)").unwrap();
+        writeln!(body, "declare double @lx_math_fabs(double)").unwrap();
         writeln!(body, "declare i64 @lx_math_min(i64, i64)").unwrap();
         writeln!(body, "declare i64 @lx_math_max(i64, i64)").unwrap();
         writeln!(body, "declare i64 @lx_math_clamp(i64, i64, i64)").unwrap();
@@ -239,7 +256,7 @@ impl<'a> LlvmEmitter<'a> {
         writeln!(body, "declare i8 @lx_http_serve_once(i64, i64, ptr, ptr)").unwrap();
         writeln!(body, "declare ptr @lx_http_url_encode(ptr)").unwrap();
         writeln!(body, "declare ptr @lx_http_url_decode(ptr)").unwrap();
-        // ligame 2D engine
+        // ligame 2D & 3D game engine
         writeln!(body, "declare i8 @lx_ligame_init(ptr, i64, i64)").unwrap();
         writeln!(body, "declare void @lx_ligame_set_headless(i8)").unwrap();
         writeln!(body, "declare void @lx_ligame_set_title(ptr)").unwrap();
@@ -249,28 +266,111 @@ impl<'a> LlvmEmitter<'a> {
         writeln!(body, "declare void @lx_ligame_clear(i64, i64, i64)").unwrap();
         writeln!(body, "declare void @lx_ligame_pixel(i64, i64, i64, i64, i64)").unwrap();
         writeln!(body, "declare void @lx_ligame_rect(i64, i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_rect_alpha(i64, i64, i64, i64, i64, i64, i64, i64)").unwrap();
         writeln!(body, "declare void @lx_ligame_rect_outline(i64, i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_rounded_rect(i64, i64, i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_gradient_rect(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i8)").unwrap();
         writeln!(body, "declare void @lx_ligame_circle(i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_circle_outline(i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_ellipse(i64, i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_triangle(i64, i64, i64, i64, i64, i64, i64, i64, i64)").unwrap();
         writeln!(body, "declare void @lx_ligame_line(i64, i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_line_thick(i64, i64, i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_bar(i64, i64, i64, i64, double, i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_panel(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64)").unwrap();
         writeln!(body, "declare void @lx_ligame_text(i64, i64, ptr, i64, i64, i64)").unwrap();
         writeln!(body, "declare void @lx_ligame_text_scaled(i64, i64, ptr, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_text_center(i64, i64, ptr, i64, i64, i64, i64)").unwrap();
+        // ligame 3D pipeline & lighting
         writeln!(body, "declare void @lx_ligame_begin_3d()").unwrap();
         writeln!(body, "declare void @lx_ligame_set_camera3d(double, double, double, double, double, double)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_camera3d_roll(double, double, double, double, double, double, double)").unwrap();
+        writeln!(body, "declare void @lx_ligame_look_at3d(double, double, double)").unwrap();
+        writeln!(body, "declare void @lx_ligame_camera_move(double, double, double)").unwrap();
+        writeln!(body, "declare void @lx_ligame_camera_rotate(double, double)").unwrap();
+        writeln!(body, "declare double @lx_ligame_camera_x()").unwrap();
+        writeln!(body, "declare double @lx_ligame_camera_y()").unwrap();
+        writeln!(body, "declare double @lx_ligame_camera_z()").unwrap();
+        writeln!(body, "declare double @lx_ligame_camera_yaw()").unwrap();
+        writeln!(body, "declare double @lx_ligame_camera_pitch()").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_fov(double)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_clip_planes(double, double)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_backface_cull(i8)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_wireframe(i8)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_ambient_light(double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_light_dir(double, double, double, i64, i64, i64, double)").unwrap();
+        writeln!(body, "declare void @lx_ligame_add_point_light(double, double, double, double, i64, i64, i64, double)").unwrap();
+        writeln!(body, "declare void @lx_ligame_clear_lights()").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_fog(i8, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_sky_gradient(i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_draw_sky()").unwrap();
+        // ligame 3D primitives & meshes
         writeln!(body, "declare void @lx_ligame_cube3d(double, double, double, double, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_box3d(double, double, double, double, double, double, double, double, double, i64, i64, i64)").unwrap();
         writeln!(body, "declare void @lx_ligame_plane3d(double, double, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_floor_checker3d(double, double, double, double, i64, i64, i64, i64, i64, i64, i64)").unwrap();
         writeln!(body, "declare void @lx_ligame_sphere3d(double, double, double, double, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_cylinder3d(double, double, double, double, double, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_cone3d(double, double, double, double, double, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_pyramid3d(double, double, double, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_torus3d(double, double, double, double, double, i64, i64, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_terrain3d(double, double, double, double, double, i64, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_grid3d(double, double, double, double, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_line3d(double, double, double, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_triangle3d(double, double, double, double, double, double, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_quad3d(double, double, double, double, double, double, double, double, double, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_cube_wire3d(double, double, double, double, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_axes3d(double, double, double, double)").unwrap();
+        writeln!(body, "declare void @lx_ligame_billboard3d(double, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_particle3d(double, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare i64 @lx_ligame_mesh_new()").unwrap();
+        writeln!(body, "declare void @lx_ligame_mesh_clear(i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_mesh_add_tri(i64, double, double, double, double, double, double, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_mesh_draw(i64, double, double, double, double, double, double, double, double, double)").unwrap();
+        // ligame 3D Ultra (AA, shadows, bloom, tonemap, materials, textures)
+        writeln!(body, "declare void @lx_ligame_end_3d()").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_aa(i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_shadows(i8)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_shadow_res(i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_bloom(i8, double, double)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_tonemap(i8)").unwrap();
+        writeln!(body, "declare void @lx_ligame_set_material(double, double, double)").unwrap();
+        writeln!(body, "declare i64 @lx_ligame_tex_new(i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_tex_free(i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_tex_set_pixel(i64, i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare i64 @lx_ligame_tex_load_bmp(ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_ligame_tex_procedural(i64, i64, i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_bind_texture(i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_mesh_add_tri_uv(i64, double, double, double, double, double, double, double, double, double, double, double, double, double, double, double, i64, i64, i64)").unwrap();
+        writeln!(body, "declare void @lx_ligame_mesh_recompute_normals(i64)").unwrap();
+        // ligame 3D math, collision, raycast & projection
+        writeln!(body, "declare double @lx_ligame_dist3d(double, double, double, double, double, double)").unwrap();
+        writeln!(body, "declare i8 @lx_ligame_collide_aabb3d(double, double, double, double, double, double, double, double, double, double, double, double)").unwrap();
+        writeln!(body, "declare i8 @lx_ligame_collide_sphere3d(double, double, double, double, double, double, double, double)").unwrap();
+        writeln!(body, "declare double @lx_ligame_ray_sphere_hit(double, double, double, double, double, double, double, double, double, double)").unwrap();
+        writeln!(body, "declare i64 @lx_ligame_project_x3d(double, double, double)").unwrap();
+        writeln!(body, "declare i64 @lx_ligame_project_y3d(double, double, double)").unwrap();
+        writeln!(body, "declare i64 @lx_ligame_triangle_count()").unwrap();
+        // ligame lifecycle, input & stats
         writeln!(body, "declare void @lx_ligame_present()").unwrap();
         writeln!(body, "declare void @lx_ligame_close()").unwrap();
         writeln!(body, "declare i8 @lx_ligame_save_frame(ptr)").unwrap();
         writeln!(body, "declare i8 @lx_ligame_key_down(ptr)").unwrap();
+        writeln!(body, "declare i8 @lx_ligame_key_pressed(ptr)").unwrap();
+        writeln!(body, "declare i8 @lx_ligame_key_released(ptr)").unwrap();
         writeln!(body, "declare void @lx_ligame_mock_key(ptr, i8)").unwrap();
         writeln!(body, "declare i64 @lx_ligame_mouse_x()").unwrap();
         writeln!(body, "declare i64 @lx_ligame_mouse_y()").unwrap();
+        writeln!(body, "declare i64 @lx_ligame_mouse_dx()").unwrap();
+        writeln!(body, "declare i64 @lx_ligame_mouse_dy()").unwrap();
+        writeln!(body, "declare i64 @lx_ligame_mouse_wheel()").unwrap();
         writeln!(body, "declare i8 @lx_ligame_mouse_down(ptr)").unwrap();
         writeln!(body, "declare i8 @lx_ligame_collide_rect(i64, i64, i64, i64, i64, i64, i64, i64)").unwrap();
+        writeln!(body, "declare i8 @lx_ligame_collide_point_rect(i64, i64, i64, i64, i64, i64)").unwrap();
         writeln!(body, "declare i8 @lx_ligame_collide_circle(double, double, double, double, double, double)").unwrap();
         writeln!(body, "declare double @lx_ligame_fps()").unwrap();
         writeln!(body, "declare double @lx_ligame_delta()").unwrap();
+        writeln!(body, "declare double @lx_ligame_time_elapsed()").unwrap();
         writeln!(body, "declare i64 @lx_ligame_frame_count()").unwrap();
         writeln!(body, "declare i64 @lx_ligame_width()").unwrap();
         writeln!(body, "declare i64 @lx_ligame_height()").unwrap();
@@ -283,6 +383,24 @@ impl<'a> LlvmEmitter<'a> {
         writeln!(body, "declare ptr @lx_path_basename(ptr)").unwrap();
         writeln!(body, "declare ptr @lx_path_dirname(ptr)").unwrap();
         writeln!(body, "declare ptr @lx_path_ext(ptr)").unwrap();
+        // C ABI interop & dynamic FFI
+        writeln!(body, "declare i32 @lx_c_init()").unwrap();
+        writeln!(body, "declare i32 @lx_c_is_initialized()").unwrap();
+        writeln!(body, "declare ptr @lx_c_str_new(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_c_str_data(ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_ffi_load(ptr)").unwrap();
+        writeln!(body, "declare i8 @lx_ffi_close(i64)").unwrap();
+        writeln!(body, "declare i8 @lx_ffi_has(i64, ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_ffi_call_i64_0(i64, ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_ffi_call_i64_1(i64, ptr, i64)").unwrap();
+        writeln!(body, "declare i64 @lx_ffi_call_i64_2(i64, ptr, i64, i64)").unwrap();
+        writeln!(body, "declare i64 @lx_ffi_call_i64_3(i64, ptr, i64, i64, i64)").unwrap();
+        writeln!(body, "declare double @lx_ffi_call_f64_0(i64, ptr)").unwrap();
+        writeln!(body, "declare double @lx_ffi_call_f64_1(i64, ptr, double)").unwrap();
+        writeln!(body, "declare double @lx_ffi_call_f64_2(i64, ptr, double, double)").unwrap();
+        writeln!(body, "declare double @lx_ffi_call_f64_3(i64, ptr, double, double, double)").unwrap();
+        writeln!(body, "declare ptr @lx_ffi_call_str_0(i64, ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_ffi_call_str_1(i64, ptr, ptr)").unwrap();
         // sys
         writeln!(body, "declare i64 @lx_clock_ms()").unwrap();
         writeln!(body, "declare void @lx_sys_sleep(i64)").unwrap();
@@ -293,6 +411,9 @@ impl<'a> LlvmEmitter<'a> {
         for imp in &self.sema.imported_programs {
             for f in &imp.functions {
                 self.emit_function(f, None);
+                if f.exported {
+                    self.emit_c_export_wrapper(f);
+                }
             }
             for c in &imp.classes {
                 for m in &c.methods {
@@ -302,6 +423,9 @@ impl<'a> LlvmEmitter<'a> {
         }
         for f in &prog.functions {
             self.emit_function(f, None);
+            if f.exported {
+                self.emit_c_export_wrapper(f);
+            }
         }
         for c in &prog.classes {
             for m in &c.methods {
@@ -309,13 +433,99 @@ impl<'a> LlvmEmitter<'a> {
             }
         }
 
-        self.emit_entrypoint(prog);
+        if !self.emit_shared {
+            self.emit_entrypoint(prog);
+        }
         format!("{}\n{}\n{}", body, self.globals, self.out)
+    }
+
+    fn emit_c_export_wrapper(&mut self, func: &FnDecl) {
+        self.reg_counter = 0;
+        let c_ret = match func.ret_ty {
+            TypeExpr::Float => "double",
+            TypeExpr::Bool => "i8",
+            TypeExpr::Void => "void",
+            TypeExpr::Str => "ptr",
+            _ => "i64",
+        };
+        let mut c_params = Vec::new();
+        for (i, p) in func.params.iter().enumerate() {
+            let pty = match p.ty {
+                TypeExpr::Float => "double",
+                TypeExpr::Bool => "i8",
+                TypeExpr::Str => "ptr",
+                _ => "i64",
+            };
+            c_params.push(format!("{} %carg_{}", pty, i));
+        }
+        writeln!(
+            self.out,
+            "define dllexport {} @{}({}) {{",
+            c_ret,
+            func.name,
+            c_params.join(", ")
+        )
+        .unwrap();
+        writeln!(self.out, "entry:").unwrap();
+        let init_flag = self.next_reg();
+        let is_init = self.next_reg();
+        let lbl_init = self.next_label("cabi_init");
+        let lbl_run = self.next_label("cabi_run");
+        writeln!(self.out, "  {} = call i32 @lx_c_is_initialized()", init_flag).unwrap();
+        writeln!(self.out, "  {} = icmp eq i32 {}, 0", is_init, init_flag).unwrap();
+        writeln!(self.out, "  br i1 {}, label %{}, label %{}", is_init, lbl_init, lbl_run).unwrap();
+        writeln!(self.out, "{}:", lbl_init).unwrap();
+        let _init_res = self.next_reg();
+        writeln!(self.out, "  {} = call i32 @lx_c_init()", _init_res).unwrap();
+        writeln!(self.out, "  br label %{}", lbl_run).unwrap();
+        writeln!(self.out, "{}:", lbl_run).unwrap();
+
+        let mut call_args = Vec::new();
+        for (i, p) in func.params.iter().enumerate() {
+            match p.ty {
+                TypeExpr::Float => call_args.push(format!("double %carg_{}", i)),
+                TypeExpr::Bool => {
+                    let b1 = self.next_reg();
+                    writeln!(self.out, "  {} = icmp ne i8 %carg_{}, 0", b1, i).unwrap();
+                    call_args.push(format!("i1 {}", b1));
+                }
+                TypeExpr::Str => {
+                    let ls = self.next_reg();
+                    writeln!(self.out, "  {} = call ptr @lx_c_str_new(ptr %carg_{})", ls, i).unwrap();
+                    call_args.push(format!("ptr {}", ls));
+                }
+                _ => call_args.push(format!("{} %carg_{}", Self::llvm_ty(&p.ty), i)),
+            }
+        }
+        let lx_ret = Self::llvm_ty(&func.ret_ty);
+        if lx_ret == "void" {
+            writeln!(self.out, "  call void @lx_fn_{}({})", func.name, call_args.join(", ")).unwrap();
+            writeln!(self.out, "  ret void").unwrap();
+        } else {
+            let res = self.next_reg();
+            writeln!(self.out, "  {} = call {} @lx_fn_{}({})", res, lx_ret, func.name, call_args.join(", ")).unwrap();
+            match func.ret_ty {
+                TypeExpr::Bool => {
+                    let b8 = self.next_reg();
+                    writeln!(self.out, "  {} = zext i1 {} to i8", b8, res).unwrap();
+                    writeln!(self.out, "  ret i8 {}", b8).unwrap();
+                }
+                TypeExpr::Str => {
+                    let cs = self.next_reg();
+                    writeln!(self.out, "  {} = call ptr @lx_c_str_data(ptr {})", cs, res).unwrap();
+                    writeln!(self.out, "  ret ptr {}", cs).unwrap();
+                }
+                TypeExpr::Float => writeln!(self.out, "  ret double {}", res).unwrap(),
+                _ => writeln!(self.out, "  ret {} {}", lx_ret, res).unwrap(),
+            }
+        }
+        writeln!(self.out, "}}\n").unwrap();
     }
 
     fn emit_entrypoint(&mut self, prog: &Program) {
         self.reg_counter = 0;
         self.block_terminated = false;
+        self.current_label = "entry".to_string();
         writeln!(self.out, "define i32 @main() {{").unwrap();
         writeln!(self.out, "entry:").unwrap();
         writeln!(self.out, "  call void @lx_rt_init()").unwrap();
@@ -326,13 +536,13 @@ impl<'a> LlvmEmitter<'a> {
         for imp in &self.sema.imported_programs {
             for s in &imp.top_stmts {
                 if !self.block_terminated {
-                    self.emit_stmt(s, &mut env, &mut root_count, None, None);
+                    self.emit_stmt(s, &mut env, &mut root_count, None, None, None);
                 }
             }
         }
         for s in &prog.top_stmts {
             if !self.block_terminated {
-                self.emit_stmt(s, &mut env, &mut root_count, None, None);
+                self.emit_stmt(s, &mut env, &mut root_count, None, None, None);
             }
         }
 
@@ -358,6 +568,7 @@ impl<'a> LlvmEmitter<'a> {
     fn emit_function(&mut self, func: &FnDecl, class_name: Option<&str>) {
         self.reg_counter = 0;
         self.block_terminated = false;
+        self.current_label = "entry".to_string();
         let llvm_name = match class_name {
             Some(c) => format!("@lx_cls_{}_{}", c, func.name),
             None => format!("@lx_fn_{}", func.name),
@@ -420,7 +631,7 @@ impl<'a> LlvmEmitter<'a> {
             if self.block_terminated {
                 break;
             }
-            self.emit_stmt(s, &mut env, &mut root_count, class_name, None);
+            self.emit_stmt(s, &mut env, &mut root_count, class_name, None, Some(&func.ret_ty));
         }
 
         if !self.block_terminated {
@@ -445,13 +656,14 @@ impl<'a> LlvmEmitter<'a> {
         root_count: &mut usize,
         class_name: Option<&str>,
         loop_labels: Option<(&str, &str)>,
+        ret_ty: Option<&TypeExpr>,
     ) {
         env.push(HashMap::new());
         for s in stmts {
             if self.block_terminated {
                 break;
             }
-            self.emit_stmt(s, env, root_count, class_name, loop_labels);
+            self.emit_stmt(s, env, root_count, class_name, loop_labels, ret_ty);
         }
         env.pop();
     }
@@ -463,6 +675,7 @@ impl<'a> LlvmEmitter<'a> {
         root_count: &mut usize,
         class_name: Option<&str>,
         loop_labels: Option<(&str, &str)>,
+        ret_ty: Option<&TypeExpr>,
     ) {
         if self.block_terminated {
             return;
@@ -479,7 +692,15 @@ impl<'a> LlvmEmitter<'a> {
                     };
                     (def, ty.clone())
                 };
-                let effective_ty = if *ty == TypeExpr::Auto { val_ty.clone() } else { ty.clone() };
+                let mut effective_ty = if *ty == TypeExpr::Auto { val_ty.clone() } else { ty.clone() };
+                let (val_reg, val_ty) = if effective_ty == TypeExpr::Void {
+                    effective_ty = TypeExpr::Dyn;
+                    let nr = self.next_reg();
+                    writeln!(self.out, "  {} = call ptr @lx_dyn_null()", nr).unwrap();
+                    (nr, TypeExpr::Dyn)
+                } else {
+                    (val_reg, val_ty)
+                };
                 let coerced_val = self.coerce_value(&val_reg, &val_ty, &effective_ty);
                 let lty = Self::llvm_ty(&effective_ty);
                 let slot = self.next_reg();
@@ -607,19 +828,63 @@ impl<'a> LlvmEmitter<'a> {
                 }
             }
             Stmt::Return { value, .. } => {
-                if let Some(expr) = value {
-                    let (vreg, vty) = self.emit_expr(expr, env, class_name);
-                    if *root_count > 0 {
-                        writeln!(self.out, "  call void @lx_gc_pop_roots(i64 {})", *root_count)
-                            .unwrap();
+                match ret_ty {
+                    Some(TypeExpr::Void) => {
+                        if let Some(expr) = value {
+                            let _ = self.emit_expr(expr, env, class_name);
+                        }
+                        if *root_count > 0 {
+                            writeln!(self.out, "  call void @lx_gc_pop_roots(i64 {})", *root_count)
+                                .unwrap();
+                        }
+                        writeln!(self.out, "  ret void").unwrap();
                     }
-                    writeln!(self.out, "  ret {} {}", Self::llvm_ty(&vty), vreg).unwrap();
-                } else {
-                    if *root_count > 0 {
-                        writeln!(self.out, "  call void @lx_gc_pop_roots(i64 {})", *root_count)
-                            .unwrap();
+                    Some(target_ty) => {
+                        if let Some(expr) = value {
+                            let (vreg, vty) = self.emit_expr(expr, env, class_name);
+                            let creg = self.coerce_value(&vreg, &vty, target_ty);
+                            if *root_count > 0 {
+                                writeln!(self.out, "  call void @lx_gc_pop_roots(i64 {})", *root_count)
+                                    .unwrap();
+                            }
+                            writeln!(self.out, "  ret {} {}", Self::llvm_ty(target_ty), creg)
+                                .unwrap();
+                        } else {
+                            if *root_count > 0 {
+                                writeln!(self.out, "  call void @lx_gc_pop_roots(i64 {})", *root_count)
+                                    .unwrap();
+                            }
+                            match target_ty {
+                                TypeExpr::Float => writeln!(self.out, "  ret double 0.0").unwrap(),
+                                TypeExpr::Bool => writeln!(self.out, "  ret i1 0").unwrap(),
+                                _ if target_ty.is_gc_ptr() => {
+                                    writeln!(self.out, "  ret ptr null").unwrap()
+                                }
+                                _ => writeln!(self.out, "  ret i64 0").unwrap(),
+                            }
+                        }
                     }
-                    writeln!(self.out, "  ret void").unwrap();
+                    None => {
+                        if let Some(expr) = value {
+                            let (vreg, vty) = self.emit_expr(expr, env, class_name);
+                            let ci = self.coerce_to_int(&vreg, &vty);
+                            let c32 = self.next_reg();
+                            writeln!(self.out, "  {} = trunc i64 {} to i32", c32, ci).unwrap();
+                            if *root_count > 0 {
+                                writeln!(self.out, "  call void @lx_gc_pop_roots(i64 {})", *root_count)
+                                    .unwrap();
+                            }
+                            writeln!(self.out, "  call void @lx_rt_shutdown()").unwrap();
+                            writeln!(self.out, "  ret i32 {}", c32).unwrap();
+                        } else {
+                            if *root_count > 0 {
+                                writeln!(self.out, "  call void @lx_gc_pop_roots(i64 {})", *root_count)
+                                    .unwrap();
+                            }
+                            writeln!(self.out, "  call void @lx_rt_shutdown()").unwrap();
+                            writeln!(self.out, "  ret i32 0").unwrap();
+                        }
+                    }
                 }
                 self.block_terminated = true;
             }
@@ -650,9 +915,8 @@ impl<'a> LlvmEmitter<'a> {
                     .unwrap();
                 }
 
-                writeln!(self.out, "{}:", then_lbl).unwrap();
-                self.block_terminated = false;
-                self.emit_block_stmts(then_branch, env, root_count, class_name, loop_labels);
+                self.emit_label(&then_lbl);
+                self.emit_block_stmts(then_branch, env, root_count, class_name, loop_labels, ret_ty);
                 let then_terminated = self.block_terminated;
                 if !then_terminated {
                     writeln!(self.out, "  br label %{}", end_lbl).unwrap();
@@ -660,9 +924,8 @@ impl<'a> LlvmEmitter<'a> {
 
                 let mut else_terminated = false;
                 if let Some(eb) = else_branch {
-                    writeln!(self.out, "{}:", else_lbl).unwrap();
-                    self.block_terminated = false;
-                    self.emit_block_stmts(eb, env, root_count, class_name, loop_labels);
+                    self.emit_label(&else_lbl);
+                    self.emit_block_stmts(eb, env, root_count, class_name, loop_labels, ret_ty);
                     else_terminated = self.block_terminated;
                     if !else_terminated {
                         writeln!(self.out, "  br label %{}", end_lbl).unwrap();
@@ -670,8 +933,7 @@ impl<'a> LlvmEmitter<'a> {
                 }
 
                 if !(else_branch.is_some() && then_terminated && else_terminated) {
-                    writeln!(self.out, "{}:", end_lbl).unwrap();
-                    self.block_terminated = false;
+                    self.emit_label(&end_lbl);
                 } else {
                     self.block_terminated = true;
                 }
@@ -687,29 +949,52 @@ impl<'a> LlvmEmitter<'a> {
                 let mut any_falls_through = false;
 
                 for c in cases {
-                    let (pat_reg, _) = self.emit_expr(&c.pattern, env, class_name);
+                    let (pat_reg, pat_ty) = self.emit_expr(&c.pattern, env, class_name);
                     let case_lbl = self.next_label("match_case");
                     let next_lbl = self.next_label("match_next");
                     let cmp = self.next_reg();
-                    if subj_ty == TypeExpr::Str {
+                    if subj_ty == TypeExpr::Str || pat_ty == TypeExpr::Str {
+                        let ls = self.coerce_to_str(&subj_reg, &subj_ty);
+                        let rs = self.coerce_to_str(&pat_reg, &pat_ty);
                         let eq = self.next_reg();
                         writeln!(
                             self.out,
                             "  {} = call i8 @lx_str_eq(ptr {}, ptr {})",
-                            eq, subj_reg, pat_reg
+                            eq, ls, rs
                         )
                         .unwrap();
                         writeln!(self.out, "  {} = icmp ne i8 {}, 0", cmp, eq).unwrap();
-                    } else {
+                    } else if subj_ty == TypeExpr::Dyn || pat_ty == TypeExpr::Dyn {
+                        let ld = self.coerce_to_dyn(&subj_reg, &subj_ty);
+                        let rd = self.coerce_to_dyn(&pat_reg, &pat_ty);
+                        let eq = self.next_reg();
                         writeln!(
                             self.out,
-                            "  {} = icmp eq {} {}, {}",
-                            cmp,
-                            Self::llvm_ty(&subj_ty),
-                            subj_reg,
-                            pat_reg
+                            "  {} = call i8 @lx_dyn_eq(ptr {}, ptr {})",
+                            eq, ld, rd
                         )
                         .unwrap();
+                        writeln!(self.out, "  {} = icmp ne i8 {}, 0", cmp, eq).unwrap();
+                    } else if subj_ty == TypeExpr::Float || pat_ty == TypeExpr::Float {
+                        let lf = self.coerce_to_float(&subj_reg, &subj_ty);
+                        let rf = self.coerce_to_float(&pat_reg, &pat_ty);
+                        writeln!(self.out, "  {} = fcmp oeq double {}, {}", cmp, lf, rf).unwrap();
+                    } else if subj_ty.is_gc_ptr() || pat_ty.is_gc_ptr() {
+                        let lp = if subj_ty.is_gc_ptr() && subj_reg != "0" {
+                            subj_reg.clone()
+                        } else {
+                            "null".to_string()
+                        };
+                        let rp = if pat_ty.is_gc_ptr() && pat_reg != "0" {
+                            pat_reg
+                        } else {
+                            "null".to_string()
+                        };
+                        writeln!(self.out, "  {} = icmp eq ptr {}, {}", cmp, lp, rp).unwrap();
+                    } else {
+                        let li = self.coerce_to_int(&subj_reg, &subj_ty);
+                        let ri = self.coerce_to_int(&pat_reg, &pat_ty);
+                        writeln!(self.out, "  {} = icmp eq i64 {}, {}", cmp, li, ri).unwrap();
                     }
                     writeln!(
                         self.out,
@@ -718,20 +1003,18 @@ impl<'a> LlvmEmitter<'a> {
                     )
                     .unwrap();
 
-                    writeln!(self.out, "{}:", case_lbl).unwrap();
-                    self.block_terminated = false;
-                    self.emit_block_stmts(&c.body, env, root_count, class_name, loop_labels);
+                    self.emit_label(&case_lbl);
+                    self.emit_block_stmts(&c.body, env, root_count, class_name, loop_labels, ret_ty);
                     if !self.block_terminated {
                         writeln!(self.out, "  br label %{}", end_lbl).unwrap();
                         any_falls_through = true;
                     }
 
-                    writeln!(self.out, "{}:", next_lbl).unwrap();
-                    self.block_terminated = false;
+                    self.emit_label(&next_lbl);
                 }
 
                 if let Some(db) = default_body {
-                    self.emit_block_stmts(db, env, root_count, class_name, loop_labels);
+                    self.emit_block_stmts(db, env, root_count, class_name, loop_labels, ret_ty);
                     if !self.block_terminated {
                         writeln!(self.out, "  br label %{}", end_lbl).unwrap();
                         any_falls_through = true;
@@ -742,8 +1025,7 @@ impl<'a> LlvmEmitter<'a> {
                 }
 
                 if any_falls_through {
-                    writeln!(self.out, "{}:", end_lbl).unwrap();
-                    self.block_terminated = false;
+                    self.emit_label(&end_lbl);
                 } else {
                     self.block_terminated = true;
                 }
@@ -753,8 +1035,7 @@ impl<'a> LlvmEmitter<'a> {
                 let body_lbl = self.next_label("while_body");
                 let end_lbl = self.next_label("while_end");
                 writeln!(self.out, "  br label %{}", cond_lbl).unwrap();
-                writeln!(self.out, "{}:", cond_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&cond_lbl);
                 let (creg, cty) = self.emit_expr(cond, env, class_name);
                 let ci1 = self.coerce_to_i1(&creg, &cty);
                 writeln!(
@@ -763,14 +1044,12 @@ impl<'a> LlvmEmitter<'a> {
                     ci1, body_lbl, end_lbl
                 )
                 .unwrap();
-                writeln!(self.out, "{}:", body_lbl).unwrap();
-                self.block_terminated = false;
-                self.emit_block_stmts(body, env, root_count, class_name, Some((&cond_lbl, &end_lbl)));
+                self.emit_label(&body_lbl);
+                self.emit_block_stmts(body, env, root_count, class_name, Some((&cond_lbl, &end_lbl)), ret_ty);
                 if !self.block_terminated {
                     writeln!(self.out, "  br label %{}", cond_lbl).unwrap();
                 }
-                writeln!(self.out, "{}:", end_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&end_lbl);
             }
             Stmt::For {
                 init,
@@ -781,15 +1060,16 @@ impl<'a> LlvmEmitter<'a> {
             } => {
                 env.push(HashMap::new());
                 if let Some(i) = init {
-                    self.emit_stmt(i, env, root_count, class_name, loop_labels);
+                    self.emit_stmt(i, env, root_count, class_name, loop_labels, ret_ty);
                 }
                 let cond_lbl = self.next_label("for_cond");
                 let body_lbl = self.next_label("for_body");
                 let step_lbl = self.next_label("for_step");
                 let end_lbl = self.next_label("for_end");
-                writeln!(self.out, "  br label %{}", cond_lbl).unwrap();
-                writeln!(self.out, "{}:", cond_lbl).unwrap();
-                self.block_terminated = false;
+                if !self.block_terminated {
+                    writeln!(self.out, "  br label %{}", cond_lbl).unwrap();
+                }
+                self.emit_label(&cond_lbl);
                 if let Some(c) = cond {
                     let (creg, cty) = self.emit_expr(c, env, class_name);
                     let ci1 = self.coerce_to_i1(&creg, &cty);
@@ -802,27 +1082,24 @@ impl<'a> LlvmEmitter<'a> {
                 } else {
                     writeln!(self.out, "  br label %{}", body_lbl).unwrap();
                 }
-                writeln!(self.out, "{}:", body_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&body_lbl);
                 for s in body {
                     if self.block_terminated {
                         break;
                     }
-                    self.emit_stmt(s, env, root_count, class_name, Some((&step_lbl, &end_lbl)));
+                    self.emit_stmt(s, env, root_count, class_name, Some((&step_lbl, &end_lbl)), ret_ty);
                 }
                 if !self.block_terminated {
                     writeln!(self.out, "  br label %{}", step_lbl).unwrap();
                 }
-                writeln!(self.out, "{}:", step_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&step_lbl);
                 if let Some(st) = step {
-                    self.emit_stmt(st, env, root_count, class_name, loop_labels);
+                    self.emit_stmt(st, env, root_count, class_name, loop_labels, ret_ty);
                 }
                 if !self.block_terminated {
                     writeln!(self.out, "  br label %{}", cond_lbl).unwrap();
                 }
-                writeln!(self.out, "{}:", end_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&end_lbl);
                 env.pop();
             }
             Stmt::ForRange {
@@ -832,8 +1109,10 @@ impl<'a> LlvmEmitter<'a> {
                 body,
                 ..
             } => {
-                let (start_reg, _) = self.emit_expr(start, env, class_name);
-                let (end_reg, _) = self.emit_expr(end, env, class_name);
+                let (raw_start, start_ty) = self.emit_expr(start, env, class_name);
+                let (raw_end, end_ty) = self.emit_expr(end, env, class_name);
+                let start_reg = self.coerce_to_int(&raw_start, &start_ty);
+                let end_reg = self.coerce_to_int(&raw_end, &end_ty);
                 let var_slot = self.next_reg();
                 writeln!(self.out, "  {} = alloca i64", var_slot).unwrap();
                 writeln!(self.out, "  store i64 {}, ptr {}", start_reg, var_slot).unwrap();
@@ -842,8 +1121,7 @@ impl<'a> LlvmEmitter<'a> {
                 let step_lbl = self.next_label("range_step");
                 let end_lbl = self.next_label("range_end");
                 writeln!(self.out, "  br label %{}", cond_lbl).unwrap();
-                writeln!(self.out, "{}:", cond_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&cond_lbl);
                 let cur_val = self.next_reg();
                 writeln!(self.out, "  {} = load i64, ptr {}", cur_val, var_slot).unwrap();
                 let cmp = self.next_reg();
@@ -854,8 +1132,7 @@ impl<'a> LlvmEmitter<'a> {
                     cmp, body_lbl, end_lbl
                 )
                 .unwrap();
-                writeln!(self.out, "{}:", body_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&body_lbl);
                 env.push(HashMap::new());
                 env.last_mut().unwrap().insert(
                     var_name.clone(),
@@ -868,22 +1145,20 @@ impl<'a> LlvmEmitter<'a> {
                     if self.block_terminated {
                         break;
                     }
-                    self.emit_stmt(s, env, root_count, class_name, Some((&step_lbl, &end_lbl)));
+                    self.emit_stmt(s, env, root_count, class_name, Some((&step_lbl, &end_lbl)), ret_ty);
                 }
                 env.pop();
                 if !self.block_terminated {
                     writeln!(self.out, "  br label %{}", step_lbl).unwrap();
                 }
-                writeln!(self.out, "{}:", step_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&step_lbl);
                 let cur2 = self.next_reg();
                 writeln!(self.out, "  {} = load i64, ptr {}", cur2, var_slot).unwrap();
                 let next_v = self.next_reg();
                 writeln!(self.out, "  {} = add i64 {}, 1", next_v, cur2).unwrap();
                 writeln!(self.out, "  store i64 {}, ptr {}", next_v, var_slot).unwrap();
                 writeln!(self.out, "  br label %{}", cond_lbl).unwrap();
-                writeln!(self.out, "{}:", end_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&end_lbl);
             }
             Stmt::ForIn {
                 var_name,
@@ -892,22 +1167,36 @@ impl<'a> LlvmEmitter<'a> {
                 ..
             } => {
                 let (raw_col, col_ty) = self.emit_expr(iterable, env, class_name);
-                let (arr_reg, elem_ty, is_dyn_iter) = match col_ty {
-                    TypeExpr::Array(inner) => (raw_col, *inner, false),
+                // iter_kind: 0 = array, 1 = dyn, 2 = str, 3 = non-iterable (len 0)
+                let (arr_reg, elem_ty, iter_kind) = match col_ty {
+                    TypeExpr::Array(inner) => (raw_col, *inner, 0u8),
                     TypeExpr::Map => {
                         let keys = self.next_reg();
                         writeln!(self.out, "  {} = call ptr @lx_map_keys(ptr {})", keys, raw_col).unwrap();
-                        (keys, TypeExpr::Str, false)
+                        (keys, TypeExpr::Str, 0u8)
                     }
-                    TypeExpr::Dyn => (raw_col, TypeExpr::Dyn, true),
-                    _ => (raw_col, TypeExpr::Int, false),
+                    TypeExpr::Dyn => (raw_col, TypeExpr::Dyn, 1u8),
+                    TypeExpr::Str => (raw_col, TypeExpr::Str, 2u8),
+                    _ => ("null".to_string(), TypeExpr::Int, 3u8),
                 };
-                let len_reg = self.next_reg();
-                if is_dyn_iter {
-                    writeln!(self.out, "  {} = call i64 @lx_dyn_len(ptr {})", len_reg, arr_reg).unwrap();
-                } else {
-                    writeln!(self.out, "  {} = call i64 @lx_array_len(ptr {})", len_reg, arr_reg).unwrap();
-                }
+                let len_reg = match iter_kind {
+                    0 => {
+                        let r = self.next_reg();
+                        writeln!(self.out, "  {} = call i64 @lx_array_len(ptr {})", r, arr_reg).unwrap();
+                        r
+                    }
+                    1 => {
+                        let r = self.next_reg();
+                        writeln!(self.out, "  {} = call i64 @lx_dyn_len(ptr {})", r, arr_reg).unwrap();
+                        r
+                    }
+                    2 => {
+                        let r = self.next_reg();
+                        writeln!(self.out, "  {} = call i64 @lx_str_len(ptr {})", r, arr_reg).unwrap();
+                        r
+                    }
+                    _ => "0".to_string(),
+                };
                 let idx_slot = self.next_reg();
                 writeln!(self.out, "  {} = alloca i64", idx_slot).unwrap();
                 writeln!(self.out, "  store i64 0, ptr {}", idx_slot).unwrap();
@@ -916,8 +1205,7 @@ impl<'a> LlvmEmitter<'a> {
                 let step_lbl = self.next_label("forin_step");
                 let end_lbl = self.next_label("forin_end");
                 writeln!(self.out, "  br label %{}", cond_lbl).unwrap();
-                writeln!(self.out, "{}:", cond_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&cond_lbl);
                 let cur_idx = self.next_reg();
                 writeln!(self.out, "  {} = load i64, ptr {}", cur_idx, idx_slot).unwrap();
                 let cmp = self.next_reg();
@@ -928,12 +1216,11 @@ impl<'a> LlvmEmitter<'a> {
                     cmp, body_lbl, end_lbl
                 )
                 .unwrap();
-                writeln!(self.out, "{}:", body_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&body_lbl);
                 let var_slot = self.next_reg();
                 let elty = Self::llvm_ty(&elem_ty);
                 writeln!(self.out, "  {} = alloca {}", var_slot, elty).unwrap();
-                if is_dyn_iter {
+                if iter_kind == 1 {
                     let elem_dyn = self.next_reg();
                     writeln!(
                         self.out,
@@ -942,7 +1229,16 @@ impl<'a> LlvmEmitter<'a> {
                     )
                     .unwrap();
                     writeln!(self.out, "  store ptr {}, ptr {}", elem_dyn, var_slot).unwrap();
-                } else {
+                } else if iter_kind == 2 {
+                    let ch = self.next_reg();
+                    writeln!(
+                        self.out,
+                        "  {} = call ptr @lx_str_char_at(ptr {}, i64 {})",
+                        ch, arr_reg, cur_idx
+                    )
+                    .unwrap();
+                    writeln!(self.out, "  store ptr {}, ptr {}", ch, var_slot).unwrap();
+                } else if iter_kind == 0 {
                     let raw_elem = self.next_reg();
                     writeln!(
                         self.out,
@@ -952,6 +1248,8 @@ impl<'a> LlvmEmitter<'a> {
                     .unwrap();
                     let converted = self.coerce_from_i64(&raw_elem, &elem_ty);
                     writeln!(self.out, "  store {} {}, ptr {}", elty, converted, var_slot).unwrap();
+                } else {
+                    writeln!(self.out, "  store i64 0, ptr {}", var_slot).unwrap();
                 }
                 env.push(HashMap::new());
                 env.last_mut().unwrap().insert(
@@ -965,22 +1263,20 @@ impl<'a> LlvmEmitter<'a> {
                     if self.block_terminated {
                         break;
                     }
-                    self.emit_stmt(s, env, root_count, class_name, Some((&step_lbl, &end_lbl)));
+                    self.emit_stmt(s, env, root_count, class_name, Some((&step_lbl, &end_lbl)), ret_ty);
                 }
                 env.pop();
                 if !self.block_terminated {
                     writeln!(self.out, "  br label %{}", step_lbl).unwrap();
                 }
-                writeln!(self.out, "{}:", step_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&step_lbl);
                 let cur_step_idx = self.next_reg();
                 writeln!(self.out, "  {} = load i64, ptr {}", cur_step_idx, idx_slot).unwrap();
                 let next_i = self.next_reg();
                 writeln!(self.out, "  {} = add i64 {}, 1", next_i, cur_step_idx).unwrap();
                 writeln!(self.out, "  store i64 {}, ptr {}", next_i, idx_slot).unwrap();
                 writeln!(self.out, "  br label %{}", cond_lbl).unwrap();
-                writeln!(self.out, "{}:", end_lbl).unwrap();
-                self.block_terminated = false;
+                self.emit_label(&end_lbl);
             }
             Stmt::Break { .. } => {
                 if let Some((_, end_lbl)) = loop_labels {
@@ -995,7 +1291,7 @@ impl<'a> LlvmEmitter<'a> {
                 }
             }
             Stmt::TryCatch { try_body, .. } => {
-                self.emit_block_stmts(try_body, env, root_count, class_name, loop_labels);
+                self.emit_block_stmts(try_body, env, root_count, class_name, loop_labels, ret_ty);
             }
             Stmt::Throw { value, .. } => {
                 let (vr, vt) = self.emit_expr(value, env, class_name);
@@ -1019,11 +1315,12 @@ impl<'a> LlvmEmitter<'a> {
         rhs_ty: &TypeExpr,
     ) -> String {
         if *cur_ty == TypeExpr::Str && op == AssignOp::Add {
+            let rs = self.coerce_to_str(rhs, rhs_ty);
             let r = self.next_reg();
             writeln!(
                 self.out,
                 "  {} = call ptr @lx_str_concat(ptr {}, ptr {})",
-                r, cur, rhs
+                r, cur, rs
             )
             .unwrap();
             return r;
@@ -1041,6 +1338,8 @@ impl<'a> LlvmEmitter<'a> {
             };
             writeln!(self.out, "  {} = {} {}, {}", r, ins, cur, rf).unwrap();
         } else {
+            let cur_i = self.coerce_to_int(cur, cur_ty);
+            let rhs_i = self.coerce_to_int(rhs, rhs_ty);
             let ins = match op {
                 AssignOp::Add => "add i64",
                 AssignOp::Sub => "sub i64",
@@ -1049,7 +1348,7 @@ impl<'a> LlvmEmitter<'a> {
                 AssignOp::Mod => "srem i64",
                 AssignOp::Set => unreachable!(),
             };
-            writeln!(self.out, "  {} = {} {}, {}", r, ins, cur, rhs).unwrap();
+            writeln!(self.out, "  {} = {} {}, {}", r, ins, cur_i, rhs_i).unwrap();
         }
         r
     }
@@ -1073,7 +1372,11 @@ impl<'a> LlvmEmitter<'a> {
                 writeln!(self.out, "  {} = zext i1 {} to i64", r, reg).unwrap();
                 r
             }
+            TypeExpr::Void => "0".to_string(),
             _ if ty.is_gc_ptr() => {
+                if reg == "0" || reg == "null" {
+                    return "0".to_string();
+                }
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = ptrtoint ptr {} to i64", r, reg).unwrap();
                 r
@@ -1117,15 +1420,30 @@ impl<'a> LlvmEmitter<'a> {
                 r
             }
             TypeExpr::Dyn => {
+                if reg == "0" || reg == "null" {
+                    return "0".to_string();
+                }
                 let b8 = self.next_reg();
                 writeln!(self.out, "  {} = call i8 @lx_dyn_to_bool(ptr {})", b8, reg).unwrap();
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = icmp ne i8 {}, 0", r, b8).unwrap();
                 r
             }
-            _ => {
+            TypeExpr::Void => "0".to_string(),
+            _ if ty.is_gc_ptr() => {
+                if reg == "0" || reg == "null" {
+                    return "0".to_string();
+                }
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = icmp ne ptr {}, null", r, reg).unwrap();
+                r
+            }
+            _ => {
+                if reg == "0" || reg == "null" {
+                    return "0".to_string();
+                }
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = icmp ne i64 {}, 0", r, reg).unwrap();
                 r
             }
         }
@@ -1135,6 +1453,9 @@ impl<'a> LlvmEmitter<'a> {
         match ty {
             TypeExpr::Int => reg.to_string(),
             TypeExpr::Dyn => {
+                if reg == "0" || reg == "null" {
+                    return "0".to_string();
+                }
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = call i64 @lx_dyn_to_i64(ptr {})", r, reg).unwrap();
                 r
@@ -1150,10 +1471,14 @@ impl<'a> LlvmEmitter<'a> {
                 r
             }
             TypeExpr::Str => {
+                if reg == "0" || reg == "null" {
+                    return "0".to_string();
+                }
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = call i64 @lx_str_to_int(ptr {})", r, reg).unwrap();
                 r
             }
+            TypeExpr::Named(_) if !ty.is_gc_ptr() => reg.to_string(),
             _ => "0".to_string(),
         }
     }
@@ -1162,11 +1487,17 @@ impl<'a> LlvmEmitter<'a> {
         match ty {
             TypeExpr::Float => reg.to_string(),
             TypeExpr::Dyn => {
+                if reg == "0" || reg == "null" {
+                    return "0.0".to_string();
+                }
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = call double @lx_dyn_to_double(ptr {})", r, reg).unwrap();
                 r
             }
             TypeExpr::Str => {
+                if reg == "0" || reg == "null" {
+                    return "0.0".to_string();
+                }
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = call double @lx_str_to_float(ptr {})", r, reg).unwrap();
                 r
@@ -1177,17 +1508,30 @@ impl<'a> LlvmEmitter<'a> {
                 writeln!(self.out, "  {} = sitofp i64 {} to double", r, i).unwrap();
                 r
             }
-            _ => {
+            TypeExpr::Int => {
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = sitofp i64 {} to double", r, reg).unwrap();
                 r
             }
+            TypeExpr::Named(_) if !ty.is_gc_ptr() => {
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = sitofp i64 {} to double", r, reg).unwrap();
+                r
+            }
+            _ => "0.0".to_string(),
         }
     }
 
     fn coerce_to_dyn(&mut self, reg: &str, ty: &TypeExpr) -> String {
         match ty {
-            TypeExpr::Dyn => reg.to_string(),
+            TypeExpr::Dyn => {
+                if reg == "0" || reg == "null" {
+                    let r = self.next_reg();
+                    writeln!(self.out, "  {} = call ptr @lx_dyn_null()", r).unwrap();
+                    return r;
+                }
+                reg.to_string()
+            }
             TypeExpr::Int => {
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = call ptr @lx_dyn_int(i64 {})", r, reg).unwrap();
@@ -1205,7 +1549,12 @@ impl<'a> LlvmEmitter<'a> {
                 writeln!(self.out, "  {} = call ptr @lx_dyn_bool(i8 {})", r, b8).unwrap();
                 r
             }
-            TypeExpr::Str | TypeExpr::Array(_) | TypeExpr::Map | TypeExpr::Named(_) => {
+            _ if ty.is_gc_ptr() => {
+                if reg == "0" || reg == "null" {
+                    let r = self.next_reg();
+                    writeln!(self.out, "  {} = call ptr @lx_dyn_null()", r).unwrap();
+                    return r;
+                }
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = call ptr @lx_dyn_ptr(ptr {})", r, reg).unwrap();
                 r
@@ -1220,14 +1569,26 @@ impl<'a> LlvmEmitter<'a> {
 
     fn coerce_value(&mut self, reg: &str, from_ty: &TypeExpr, to_ty: &TypeExpr) -> String {
         if from_ty == to_ty {
+            if to_ty.is_gc_ptr() && reg == "0" {
+                return "null".to_string();
+            }
             return reg.to_string();
         }
         match to_ty {
+            TypeExpr::Void => "0".to_string(),
             TypeExpr::Dyn => self.coerce_to_dyn(reg, from_ty),
-            TypeExpr::Str => self.coerce_to_str(reg, from_ty),
+            TypeExpr::Str => {
+                if *from_ty == TypeExpr::Void && reg == "null" {
+                    "null".to_string()
+                } else {
+                    self.coerce_to_str(reg, from_ty)
+                }
+            }
             TypeExpr::Int => self.coerce_to_int(reg, from_ty),
             TypeExpr::Float => self.coerce_to_float(reg, from_ty),
             TypeExpr::Bool => self.coerce_to_i1(reg, from_ty),
+            _ if to_ty.is_gc_ptr() && !from_ty.is_gc_ptr() => "null".to_string(),
+            _ if to_ty.is_gc_ptr() && reg == "0" => "null".to_string(),
             _ => reg.to_string(),
         }
     }
@@ -1504,11 +1865,13 @@ impl<'a> LlvmEmitter<'a> {
                 )
                 .unwrap();
                 if let Some(ref c) = info {
-                    if c.methods.contains_key("init") {
+                    if let Some(init_sig) = c.methods.get("init") {
                         let mut arg_regs = vec![format!("ptr {}", inst)];
-                        for a in args {
+                        for (idx, a) in args.iter().enumerate() {
                             let (ar, at) = self.emit_expr(a, env, class_name);
-                            arg_regs.push(format!("{} {}", Self::llvm_ty(&at), ar));
+                            let tty = init_sig.params.get(idx).cloned().unwrap_or(at.clone());
+                            let cr = self.coerce_value(&ar, &at, &tty);
+                            arg_regs.push(format!("{} {}", Self::llvm_ty(&tty), cr));
                         }
                         writeln!(
                             self.out,
@@ -1531,7 +1894,8 @@ impl<'a> LlvmEmitter<'a> {
                             writeln!(self.out, "  {} = fneg double {}", r, v).unwrap();
                             (r, TypeExpr::Float)
                         } else {
-                            writeln!(self.out, "  {} = sub i64 0, {}", r, v).unwrap();
+                            let vi = self.coerce_to_int(&v, &ty);
+                            writeln!(self.out, "  {} = sub i64 0, {}", r, vi).unwrap();
                             (r, TypeExpr::Int)
                         }
                     }
@@ -1560,22 +1924,41 @@ impl<'a> LlvmEmitter<'a> {
                     ci1, then_lbl, else_lbl
                 )
                 .unwrap();
-                writeln!(self.out, "{}:", then_lbl).unwrap();
+                self.emit_label(&then_lbl);
                 let (tr, tt) = self.emit_expr(then_expr, env, class_name);
+                let then_end_lbl = self.current_label.clone();
                 writeln!(self.out, "  br label %{}", end_lbl).unwrap();
-                writeln!(self.out, "{}:", else_lbl).unwrap();
-                let (er, _) = self.emit_expr(else_expr, env, class_name);
+                self.emit_label(&else_lbl);
+                let (er, et) = self.emit_expr(else_expr, env, class_name);
+                if tt == TypeExpr::Void && et == TypeExpr::Void {
+                    writeln!(self.out, "  br label %{}", end_lbl).unwrap();
+                    self.emit_label(&end_lbl);
+                    return ("0".to_string(), TypeExpr::Void);
+                }
+                let final_ty = if tt == TypeExpr::Void { et.clone() } else { tt.clone() };
+                let tr_final = if tt == TypeExpr::Void {
+                    match final_ty {
+                        TypeExpr::Float => "0.0".to_string(),
+                        TypeExpr::Int | TypeExpr::Bool => "0".to_string(),
+                        _ if final_ty.is_gc_ptr() => "null".to_string(),
+                        _ => "0".to_string(),
+                    }
+                } else {
+                    tr
+                };
+                let er_final = self.coerce_value(&er, &et, &final_ty);
+                let else_end_lbl = self.current_label.clone();
                 writeln!(self.out, "  br label %{}", end_lbl).unwrap();
-                writeln!(self.out, "{}:", end_lbl).unwrap();
-                let lty = Self::llvm_ty(&tt);
+                self.emit_label(&end_lbl);
+                let lty = Self::llvm_ty(&final_ty);
                 let res = self.next_reg();
                 writeln!(
                     self.out,
                     "  {} = phi {} [ {}, %{} ], [ {}, %{} ]",
-                    res, lty, tr, then_lbl, er, else_lbl
+                    res, lty, tr_final, then_end_lbl, er_final, else_end_lbl
                 )
                 .unwrap();
-                (res, tt)
+                (res, final_ty)
             }
             Expr::Binary { op, lhs, rhs, .. } => {
                 let (lr, lt) = self.emit_expr(lhs, env, class_name);
@@ -1612,7 +1995,16 @@ impl<'a> LlvmEmitter<'a> {
                     }
                     return (r, TypeExpr::Bool);
                 }
-                if (*op == BinOp::Eq || *op == BinOp::Neq) && (lt == TypeExpr::Str || rt == TypeExpr::Str) {
+                if (*op == BinOp::Eq || *op == BinOp::Neq)
+                    && (lt == TypeExpr::Str || rt == TypeExpr::Str)
+                {
+                    if lt == TypeExpr::Void || rt == TypeExpr::Void {
+                        let sp = if lt == TypeExpr::Str && lr != "0" { lr.clone() } else if rt == TypeExpr::Str && rr != "0" { rr.clone() } else { "null".to_string() };
+                        let r = self.next_reg();
+                        let pred = if *op == BinOp::Eq { "eq" } else { "ne" };
+                        writeln!(self.out, "  {} = icmp {} ptr {}, null", r, pred, sp).unwrap();
+                        return (r, TypeExpr::Bool);
+                    }
                     let ls = self.coerce_to_str(&lr, &lt);
                     let rs = self.coerce_to_str(&rr, &rt);
                     let eq = self.next_reg();
@@ -1629,6 +2021,21 @@ impl<'a> LlvmEmitter<'a> {
                         writeln!(self.out, "  {} = icmp eq i8 {}, 0", r, eq).unwrap();
                     }
                     return (r, TypeExpr::Bool);
+                }
+                if (*op == BinOp::Eq || *op == BinOp::Neq)
+                    && (lt.is_gc_ptr() || rt.is_gc_ptr())
+                {
+                    let lp = if lt.is_gc_ptr() && lr != "0" { lr.clone() } else { "null".to_string() };
+                    let rp = if rt.is_gc_ptr() && rr != "0" { rr.clone() } else { "null".to_string() };
+                    let r = self.next_reg();
+                    let pred = if *op == BinOp::Eq { "eq" } else { "ne" };
+                    writeln!(self.out, "  {} = icmp {} ptr {}, {}", r, pred, lp, rp).unwrap();
+                    return (r, TypeExpr::Bool);
+                }
+                if (*op == BinOp::Eq || *op == BinOp::Neq)
+                    && ((lt == TypeExpr::Void) != (rt == TypeExpr::Void))
+                {
+                    return ((if *op == BinOp::Neq { "1" } else { "0" }).to_string(), TypeExpr::Bool);
                 }
                 if *op == BinOp::And || *op == BinOp::Or {
                     let l1 = self.coerce_to_i1(&lr, &lt);
@@ -1914,6 +2321,7 @@ impl<'a> LlvmEmitter<'a> {
                         "ligame" => return self.emit_ligame_call(field, args, env, class_name),
                         "crypto" => return self.emit_crypto_call(field, args, env, class_name),
                         "path" => return self.emit_path_call(field, args, env, class_name),
+                        "ffi" => return self.emit_ffi_call(field, args, env, class_name),
                         "gc" => {
                             match field.as_str() {
                                 "collect" => writeln!(self.out, "  call void @lx_gc_collect()").unwrap(),
@@ -2372,7 +2780,7 @@ impl<'a> LlvmEmitter<'a> {
                 writeln!(self.out, "  {} = call ptr @lx_random_uuid()", r).unwrap();
                 (r, TypeExpr::Str)
             }
-            "choice" if !evals.is_empty() => {
+            "choice" if !evals.is_empty() && evals[0].1.is_gc_ptr() => {
                 let elem_ty = match &evals[0].1 {
                     TypeExpr::Array(inner) => (**inner).clone(),
                     _ => TypeExpr::Int,
@@ -2381,7 +2789,7 @@ impl<'a> LlvmEmitter<'a> {
                 writeln!(self.out, "  {} = call i64 @lx_random_choice(ptr {})", raw, evals[0].0).unwrap();
                 (self.coerce_from_i64(&raw, &elem_ty), elem_ty)
             }
-            "shuffle" if !evals.is_empty() => {
+            "shuffle" if !evals.is_empty() && evals[0].1.is_gc_ptr() => {
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = call ptr @lx_random_shuffle(ptr {})", r, evals[0].0).unwrap();
                 (r, evals[0].1.clone())
@@ -2707,7 +3115,7 @@ impl<'a> LlvmEmitter<'a> {
                 writeln!(self.out, "  call void @lx_ligame_pixel(i64 {}, i64 {}, i64 {}, i64 {}, i64 {})", x, y, r, g, b).unwrap();
                 ("0".to_string(), TypeExpr::Void)
             }
-            "rect" | "rect_outline" | "line" if evals.len() >= 7 => {
+            "rect" | "rect_outline" | "line" | "ellipse" if evals.len() >= 7 => {
                 let mut iv = Vec::with_capacity(7);
                 for i in 0..7 {
                     iv.push(self.coerce_to_int(&evals[i].0, &evals[i].1));
@@ -2720,15 +3128,88 @@ impl<'a> LlvmEmitter<'a> {
                 .unwrap();
                 ("0".to_string(), TypeExpr::Void)
             }
-            "circle" if evals.len() >= 6 => {
+            "rect_alpha" | "rounded_rect" | "line_thick" if evals.len() >= 8 => {
+                let mut iv = Vec::with_capacity(8);
+                for i in 0..8 {
+                    iv.push(self.coerce_to_int(&evals[i].0, &evals[i].1));
+                }
+                writeln!(
+                    self.out,
+                    "  call void @lx_ligame_{}(i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})",
+                    func, iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7]
+                )
+                .unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "gradient_rect" if evals.len() >= 11 => {
+                let mut iv = Vec::with_capacity(10);
+                for i in 0..10 {
+                    iv.push(self.coerce_to_int(&evals[i].0, &evals[i].1));
+                }
+                let b1 = self.coerce_to_i1(&evals[10].0, &evals[10].1);
+                let b8 = self.next_reg();
+                writeln!(self.out, "  {} = zext i1 {} to i8", b8, b1).unwrap();
+                writeln!(
+                    self.out,
+                    "  call void @lx_ligame_gradient_rect(i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i8 {})",
+                    iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], b8
+                )
+                .unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "circle" | "circle_outline" if evals.len() >= 6 => {
                 let mut iv = Vec::with_capacity(6);
                 for i in 0..6 {
                     iv.push(self.coerce_to_int(&evals[i].0, &evals[i].1));
                 }
                 writeln!(
                     self.out,
-                    "  call void @lx_ligame_circle(i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})",
-                    iv[0], iv[1], iv[2], iv[3], iv[4], iv[5]
+                    "  call void @lx_ligame_{}(i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})",
+                    func, iv[0], iv[1], iv[2], iv[3], iv[4], iv[5]
+                )
+                .unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "triangle" if evals.len() >= 9 => {
+                let mut iv = Vec::with_capacity(9);
+                for i in 0..9 {
+                    iv.push(self.coerce_to_int(&evals[i].0, &evals[i].1));
+                }
+                writeln!(
+                    self.out,
+                    "  call void @lx_ligame_triangle(i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})",
+                    iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], iv[8]
+                )
+                .unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "bar" if evals.len() >= 11 => {
+                let x = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let y = self.coerce_to_int(&evals[1].0, &evals[1].1);
+                let w = self.coerce_to_int(&evals[2].0, &evals[2].1);
+                let h = self.coerce_to_int(&evals[3].0, &evals[3].1);
+                let ratio = self.coerce_to_float(&evals[4].0, &evals[4].1);
+                let mut c = Vec::with_capacity(6);
+                for i in 5..11 {
+                    c.push(self.coerce_to_int(&evals[i].0, &evals[i].1));
+                }
+                writeln!(
+                    self.out,
+                    "  call void @lx_ligame_bar(i64 {}, i64 {}, i64 {}, i64 {}, double {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})",
+                    x, y, w, h, ratio, c[0], c[1], c[2], c[3], c[4], c[5]
+                )
+                .unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "panel" if evals.len() >= 11 => {
+                let mut iv = Vec::with_capacity(11);
+                for i in 0..11 {
+                    iv.push(self.coerce_to_int(&evals[i].0, &evals[i].1));
+                }
+                writeln!(
+                    self.out,
+                    "  call void @lx_ligame_panel(i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})",
+                    iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10]
                 )
                 .unwrap();
                 ("0".to_string(), TypeExpr::Void)
@@ -2748,7 +3229,7 @@ impl<'a> LlvmEmitter<'a> {
                 .unwrap();
                 ("0".to_string(), TypeExpr::Void)
             }
-            "text_scaled" if evals.len() >= 7 => {
+            "text_scaled" | "text_center" if evals.len() >= 7 => {
                 let x = self.coerce_to_int(&evals[0].0, &evals[0].1);
                 let y = self.coerce_to_int(&evals[1].0, &evals[1].1);
                 let msg = self.coerce_to_str(&evals[2].0, &evals[2].1);
@@ -2758,48 +3239,351 @@ impl<'a> LlvmEmitter<'a> {
                 let b = self.coerce_to_int(&evals[6].0, &evals[6].1);
                 writeln!(
                     self.out,
-                    "  call void @lx_ligame_text_scaled(i64 {}, i64 {}, ptr {}, i64 {}, i64 {}, i64 {}, i64 {})",
-                    x, y, msg, sc, r, g, b
+                    "  call void @lx_ligame_{}(i64 {}, i64 {}, ptr {}, i64 {}, i64 {}, i64 {}, i64 {})",
+                    func, x, y, msg, sc, r, g, b
                 )
                 .unwrap();
                 ("0".to_string(), TypeExpr::Void)
             }
-            "begin_3d" => {
-                writeln!(self.out, "  call void @lx_ligame_begin_3d()").unwrap();
-                ("0".to_string(), TypeExpr::Void)
-            }
-            "set_camera3d" if evals.len() >= 6 => {
-                let mut v=Vec::with_capacity(6);
-                for i in 0..6 { v.push(self.coerce_to_float(&evals[i].0,&evals[i].1)); }
-                writeln!(self.out, "  call void @lx_ligame_set_camera3d(double {}, double {}, double {}, double {}, double {}, double {})", v[0],v[1],v[2],v[3],v[4],v[5]).unwrap();
-                ("0".to_string(), TypeExpr::Void)
-            }
-            "cube3d" if evals.len() >= 10 => {
-                let mut v=Vec::with_capacity(10);
-                for i in 0..7 { v.push(self.coerce_to_float(&evals[i].0,&evals[i].1)); }
-                for i in 7..10 { v.push(self.coerce_to_int(&evals[i].0,&evals[i].1)); }
-                writeln!(self.out, "  call void @lx_ligame_cube3d(double {}, double {}, double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})",v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9]).unwrap();
-                ("0".to_string(), TypeExpr::Void)
-            }
-            "plane3d" if evals.len() >= 8 => {
-                let mut v=Vec::with_capacity(8);
-                for i in 0..5 { v.push(self.coerce_to_float(&evals[i].0,&evals[i].1)); }
-                for i in 5..8 { v.push(self.coerce_to_int(&evals[i].0,&evals[i].1)); }
-                writeln!(self.out, "  call void @lx_ligame_plane3d(double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})",v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]).unwrap();
-                ("0".to_string(), TypeExpr::Void)
-            }
-            "sphere3d" if evals.len() >= 8 => {
-                let mut v=Vec::with_capacity(8);
-                for i in 0..4 { v.push(self.coerce_to_float(&evals[i].0,&evals[i].1)); }
-                for i in 4..8 { v.push(self.coerce_to_int(&evals[i].0,&evals[i].1)); }
-                writeln!(self.out, "  call void @lx_ligame_sphere3d(double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {}, i64 {})",v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]).unwrap();
-                ("0".to_string(), TypeExpr::Void)
-            }
-            "present" | "close" => {
+            "begin_3d" | "end_3d" | "clear_lights" | "draw_sky" | "present" | "close" => {
                 writeln!(self.out, "  call void @lx_ligame_{}()", func).unwrap();
                 ("0".to_string(), TypeExpr::Void)
             }
-            "save_frame" | "key_down" if !evals.is_empty() => {
+            "set_aa" | "set_shadow_res" | "tex_free" | "bind_texture" | "mesh_recompute_normals" if !evals.is_empty() => {
+                let v = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                writeln!(self.out, "  call void @lx_ligame_{}(i64 {})", func, v).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "set_shadows" | "set_tonemap" if !evals.is_empty() => {
+                let b1 = self.coerce_to_i1(&evals[0].0, &evals[0].1);
+                let b8 = self.next_reg();
+                writeln!(self.out, "  {} = zext i1 {} to i8", b8, b1).unwrap();
+                writeln!(self.out, "  call void @lx_ligame_{}(i8 {})", func, b8).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "set_bloom" if evals.len() >= 3 => {
+                let b1 = self.coerce_to_i1(&evals[0].0, &evals[0].1);
+                let b8 = self.next_reg();
+                writeln!(self.out, "  {} = zext i1 {} to i8", b8, b1).unwrap();
+                let th = self.coerce_to_float(&evals[1].0, &evals[1].1);
+                let it = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                writeln!(self.out, "  call void @lx_ligame_set_bloom(i8 {}, double {}, double {})", b8, th, it).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "set_material" if evals.len() >= 3 => {
+                let r = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                let m = self.coerce_to_float(&evals[1].0, &evals[1].1);
+                let e = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                writeln!(self.out, "  call void @lx_ligame_set_material(double {}, double {}, double {})", r, m, e).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "tex_new" if evals.len() >= 2 => {
+                let w = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let h = self.coerce_to_int(&evals[1].0, &evals[1].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_ligame_tex_new(i64 {}, i64 {})", r, w, h).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "tex_set_pixel" if evals.len() >= 7 => {
+                let mut iv = Vec::with_capacity(7);
+                for i in 0..7 { iv.push(self.coerce_to_int(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_tex_set_pixel(i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})", iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "tex_load_bmp" if !evals.is_empty() => {
+                let s = self.coerce_to_str(&evals[0].0, &evals[0].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_ligame_tex_load_bmp(ptr {})", r, s).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "tex_procedural" if evals.len() >= 8 => {
+                let mut iv = Vec::with_capacity(8);
+                for i in 0..8 { iv.push(self.coerce_to_int(&evals[i].0, &evals[i].1)); }
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_ligame_tex_procedural(i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})", r, iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7]).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "mesh_add_tri_uv" if evals.len() >= 19 => {
+                let id = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let mut f = Vec::with_capacity(15);
+                for i in 1..16 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let r = self.coerce_to_int(&evals[16].0, &evals[16].1);
+                let g = self.coerce_to_int(&evals[17].0, &evals[17].1);
+                let b = self.coerce_to_int(&evals[18].0, &evals[18].1);
+                writeln!(self.out, "  call void @lx_ligame_mesh_add_tri_uv(i64 {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})", id, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], r, g, b).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "set_camera3d" if evals.len() >= 6 => {
+                let mut v = Vec::with_capacity(6);
+                for i in 0..6 { v.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_set_camera3d(double {}, double {}, double {}, double {}, double {}, double {})", v[0], v[1], v[2], v[3], v[4], v[5]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "set_camera3d_roll" if evals.len() >= 7 => {
+                let mut v = Vec::with_capacity(7);
+                for i in 0..7 { v.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_set_camera3d_roll(double {}, double {}, double {}, double {}, double {}, double {}, double {})", v[0], v[1], v[2], v[3], v[4], v[5], v[6]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "look_at3d" | "camera_move" if evals.len() >= 3 => {
+                let a = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                let b = self.coerce_to_float(&evals[1].0, &evals[1].1);
+                let c = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                writeln!(self.out, "  call void @lx_ligame_{}(double {}, double {}, double {})", func, a, b, c).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "camera_rotate" | "set_clip_planes" if evals.len() >= 2 => {
+                let a = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                let b = self.coerce_to_float(&evals[1].0, &evals[1].1);
+                writeln!(self.out, "  call void @lx_ligame_{}(double {}, double {})", func, a, b).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "set_fov" if !evals.is_empty() => {
+                let f = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                writeln!(self.out, "  call void @lx_ligame_set_fov(double {})", f).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "set_backface_cull" | "set_wireframe" if !evals.is_empty() => {
+                let b1 = self.coerce_to_i1(&evals[0].0, &evals[0].1);
+                let b8 = self.next_reg();
+                writeln!(self.out, "  {} = zext i1 {} to i8", b8, b1).unwrap();
+                writeln!(self.out, "  call void @lx_ligame_{}(i8 {})", func, b8).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "set_ambient_light" if evals.len() >= 4 => {
+                let intensity = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                let r = self.coerce_to_int(&evals[1].0, &evals[1].1);
+                let g = self.coerce_to_int(&evals[2].0, &evals[2].1);
+                let b = self.coerce_to_int(&evals[3].0, &evals[3].1);
+                writeln!(self.out, "  call void @lx_ligame_set_ambient_light(double {}, i64 {}, i64 {}, i64 {})", intensity, r, g, b).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "set_light_dir" if evals.len() >= 7 => {
+                let dx = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                let dy = self.coerce_to_float(&evals[1].0, &evals[1].1);
+                let dz = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                let r = self.coerce_to_int(&evals[3].0, &evals[3].1);
+                let g = self.coerce_to_int(&evals[4].0, &evals[4].1);
+                let b = self.coerce_to_int(&evals[5].0, &evals[5].1);
+                let intensity = self.coerce_to_float(&evals[6].0, &evals[6].1);
+                writeln!(self.out, "  call void @lx_ligame_set_light_dir(double {}, double {}, double {}, i64 {}, i64 {}, i64 {}, double {})", dx, dy, dz, r, g, b, intensity).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "add_point_light" if evals.len() >= 8 => {
+                let x = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                let y = self.coerce_to_float(&evals[1].0, &evals[1].1);
+                let z = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                let rad = self.coerce_to_float(&evals[3].0, &evals[3].1);
+                let r = self.coerce_to_int(&evals[4].0, &evals[4].1);
+                let g = self.coerce_to_int(&evals[5].0, &evals[5].1);
+                let b = self.coerce_to_int(&evals[6].0, &evals[6].1);
+                let intensity = self.coerce_to_float(&evals[7].0, &evals[7].1);
+                writeln!(self.out, "  call void @lx_ligame_add_point_light(double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {}, double {})", x, y, z, rad, r, g, b, intensity).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "set_fog" if evals.len() >= 6 => {
+                let b1 = self.coerce_to_i1(&evals[0].0, &evals[0].1);
+                let b8 = self.next_reg();
+                writeln!(self.out, "  {} = zext i1 {} to i8", b8, b1).unwrap();
+                let s = self.coerce_to_float(&evals[1].0, &evals[1].1);
+                let e = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                let r = self.coerce_to_int(&evals[3].0, &evals[3].1);
+                let g = self.coerce_to_int(&evals[4].0, &evals[4].1);
+                let b = self.coerce_to_int(&evals[5].0, &evals[5].1);
+                writeln!(self.out, "  call void @lx_ligame_set_fog(i8 {}, double {}, double {}, i64 {}, i64 {}, i64 {})", b8, s, e, r, g, b).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "set_sky_gradient" if evals.len() >= 6 => {
+                let mut iv = Vec::with_capacity(6);
+                for i in 0..6 { iv.push(self.coerce_to_int(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_set_sky_gradient(i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})", iv[0], iv[1], iv[2], iv[3], iv[4], iv[5]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "cube3d" | "cube_wire3d" if evals.len() >= 10 => {
+                let mut v = Vec::with_capacity(10);
+                for i in 0..7 { v.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                for i in 7..10 { v.push(self.coerce_to_int(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_{}(double {}, double {}, double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})", func, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "box3d" if evals.len() >= 12 => {
+                let mut v = Vec::with_capacity(12);
+                for i in 0..9 { v.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                for i in 9..12 { v.push(self.coerce_to_int(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_box3d(double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "plane3d" if evals.len() >= 8 => {
+                let mut v = Vec::with_capacity(8);
+                for i in 0..5 { v.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                for i in 5..8 { v.push(self.coerce_to_int(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_plane3d(double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "floor_checker3d" if evals.len() >= 11 => {
+                let mut f = Vec::with_capacity(4);
+                for i in 0..4 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let mut iv = Vec::with_capacity(7);
+                for i in 4..11 { iv.push(self.coerce_to_int(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_floor_checker3d(double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})", f[0], f[1], f[2], f[3], iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "sphere3d" | "grid3d" if evals.len() >= 8 => {
+                let mut v = Vec::with_capacity(8);
+                for i in 0..4 { v.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                for i in 4..8 { v.push(self.coerce_to_int(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_{}(double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {}, i64 {})", func, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "cylinder3d" | "cone3d" if evals.len() >= 9 => {
+                let mut v = Vec::with_capacity(9);
+                for i in 0..5 { v.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                for i in 5..9 { v.push(self.coerce_to_int(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_{}(double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {}, i64 {})", func, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "pyramid3d" if evals.len() >= 9 => {
+                let mut v = Vec::with_capacity(9);
+                for i in 0..6 { v.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                for i in 6..9 { v.push(self.coerce_to_int(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_pyramid3d(double {}, double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "torus3d" if evals.len() >= 13 => {
+                let mut f1 = Vec::with_capacity(5);
+                for i in 0..5 { f1.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let su = self.coerce_to_int(&evals[5].0, &evals[5].1);
+                let sv = self.coerce_to_int(&evals[6].0, &evals[6].1);
+                let rx = self.coerce_to_float(&evals[7].0, &evals[7].1);
+                let ry = self.coerce_to_float(&evals[8].0, &evals[8].1);
+                let rz = self.coerce_to_float(&evals[9].0, &evals[9].1);
+                let r = self.coerce_to_int(&evals[10].0, &evals[10].1);
+                let g = self.coerce_to_int(&evals[11].0, &evals[11].1);
+                let b = self.coerce_to_int(&evals[12].0, &evals[12].1);
+                writeln!(self.out, "  call void @lx_ligame_torus3d(double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})", f1[0], f1[1], f1[2], f1[3], f1[4], su, sv, rx, ry, rz, r, g, b).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "terrain3d" if evals.len() >= 10 => {
+                let mut f1 = Vec::with_capacity(5);
+                for i in 0..5 { f1.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let segs = self.coerce_to_int(&evals[5].0, &evals[5].1);
+                let hs = self.coerce_to_float(&evals[6].0, &evals[6].1);
+                let r = self.coerce_to_int(&evals[7].0, &evals[7].1);
+                let g = self.coerce_to_int(&evals[8].0, &evals[8].1);
+                let b = self.coerce_to_int(&evals[9].0, &evals[9].1);
+                writeln!(self.out, "  call void @lx_ligame_terrain3d(double {}, double {}, double {}, double {}, double {}, i64 {}, double {}, i64 {}, i64 {}, i64 {})", f1[0], f1[1], f1[2], f1[3], f1[4], segs, hs, r, g, b).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "line3d" if evals.len() >= 9 => {
+                let mut f = Vec::with_capacity(6);
+                for i in 0..6 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let r = self.coerce_to_int(&evals[6].0, &evals[6].1);
+                let g = self.coerce_to_int(&evals[7].0, &evals[7].1);
+                let b = self.coerce_to_int(&evals[8].0, &evals[8].1);
+                writeln!(self.out, "  call void @lx_ligame_line3d(double {}, double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})", f[0], f[1], f[2], f[3], f[4], f[5], r, g, b).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "triangle3d" if evals.len() >= 12 => {
+                let mut f = Vec::with_capacity(9);
+                for i in 0..9 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let r = self.coerce_to_int(&evals[9].0, &evals[9].1);
+                let g = self.coerce_to_int(&evals[10].0, &evals[10].1);
+                let b = self.coerce_to_int(&evals[11].0, &evals[11].1);
+                writeln!(self.out, "  call void @lx_ligame_triangle3d(double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], r, g, b).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "quad3d" if evals.len() >= 15 => {
+                let mut f = Vec::with_capacity(12);
+                for i in 0..12 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let r = self.coerce_to_int(&evals[12].0, &evals[12].1);
+                let g = self.coerce_to_int(&evals[13].0, &evals[13].1);
+                let b = self.coerce_to_int(&evals[14].0, &evals[14].1);
+                writeln!(self.out, "  call void @lx_ligame_quad3d(double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], r, g, b).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "axes3d" if evals.len() >= 4 => {
+                let mut f = Vec::with_capacity(4);
+                for i in 0..4 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_axes3d(double {}, double {}, double {}, double {})", f[0], f[1], f[2], f[3]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "billboard3d" | "particle3d" if evals.len() >= 7 => {
+                let mut f = Vec::with_capacity(4);
+                for i in 0..4 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let r = self.coerce_to_int(&evals[4].0, &evals[4].1);
+                let g = self.coerce_to_int(&evals[5].0, &evals[5].1);
+                let b = self.coerce_to_int(&evals[6].0, &evals[6].1);
+                writeln!(self.out, "  call void @lx_ligame_{}(double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})", func, f[0], f[1], f[2], f[3], r, g, b).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "mesh_new" => {
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_ligame_mesh_new()", r).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "mesh_clear" if !evals.is_empty() => {
+                let id = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                writeln!(self.out, "  call void @lx_ligame_mesh_clear(i64 {})", id).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "mesh_add_tri" if evals.len() >= 13 => {
+                let id = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let mut f = Vec::with_capacity(9);
+                for i in 1..10 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let r = self.coerce_to_int(&evals[10].0, &evals[10].1);
+                let g = self.coerce_to_int(&evals[11].0, &evals[11].1);
+                let b = self.coerce_to_int(&evals[12].0, &evals[12].1);
+                writeln!(self.out, "  call void @lx_ligame_mesh_add_tri(i64 {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, i64 {}, i64 {}, i64 {})", id, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], r, g, b).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "mesh_draw" if evals.len() >= 10 => {
+                let id = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let mut f = Vec::with_capacity(9);
+                for i in 1..10 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                writeln!(self.out, "  call void @lx_ligame_mesh_draw(i64 {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {})", id, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8]).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            "dist3d" if evals.len() >= 6 => {
+                let mut f = Vec::with_capacity(6);
+                for i in 0..6 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_ligame_dist3d(double {}, double {}, double {}, double {}, double {}, double {})", r, f[0], f[1], f[2], f[3], f[4], f[5]).unwrap();
+                (r, TypeExpr::Float)
+            }
+            "collide_aabb3d" if evals.len() >= 12 => {
+                let mut f = Vec::with_capacity(12);
+                for i in 0..12 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let b8 = self.next_reg();
+                writeln!(self.out, "  {} = call i8 @lx_ligame_collide_aabb3d(double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {})", b8, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]).unwrap();
+                let b1 = self.next_reg();
+                writeln!(self.out, "  {} = icmp ne i8 {}, 0", b1, b8).unwrap();
+                (b1, TypeExpr::Bool)
+            }
+            "collide_sphere3d" if evals.len() >= 8 => {
+                let mut f = Vec::with_capacity(8);
+                for i in 0..8 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let b8 = self.next_reg();
+                writeln!(self.out, "  {} = call i8 @lx_ligame_collide_sphere3d(double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {})", b8, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]).unwrap();
+                let b1 = self.next_reg();
+                writeln!(self.out, "  {} = icmp ne i8 {}, 0", b1, b8).unwrap();
+                (b1, TypeExpr::Bool)
+            }
+            "ray_sphere_hit" if evals.len() >= 10 => {
+                let mut f = Vec::with_capacity(10);
+                for i in 0..10 { f.push(self.coerce_to_float(&evals[i].0, &evals[i].1)); }
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_ligame_ray_sphere_hit(double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {}, double {})", r, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]).unwrap();
+                (r, TypeExpr::Float)
+            }
+            "project_x3d" | "project_y3d" if evals.len() >= 3 => {
+                let x = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                let y = self.coerce_to_float(&evals[1].0, &evals[1].1);
+                let z = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_ligame_{}(double {}, double {}, double {})", r, func, x, y, z).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "save_frame" | "key_down" | "key_pressed" | "key_released" if !evals.is_empty() => {
                 let s = self.coerce_to_str(&evals[0].0, &evals[0].1);
                 let b8 = self.next_reg();
                 writeln!(self.out, "  {} = call i8 @lx_ligame_{}(ptr {})", b8, func, s).unwrap();
@@ -2843,6 +3627,22 @@ impl<'a> LlvmEmitter<'a> {
                 writeln!(self.out, "  {} = icmp ne i8 {}, 0", b1, b8).unwrap();
                 (b1, TypeExpr::Bool)
             }
+            "collide_point_rect" if evals.len() >= 6 => {
+                let mut iv = Vec::with_capacity(6);
+                for i in 0..6 {
+                    iv.push(self.coerce_to_int(&evals[i].0, &evals[i].1));
+                }
+                let b8 = self.next_reg();
+                writeln!(
+                    self.out,
+                    "  {} = call i8 @lx_ligame_collide_point_rect(i64 {}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})",
+                    b8, iv[0], iv[1], iv[2], iv[3], iv[4], iv[5]
+                )
+                .unwrap();
+                let b1 = self.next_reg();
+                writeln!(self.out, "  {} = icmp ne i8 {}, 0", b1, b8).unwrap();
+                (b1, TypeExpr::Bool)
+            }
             "collide_circle" if evals.len() >= 6 => {
                 let mut fv = Vec::with_capacity(6);
                 for i in 0..6 {
@@ -2859,12 +3659,14 @@ impl<'a> LlvmEmitter<'a> {
                 writeln!(self.out, "  {} = icmp ne i8 {}, 0", b1, b8).unwrap();
                 (b1, TypeExpr::Bool)
             }
-            "fps" | "delta" => {
+            "fps" | "delta" | "time_elapsed" | "camera_x" | "camera_y" | "camera_z"
+            | "camera_yaw" | "camera_pitch" => {
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = call double @lx_ligame_{}()", r, func).unwrap();
                 (r, TypeExpr::Float)
             }
-            "frame_count" | "width" | "height" | "mouse_x" | "mouse_y" => {
+            "frame_count" | "width" | "height" | "mouse_x" | "mouse_y"
+            | "mouse_dx" | "mouse_dy" | "mouse_wheel" | "triangle_count" => {
                 let r = self.next_reg();
                 writeln!(self.out, "  {} = call i64 @lx_ligame_{}()", r, func).unwrap();
                 (r, TypeExpr::Int)
@@ -2892,7 +3694,7 @@ impl<'a> LlvmEmitter<'a> {
                 _ => {}
             }
         }
-        ("0".to_string(), TypeExpr::Str)
+        ("null".to_string(), TypeExpr::Str)
     }
 
     fn emit_path_call(
@@ -2920,7 +3722,129 @@ impl<'a> LlvmEmitter<'a> {
                 writeln!(self.out, "  {} = call ptr @lx_path_{}(ptr {})", r, func, p).unwrap();
                 (r, TypeExpr::Str)
             }
-            _ => ("0".to_string(), TypeExpr::Str),
+            _ => ("null".to_string(), TypeExpr::Str),
+        }
+    }
+
+    fn emit_ffi_call(
+        &mut self,
+        func: &str,
+        args: &[Expr],
+        env: &[HashMap<String, VarSlot>],
+        class_name: Option<&str>,
+    ) -> (String, TypeExpr) {
+        let mut evals = Vec::new();
+        for a in args {
+            evals.push(self.emit_expr(a, env, class_name));
+        }
+        match func {
+            "load" if !evals.is_empty() => {
+                let p = self.coerce_to_str(&evals[0].0, &evals[0].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_ffi_load(ptr {})", r, p).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "close" if !evals.is_empty() => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let b8 = self.next_reg();
+                writeln!(self.out, "  {} = call i8 @lx_ffi_close(i64 {})", b8, h).unwrap();
+                let b1 = self.next_reg();
+                writeln!(self.out, "  {} = icmp ne i8 {}, 0", b1, b8).unwrap();
+                (b1, TypeExpr::Bool)
+            }
+            "has" if evals.len() >= 2 => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let b8 = self.next_reg();
+                writeln!(self.out, "  {} = call i8 @lx_ffi_has(i64 {}, ptr {})", b8, h, s).unwrap();
+                let b1 = self.next_reg();
+                writeln!(self.out, "  {} = icmp ne i8 {}, 0", b1, b8).unwrap();
+                (b1, TypeExpr::Bool)
+            }
+            "call_i64_0" if evals.len() >= 2 => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_ffi_call_i64_0(i64 {}, ptr {})", r, h, s).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "call_i64_1" if evals.len() >= 3 => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let a0 = self.coerce_to_int(&evals[2].0, &evals[2].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_ffi_call_i64_1(i64 {}, ptr {}, i64 {})", r, h, s, a0).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "call_i64_2" if evals.len() >= 4 => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let a0 = self.coerce_to_int(&evals[2].0, &evals[2].1);
+                let a1 = self.coerce_to_int(&evals[3].0, &evals[3].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_ffi_call_i64_2(i64 {}, ptr {}, i64 {}, i64 {})", r, h, s, a0, a1).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "call_i64_3" if evals.len() >= 5 => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let a0 = self.coerce_to_int(&evals[2].0, &evals[2].1);
+                let a1 = self.coerce_to_int(&evals[3].0, &evals[3].1);
+                let a2 = self.coerce_to_int(&evals[4].0, &evals[4].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_ffi_call_i64_3(i64 {}, ptr {}, i64 {}, i64 {}, i64 {})", r, h, s, a0, a1, a2).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "call_f64_0" if evals.len() >= 2 => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_ffi_call_f64_0(i64 {}, ptr {})", r, h, s).unwrap();
+                (r, TypeExpr::Float)
+            }
+            "call_f64_1" if evals.len() >= 3 => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let a0 = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_ffi_call_f64_1(i64 {}, ptr {}, double {})", r, h, s, a0).unwrap();
+                (r, TypeExpr::Float)
+            }
+            "call_f64_2" if evals.len() >= 4 => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let a0 = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                let a1 = self.coerce_to_float(&evals[3].0, &evals[3].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_ffi_call_f64_2(i64 {}, ptr {}, double {}, double {})", r, h, s, a0, a1).unwrap();
+                (r, TypeExpr::Float)
+            }
+            "call_f64_3" if evals.len() >= 5 => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let a0 = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                let a1 = self.coerce_to_float(&evals[3].0, &evals[3].1);
+                let a2 = self.coerce_to_float(&evals[4].0, &evals[4].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_ffi_call_f64_3(i64 {}, ptr {}, double {}, double {}, double {})", r, h, s, a0, a1, a2).unwrap();
+                (r, TypeExpr::Float)
+            }
+            "call_str_0" if evals.len() >= 2 => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_ffi_call_str_0(i64 {}, ptr {})", r, h, s).unwrap();
+                (r, TypeExpr::Str)
+            }
+            "call_str_1" if evals.len() >= 3 => {
+                let h = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let a0 = self.coerce_to_str(&evals[2].0, &evals[2].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_ffi_call_str_1(i64 {}, ptr {}, ptr {})", r, h, s, a0).unwrap();
+                (r, TypeExpr::Str)
+            }
+            _ => ("0".to_string(), TypeExpr::Int),
         }
     }
 }

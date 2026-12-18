@@ -6,7 +6,7 @@ set "EXT_ROOT=%BIN_DIR%.."
 if "%EXT_ROOT:~-1%"=="\" set "EXT_ROOT=%EXT_ROOT:~0,-1%"
 set "LITYX_EXT_ROOT=%EXT_ROOT%"
 set "LX_HOME=%USERPROFILE%\.lityx"
-set "LX_REV=1.0.4-ligame3d"
+set "LX_REV=1.2.0-ligame3d-ultra"
 set "CUR_REV="
 if exist "%LX_HOME%\.toolchain_rev" set /p CUR_REV=<"%LX_HOME%\.toolchain_rev"
 
@@ -22,10 +22,10 @@ if /I "%~1"=="setup" goto :cmd_setup
 goto :usage
 
 :cmd_run
-if not "%~2"=="" (
-  findstr /I /C:"ligame.begin_3d" /C:"ligame.set_camera3d" /C:"ligame.cube3d" /C:"ligame.plane3d" /C:"ligame.sphere3d" "%~2" >nul 2>nul
-  if not errorlevel 1 goto :cmd_run_native_file
-)
+if "%~2"=="" goto :cmd_run_check_cache
+findstr /I /C:"ligame.begin_3d" /C:"ligame.end_3d" /C:"ligame.set_camera3d" /C:"ligame.look_at3d" /C:"ligame.cube3d" /C:"ligame.box3d" /C:"ligame.plane3d" /C:"ligame.floor_checker3d" /C:"ligame.sphere3d" /C:"ligame.cylinder3d" /C:"ligame.cone3d" /C:"ligame.pyramid3d" /C:"ligame.torus3d" /C:"ligame.terrain3d" /C:"ligame.grid3d" /C:"ligame.mesh_new" /C:"ligame.tex_procedural" /C:"ligame.tex_load_bmp" /C:"ligame.draw_sky" /C:"ffi.load" "%~2" >nul 2>nul
+if not errorlevel 1 goto :cmd_run_native_file
+:cmd_run_check_cache
 if "%CUR_REV%"=="%LX_REV%" goto :cmd_run_cached
 if exist "%LX_HOME%\bin\lx-fast.exe" call :refresh_fast_vm
 :cmd_run_cached
@@ -66,6 +66,7 @@ node "%BIN_DIR%lx-vm.js" %*
 exit /b %ERRORLEVEL%
 
 :cmd_build
+if "%CUR_REV%"=="%LX_REV%" if exist "%LX_HOME%\bin\lx-native.exe" goto :invoke_native
 if exist "%BIN_DIR%lx-native.exe" goto :invoke_bin_native
 if not "%CUR_REV%"=="%LX_REV%" goto :rebuild_for_update
 if exist "%LX_HOME%\bin\lx-native.exe" goto :invoke_native
@@ -77,6 +78,7 @@ goto :invoke_native
 :cmd_run_native
 if "%~2"=="" goto :usage
 :cmd_run_native_file
+if "%CUR_REV%"=="%LX_REV%" if exist "%LX_HOME%\bin\lx-native.exe" goto :run_native_home
 if exist "%BIN_DIR%lx-native.exe" goto :run_native_bundled
 if exist "%LX_HOME%\bin\lx-native.exe" goto :run_native_home
 echo [Lityx] Native compiler not found. Rebuild the bundled compiler with scripts\rebuild-embedded-compiler.ps1.
@@ -127,14 +129,16 @@ if errorlevel 1 goto :setup_failed
 where cargo >nul 2>nul
 if errorlevel 1 goto :err_no_cargo
 
-if "%VERBOSE_SETUP%"=="1" echo [Lityx] Compiling C++ Mark-and-Sweep GC runtime...
-"%CXX_COMPILER%" -std=c++17 -O2 -DNOMINMAX -c -I "%EXT_ROOT%\compiler\cpp-runtime\include" "%EXT_ROOT%\compiler\cpp-runtime\src\lityx_gc.cpp" -o "%LX_HOME%\lib\lityx_gc.obj" >> "%SETUP_LOG%" 2>&1
+if "%VERBOSE_SETUP%"=="1" echo [Lityx] Compiling C++ Mark-and-Sweep GC runtime & C ABI...
+"%CXX_COMPILER%" -std=c++17 -O2 -DNOMINMAX -DLITYX_BUILD_SHARED -c -I "%EXT_ROOT%\compiler\cpp-runtime\include" "%EXT_ROOT%\compiler\cpp-runtime\src\lityx_gc.cpp" -o "%LX_HOME%\lib\lityx_gc.obj" >> "%SETUP_LOG%" 2>&1
 if errorlevel 1 goto :setup_failed
-"%CXX_COMPILER%" -std=c++17 -O2 -DNOMINMAX -c -I "%EXT_ROOT%\compiler\cpp-runtime\include" "%EXT_ROOT%\compiler\cpp-runtime\src\lityx_runtime.cpp" -o "%LX_HOME%\lib\lityx_runtime.obj" >> "%SETUP_LOG%" 2>&1
+"%CXX_COMPILER%" -std=c++17 -O2 -DNOMINMAX -DLITYX_BUILD_SHARED -c -I "%EXT_ROOT%\compiler\cpp-runtime\include" "%EXT_ROOT%\compiler\cpp-runtime\src\lityx_runtime.cpp" -o "%LX_HOME%\lib\lityx_runtime.obj" >> "%SETUP_LOG%" 2>&1
 if errorlevel 1 goto :setup_failed
-"%CXX_COMPILER%" -std=c++17 -O2 -DNOMINMAX -c -I "%EXT_ROOT%\compiler\cpp-runtime\include" "%EXT_ROOT%\compiler\cpp-runtime\src\lityx_stdlib.cpp" -o "%LX_HOME%\lib\lityx_stdlib.obj" >> "%SETUP_LOG%" 2>&1
+"%CXX_COMPILER%" -std=c++17 -O2 -DNOMINMAX -DLITYX_BUILD_SHARED -c -I "%EXT_ROOT%\compiler\cpp-runtime\include" "%EXT_ROOT%\compiler\cpp-runtime\src\lityx_stdlib.cpp" -o "%LX_HOME%\lib\lityx_stdlib.obj" >> "%SETUP_LOG%" 2>&1
 if errorlevel 1 goto :setup_failed
-echo 1.0.4-ligame3d> "%LX_HOME%\lib\.runtime_rev"
+"%CXX_COMPILER%" -std=c++17 -O2 -DNOMINMAX -DLITYX_BUILD_SHARED -c -I "%EXT_ROOT%\compiler\cpp-runtime\include" "%EXT_ROOT%\compiler\cpp-runtime\src\lityx_c_api.cpp" -o "%LX_HOME%\lib\lityx_c_api.obj" >> "%SETUP_LOG%" 2>&1
+if errorlevel 1 goto :setup_failed
+echo 1.2.0-ligame3d-ultra> "%LX_HOME%\lib\.runtime_rev"
 
 if "%VERBOSE_SETUP%"=="1" echo [Lityx] Building Rust LLVM compiler frontend...
 cargo build --release --quiet --manifest-path "%EXT_ROOT%\compiler\rust-frontend\Cargo.toml" --target-dir "%LX_HOME%\target" >> "%SETUP_LOG%" 2>&1
@@ -163,10 +167,11 @@ type "%SETUP_LOG%"
 exit /b 1
 
 :usage
-echo Lityx CLI v1.0.3
-echo   lx run ^<file.lx^>                 Run Lityx file immediately
-echo   lx build ^<file.lx^> [-o out]      Compile via Rust + C++ + LLVM to native binary
-echo   lx build ^<file.lx^> --emit-llvm   Emit SSA LLVM IR
-echo   lx check ^<file.lx^>               Check syntax and package rules
-echo   lx setup                           Build native Fast-VM and Rust + C++ LLVM toolchain
+echo Lityx CLI v1.2.0 (LiGame 3D Ultra + C ABI)
+echo   lx run ^<file.lx^>                       Run Lityx file immediately
+echo   lx build ^<file.lx^> [-o out]            Compile via Rust + C++ + LLVM to native binary
+echo   lx build ^<file.lx^> --shared [-o lib]   Compile C-ABI shared library (.dll) + .h header
+echo   lx build ^<file.lx^> --emit-llvm         Emit SSA LLVM IR
+echo   lx check ^<file.lx^>                     Check syntax and package rules
+echo   lx setup                                 Build native Fast-VM and Rust + C++ LLVM toolchain
 exit /b 1

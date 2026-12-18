@@ -13,7 +13,7 @@ struct GcState {
   std::vector<void**> global_roots;
   size_t live_objects = 0;
   size_t bytes_allocated = 0;
-  size_t next_gc_threshold = 64 * 1024; // 64 KB initial threshold
+  size_t next_gc_threshold = 4 * 1024 * 1024; // 4 MB initial threshold (safe for 60 FPS loops)
   size_t total_collections = 0;
   size_t total_freed = 0;
   bool initialized = false;
@@ -70,7 +70,7 @@ void lx_gc_init(void) {
   state.global_roots.reserve(64);
   state.live_objects = 0;
   state.bytes_allocated = 0;
-  state.next_gc_threshold = 64 * 1024;
+  state.next_gc_threshold = 4 * 1024 * 1024;
   state.total_collections = 0;
   state.total_freed = 0;
   state.initialized = true;
@@ -146,7 +146,7 @@ void lx_gc_collect(void) {
   sweep_objects();
 
   state.total_collections++;
-  const size_t min_threshold = 64 * 1024;
+  const size_t min_threshold = 4 * 1024 * 1024;
   size_t doubled = state.bytes_allocated * 2;
   state.next_gc_threshold = doubled > min_threshold ? doubled : min_threshold;
   state.collecting = false;

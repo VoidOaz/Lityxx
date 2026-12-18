@@ -16,10 +16,11 @@ pub enum TypeExpr {
 
 impl TypeExpr {
     pub fn is_gc_ptr(&self) -> bool {
-        matches!(
-            self,
-            TypeExpr::Str | TypeExpr::Array(_) | TypeExpr::Map | TypeExpr::Dyn | TypeExpr::Named(_)
-        )
+        match self {
+            TypeExpr::Str | TypeExpr::Array(_) | TypeExpr::Map | TypeExpr::Dyn => true,
+            TypeExpr::Named(name) => !name.starts_with("__enum_") && !name.starts_with("__mod_"),
+            _ => false,
+        }
     }
 }
 
@@ -61,6 +62,7 @@ pub struct FnDecl {
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
     pub body: Vec<Stmt>,
+    pub exported: bool,
     pub span: Span,
 }
 
