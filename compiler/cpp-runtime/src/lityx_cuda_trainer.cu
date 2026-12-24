@@ -265,6 +265,7 @@ __global__ void attn_fwd_kernel(
         __syncthreads();
     }
     float max_sc = red[0];
+    __syncthreads(); // Ensure all warps read max_sc before red[] is reused for local_sum
 
     // 3. Softmax exp & sum
     float local_sum = 0.0f;
@@ -350,6 +351,7 @@ __global__ void attn_bwd_kernel(
         __syncthreads();
     }
     float max_sc = red[0];
+    __syncthreads(); // Ensure all warps read max_sc before red[] is reused for local_sum
 
     float local_sum = 0.0f;
     for (int s = threadIdx.x; s < nkeys; s += blockDim.x) {
@@ -364,6 +366,7 @@ __global__ void attn_bwd_kernel(
         __syncthreads();
     }
     float inv_sum = 1.0f / (red[0] + 1.0e-12f);
+    __syncthreads(); // Ensure all warps read inv_sum before red[] is reused for local_rdot
 
     float local_rdot = 0.0f;
     for (int s = threadIdx.x; s < nkeys; s += blockDim.x) {
@@ -430,7 +433,7 @@ __global__ void swiglu_bwd_kernel(
     float g = gate[i];
     float gc = fmaxf(-30.0f, fminf(30.0f, g));
     float sig = 1.0f / (1.0f + expf(-gc));
-    float dsilu_dg = sig * (1.0f + g * (1.0f - sig));
+    float dsilu_dg = sig * (1.0f + gc * (1.0f - sig));
     float df = d_ffn_act[i];
     d_up[i] = df * silu_gate[i];
     d_gate[i] = (df * up[i]) * dsilu_dg;
@@ -636,18 +639,23 @@ __global__ void adamw_ema_kernel(
     if (i >= n) return;
     float one_b1 = 1.0f - beta1;
     float one_b2 = 1.0f - beta2;
-    float gk = g[i] * clip_scale;
+    float gk_raw = g[i];
+    if (!isfinite(gk_raw)) return;
+    float gk = gk_raw * clip_scale;
     float mk = beta1 * m[i] + one_b1 * gk;
     float vk = beta2 * v[i] + one_b2 * gk * gk;
-    m[i] = mk;
-    v[i] = vk;
+    if (!isfinite(mk) || !isfinite(vk)) return;
     float mhat = mk * inv_bc1;
     float vhat = vk * inv_bc2;
     float wd_f = 1.0f - lr * (wd * wd_mask[i]);
     float wk = w[i] * wd_f - lr * (mhat / (sqrtf(vhat) + eps));
+    if (!isfinite(wk)) return;
+    m[i] = mk;
+    v[i] = vk;
     w[i] = wk;
     if (use_ema) {
-        ema[i] = ema_decay * ema[i] + (1.0f - ema_decay) * wk;
+        float ek = ema_decay * ema[i] + (1.0f - ema_decay) * wk;
+        if (isfinite(ek)) ema[i] = ek;
     }
 }
 
@@ -1299,6 +1307,14 @@ int lx_cuda_train_step(
 
     float grad_norm = 0.0f;
     if (cublasSnrm2(g0.handle, static_cast<int>(N), g0.d_G, 1, &grad_norm) != CUBLAS_STATUS_SUCCESS) return 0;
+    if (!std::isfinite(total_loss) || !std::isfinite(grad_norm)) {
+        std::fprintf(stderr, "[CUDA Guard] Skipped non-finite step (loss=%g, grad_norm=%g) to protect weights/EMA.\n",
+                     total_loss, static_cast<double>(grad_norm));
+        std::fflush(stderr);
+        if (out_loss) *out_loss = total_loss;
+        if (out_grad_norm) *out_grad_norm = grad_norm;
+        return 2;
+    }
     float clip_scale = (grad_norm > clip_limit) ? (clip_limit / grad_norm) : 1.0f;
 
     adamw_ema_kernel<<<blocks, 256>>>(

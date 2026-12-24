@@ -7834,21 +7834,28 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                 double step_loss = 0.0;
                 float grad_norm = 0.0f;
                 uint64_t step_seed = (static_cast<uint64_t>(ep) * 1000003ULL) ^ (static_cast<uint64_t>(b_start) * 911382323ULL);
-                if (!cuda_api->train_step(
+                int cuda_rc = cuda_api->train_step(
                         cuda_handle, static_cast<int>(cur_bs), max_len,
                         flat_tok.data(), b_lens.data(), b_plens.data(), any_mask ? flat_mask.data() : nullptr,
                         hp.label_smoothing, hp.dropout, step_seed,
                         grad_clip_limit, beta1, beta2, inv_bc1, inv_bc2,
                         lr, hp.weight_decay, eps, use_ema ? 1 : 0, ema_decay,
-                        &step_loss, &grad_norm)) {
+                        &step_loss, &grad_norm);
+                if (cuda_rc == 0) {
                     std::cerr << "[Lityx AI] Error: CUDA resident train_step failed.\n";
                     return false;
                 }
-                epoch_loss += step_loss;
-                epoch_count += cur_bs;
-                total_tokens_trained += step_tokens;
-                last_lr = lr;
-                last_grad_norm = grad_norm;
+                if (cuda_rc == 1 && std::isfinite(step_loss) && std::isfinite(grad_norm)) {
+                    epoch_loss += step_loss;
+                    epoch_count += cur_bs;
+                    total_tokens_trained += step_tokens;
+                    last_lr = lr;
+                    last_grad_norm = grad_norm;
+                } else {
+                    std::cerr << "[Lityx AI] Warning: Skipped non-finite CUDA step " << step
+                              << " (loss=" << step_loss << ", grad_norm=" << grad_norm << ").\n";
+                    std::cerr.flush();
+                }
             } else {
 
             for (size_t wid = 0; wid < num_grad_workers; ++wid) {
