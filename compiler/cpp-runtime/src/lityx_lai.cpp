@@ -1884,10 +1884,8 @@ namespace {
 
 static uint32_t rollouts_from_think_steps(int think_steps) {
   if (think_steps <= 0) return 0;
-  if (think_steps <= 2) return 1;
-  if (think_steps <= 4) return 2;
-  if (think_steps <= 8) return 3;
-  return 4;
+  if (think_steps <= 2) return 2; // Evaluate both prompt perspectives at greedy temp=0
+  return 4;                       // Exact parity with Kaggle lai.ask() & post-training Sample Check
 }
 
 static ThinkResult run_ask_impl(const std::string& lai_path,
