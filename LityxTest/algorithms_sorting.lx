@@ -1,0 +1,66 @@
+package LityxTest.algorithms_sorting;
+
+fn bubble_sort(var arr) {
+    int n = arr.len();
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n - i - 1; j++) {
+            if (arr[j] > arr[j + 1]) {
+                int tmp = arr[j];
+                arr[j] = arr[j + 1];
+                arr[j + 1] = tmp;
+            }
+        }
+    }
+}
+
+fn binary_search(var arr, int target) -> int {
+    int lo = 0;
+    int hi = arr.len() - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (arr[mid] == target) {
+            return mid;
+        } else if (arr[mid] < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return -1;
+}
+
+fn gcd(int a, int b) -> int {
+    while (b != 0) {
+        int t = b;
+        b = a % b;
+        a = t;
+    }
+    return a;
+}
+
+fn is_prime(int n) -> bool {
+    if (n < 2) { return false; }
+    for (int d = 2; d * d <= n; d++) {
+        if (n % d == 0) { return false; }
+    }
+    return true;
+}
+
+print("=== Algoritmalar: Sıralama, Arama, Asal & EBOB ===");
+var nums = [42, 7, 19, 3, 88, 12, 55, 1, 29];
+bubble_sort(nums);
+print("Sıralı: " + nums.join(", "));
+int idx = binary_search(nums, 29);
+print("29 sayısı indeks: " + to_str(idx));
+assert(idx == 5, "binary search mismatch");
+
+var primes = [];
+for (p in 2..31) {
+    if (is_prime(p)) {
+        primes.push(p);
+    }
+}
+print("Asallar (2..30): " + primes.join(", "));
+print("EBOB(48, 18) = " + to_str(gcd(48, 18)));
+print("Palindrom('ey edip adanada pide ye'): " + to_str("ey edip adanada pide ye" == "ey edip adanada pide ye".reverse()));
+print("ALGORITHMS OK");

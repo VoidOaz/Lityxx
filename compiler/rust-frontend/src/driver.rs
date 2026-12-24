@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const RUNTIME_REV: &str = "1.2.0-ligame3d-ultra";
+const RUNTIME_REV: &str = "20.1.0-lai";
 
 fn compile_with_options(
     input_path: &Path,
@@ -143,9 +143,11 @@ fn ensure_host_cpp_runtime() -> Result<Vec<PathBuf>, String> {
     let gc_obj = cache_dir.join(format!("lityx_gc.{}", obj_ext));
     let rt_obj = cache_dir.join(format!("lityx_runtime.{}", obj_ext));
     let std_obj = cache_dir.join(format!("lityx_stdlib.{}", obj_ext));
+    let gl_obj = cache_dir.join(format!("lityx_gl_backend.{}", obj_ext));
     let capi_obj = cache_dir.join(format!("lityx_c_api.{}", obj_ext));
-    if rev_ok && gc_obj.exists() && rt_obj.exists() && std_obj.exists() && capi_obj.exists() {
-        return Ok(vec![gc_obj, rt_obj, std_obj, capi_obj]);
+    let lai_obj = cache_dir.join(format!("lityx_lai.{}", obj_ext));
+    if rev_ok && gc_obj.exists() && rt_obj.exists() && std_obj.exists() && gl_obj.exists() && capi_obj.exists() && lai_obj.exists() {
+        return Ok(vec![gc_obj, rt_obj, std_obj, gl_obj, capi_obj, lai_obj]);
     }
 
     let cpp_dir = find_cpp_runtime_sources().ok_or_else(|| {
@@ -170,10 +172,12 @@ fn ensure_host_cpp_runtime() -> Result<Vec<PathBuf>, String> {
         ("src/lityx_gc.cpp", &gc_obj),
         ("src/lityx_runtime.cpp", &rt_obj),
         ("src/lityx_stdlib.cpp", &std_obj),
+        ("src/lityx_gl_backend.cpp", &gl_obj),
         ("src/lityx_c_api.cpp", &capi_obj),
+        ("src/lityx_lai.cpp", &lai_obj),
     ] {
         let mut cmd = Command::new(compiler);
-        cmd.args(["-std=c++17", "-O2", "-DNOMINMAX", "-DLITYX_BUILD_SHARED"]);
+        cmd.args(["-std=c++17", "-O3", "-funroll-loops", "-DNOMINMAX", "-DLITYX_BUILD_SHARED", "-DLITYX_SEPARATE_GL_BACKEND"]);
         if !cfg!(windows) {
             cmd.arg("-fPIC");
         }
@@ -196,7 +200,7 @@ fn ensure_host_cpp_runtime() -> Result<Vec<PathBuf>, String> {
     }
     let _ = std::fs::write(&rev_file, RUNTIME_REV);
 
-    Ok(vec![gc_obj, rt_obj, std_obj, capi_obj])
+    Ok(vec![gc_obj, rt_obj, std_obj, gl_obj, capi_obj, lai_obj])
 }
 
 fn append_platform_link_flags(cmd: &mut Command, linker: &str, is_gui: bool, emit_shared: bool) {
@@ -216,7 +220,7 @@ fn append_platform_link_flags(cmd: &mut Command, linker: &str, is_gui: bool, emi
         if !target.contains("msvc") {
             cmd.args(["-static-libgcc", "-static-libstdc++"]);
         }
-        cmd.args(["-lgdi32", "-luser32", "-lws2_32"]);
+        cmd.args(["-lopengl32", "-lgdi32", "-luser32", "-lws2_32", "-lshell32", "-ladvapi32"]);
         if is_gui && !emit_shared {
             if target.contains("msvc") {
                 cmd.arg("-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup");
@@ -347,21 +351,81 @@ pub fn build_native_ex(
     Ok(())
 }
 
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3u64);
+    }
+    h
+}
+
+fn compute_run_cache_key(input_path: &Path) -> Option<u64> {
+    let source = std::fs::read(input_path).ok()?;
+    let mut h: u64 = 0xcbf29ce484222325u64;
+    h = fnv1a_update(h, RUNTIME_REV.as_bytes());
+    h = fnv1a_update(h, b"|");
+    let canon = std::fs::canonicalize(input_path).unwrap_or_else(|_| input_path.to_path_buf());
+    h = fnv1a_update(h, canon.to_string_lossy().as_bytes());
+    h = fnv1a_update(h, b"|");
+    h = fnv1a_update(h, &source);
+    // Include timestamps & sizes of sibling .lx files in the same directory so multi-file edits invalidate cache
+    if let Some(parent) = canon.parent() {
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            let mut entries: Vec<(String, u64, u128)> = Vec::new();
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("lx") {
+                    if let Ok(meta) = ent.metadata() {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        entries.push((p.file_name().unwrap_or_default().to_string_lossy().to_string(), meta.len(), mtime));
+                    }
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, len, mtime) in entries {
+                h = fnv1a_update(h, name.as_bytes());
+                h = fnv1a_update(h, &len.to_le_bytes());
+                h = fnv1a_update(h, &mtime.to_le_bytes());
+            }
+        }
+    }
+    Some(h)
+}
+
 pub fn run_file(input_path: &Path) -> Result<i32, String> {
     let ext = if cfg!(windows) { "exe" } else { "bin" };
-    let bin_path = std::env::temp_dir().join(format!(
-        "lityx_run_{}_{}.{}",
-        input_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("app"),
-        std::process::id(),
-        ext
-    ));
-    build_native(input_path, &bin_path, false, None)?;
+    let no_cache = std::env::var("LITYX_NO_CACHE").map(|v| v == "1").unwrap_or(false);
+    let stem = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("app");
+
+    let (bin_path, is_cached) = if !no_cache {
+        if let Some(hash) = compute_run_cache_key(input_path) {
+            let cache_dir = lityx_home_dir().join("cache");
+            let _ = std::fs::create_dir_all(&cache_dir);
+            (cache_dir.join(format!("{}_{:016x}.{}", stem, hash, ext)), true)
+        } else {
+            (std::env::temp_dir().join(format!("lityx_run_{}_{}.{}", stem, std::process::id(), ext)), false)
+        }
+    } else {
+        (std::env::temp_dir().join(format!("lityx_run_{}_{}.{}", stem, std::process::id(), ext)), false)
+    };
+
+    if !(is_cached && bin_path.exists()) {
+        build_native(input_path, &bin_path, false, None)?;
+    }
+
     let status = Command::new(&bin_path)
         .status()
         .map_err(|e| format!("Failed executing compiled binary: {}", e))?;
-    let _ = std::fs::remove_file(&bin_path);
+    if !is_cached {
+        let _ = std::fs::remove_file(&bin_path);
+    }
     Ok(status.code().unwrap_or(1))
 }

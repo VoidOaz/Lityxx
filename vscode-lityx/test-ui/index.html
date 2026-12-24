@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="lai-token" content="__LAI_TOKEN__">
+<title>LAI Test Environment</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand-text">LAI Test Environment</div>
+
+    <button type="button" class="new-chat-btn" id="clearBtn">+ New Chat</button>
+
+    <div class="side-card">
+      <div class="side-label">Model Summary</div>
+      <div class="spec-row"><span class="spec-k">File</span><span class="spec-v" id="spFile">-</span></div>
+      <div class="spec-row"><span class="spec-k">Format</span><span class="spec-v" id="spFmt">-</span></div>
+      <div class="spec-row"><span class="spec-k">Parameters</span><span class="spec-v" id="spParams">-</span></div>
+      <div class="spec-row"><span class="spec-k">Architecture</span><span class="spec-v" id="spArch">-</span></div>
+      <div class="spec-row"><span class="spec-k">Loss</span><span class="spec-v" id="spLoss">-</span></div>
+      <div class="spec-row"><span class="spec-k">Size</span><span class="spec-v" id="spSize">-</span></div>
+    </div>
+
+    <div class="side-footer">
+      <button type="button" class="stop-btn" id="stopBtn">Close</button>
+    </div>
+  </aside>
+
+  <section class="main">
+    <header class="topbar">
+      <div>
+        <div class="model-heading" id="modelName">LAI1</div>
+        <div class="model-meta" id="modelMeta"></div>
+      </div>
+      <div class="controls">
+        <label for="depth">Thinking:</label>
+        <select id="depth">
+          <option value="2">Fast</option>
+          <option value="4" selected>Normal</option>
+          <option value="8">Deep</option>
+          <option value="12">Extended</option>
+        </select>
+      </div>
+    </header>
+
+    <main class="chat-scroll" id="chatScroll">
+      <div class="chat-inner" id="chat">
+        <div class="welcome" id="welcome">
+          <h1>Start a conversation</h1>
+        </div>
+      </div>
+    </main>
+
+    <div class="composer-wrap">
+      <form class="composer" id="form">
+        <input type="text" id="input" placeholder="Type a message..." autocomplete="off">
+        <button type="submit" class="send-btn" id="sendBtn">Send</button>
+      </form>
+    </div>
+  </section>
+</div>
+<div class="live-metrics" id="liveMetrics"></div>
+<script>
+const LAI_TOKEN = (document.querySelector('meta[name="lai-token"]') || {}).content || '';
+const AUTH_HEADERS = LAI_TOKEN ? { 'X-LAI-Token': LAI_TOKEN } : {};
+const chat = document.getElementById('chat');
+const chatScroll = document.getElementById('chatScroll');
+const form = document.getElementById('form');
+const input = document.getElementById('input');
+const sendBtn = document.getElementById('sendBtn');
+const depthSel = document.getElementById('depth');
+const clearBtn = document.getElementById('clearBtn');
+const stopBtn = document.getElementById('stopBtn');
+const liveMetrics = document.getElementById('liveMetrics');
+let history = [];
+let shuttingDown = false;
+
+fetch('/api/info', { headers: AUTH_HEADERS }).then(r => r.json()).then(info => {
+  if (!info || info.ok === false) return;
+  const prec = (info.precision || 'f32').toUpperCase();
+  const fmt = info.format || 'LAI1';
+  const lossLbl = info.has_heldout_val ? 'gen_loss' : 'fit_loss';
+  document.getElementById('modelName').textContent = `${info.name || info.file || 'Model'} (${fmt} · ${prec})`;
+  document.getElementById('modelMeta').textContent = info.backend || '';
+  document.getElementById('spFile').textContent = info.file || '-';
+  document.getElementById('spFmt').textContent = `${fmt} / ${prec}`;
+  document.getElementById('spParams').textContent = info.params_fmt || String(info.param_count || '-');
+  document.getElementById('spArch').textContent = `${info.n_layers || '?'}L · ${info.d_model || '?'}D · ${info.n_heads || '?'}H`;
+  document.getElementById('spLoss').textContent = `${lossLbl} ${Number(info.val_loss || 0).toFixed(3)}`;
+  document.getElementById('spSize').textContent = info.size_fmt || '-';
+}).catch(() => {});
+
+function pollStats() {
+  if (shuttingDown) return;
+  fetch('/api/stats', { cache: 'no-store', headers: AUTH_HEADERS })
+    .then(r => (r.ok ? r.json() : null))
+    .then(s => {
+      if (!s) return;
+      liveMetrics.textContent = `CPU ${Number(s.cpu_pct || 0).toFixed(1)}% · RAM ${Number(s.ram_mb || 0).toFixed(1)} MB · VRAM ${Number(s.vram_mb || 0).toFixed(0)} MB`;
+    })
+    .catch(() => {});
+}
+pollStats();
+const statsTimer = setInterval(pollStats, 1500);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) pollStats();
+});
+
+window.addEventListener('pagehide', () => {
+  if (shuttingDown) return;
+  try {
+    if (navigator.sendBeacon) {
+      const payload = new Blob([JSON.stringify({ token: LAI_TOKEN })], { type: 'application/json' });
+      navigator.sendBeacon('/api/bye', payload);
+    }
+  } catch (_) {}
+});
+
+function removeWelcome() {
+  const w = document.getElementById('welcome');
+  if (w) w.remove();
+}
+
+function scrollBottom() {
+  chatScroll.scrollTop = chatScroll.scrollHeight;
+}
+
+function addUser(text) {
+  removeWelcome();
+  const el = document.createElement('div');
+  el.className = 'msg user';
+  el.textContent = text;
+  chat.appendChild(el);
+  scrollBottom();
+}
+
+function addThinkingPlaceholder() {
+  removeWelcome();
+  const el = document.createElement('div');
+  el.className = 'msg ai';
+  el.innerHTML = '<div class="typing-dots"><span></span><span></span><span></span></div>';
+  chat.appendChild(el);
+  scrollBottom();
+  return el;
+}
+
+function renderAI(el, data) {
+  el.innerHTML = '';
+  if (data.thinking) {
+    const det = document.createElement('details');
+    det.className = 'think';
+    const sum = document.createElement('summary');
+    sum.textContent = `Thinking Process (${data.steps_count || 0} steps)`;
+    const body = document.createElement('div');
+    body.className = 'think-body';
+    body.textContent = data.thinking;
+    det.appendChild(sum);
+    det.appendChild(body);
+    el.appendChild(det);
+  }
+  const ans = document.createElement('div');
+  ans.textContent = data.answer || data.error || '...';
+  el.appendChild(ans);
+  const st = document.createElement('div');
+  st.className = 'stats-line';
+  st.textContent = `${data.tokens || 0} tokens · ${data.latency_ms || 0} ms`;
+  el.appendChild(st);
+  scrollBottom();
+}
+
+async function sendPrompt(text) {
+  if (!text || sendBtn.disabled) return;
+  addUser(text);
+  history.push({ role: 'user', content: text });
+  if (history.length > 16) history = history.slice(history.length - 16);
+  sendBtn.disabled = true;
+  const holder = addThinkingPlaceholder();
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
+      body: JSON.stringify({
+        message: text,
+        history,
+        think_steps: Number(depthSel.value) || 4
+      })
+    });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) {
+      history.pop();
+      renderAI(holder, { answer: data.error || 'Request failed.', thinking: '', steps_count: 0, tokens: 0, latency_ms: data.latency_ms || 0 });
+    } else {
+      renderAI(holder, data);
+      if (data.answer) history.push({ role: 'assistant', content: data.answer });
+    }
+  } catch (err) {
+    history.pop();
+    renderAI(holder, { answer: 'Connection error: unable to reach local server.', thinking: String(err), steps_count: 0 });
+  } finally {
+    sendBtn.disabled = false;
+    input.focus();
+  }
+}
+
+clearBtn.addEventListener('click', () => {
+  history = [];
+  chat.innerHTML = '<div class="welcome" id="welcome"><h1>Start a conversation</h1></div>';
+  input.focus();
+});
+
+stopBtn.addEventListener('click', async () => {
+  shuttingDown = true;
+  clearInterval(statsTimer);
+  stopBtn.disabled = true;
+  try { await fetch('/api/shutdown', { method: 'POST', headers: AUTH_HEADERS }); } catch (_) {}
+  window.close();
+});
+
+form.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  sendPrompt(text);
+});
+
+input.focus();
+</script>
+</body>
+</html>

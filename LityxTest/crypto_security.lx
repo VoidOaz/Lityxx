@@ -1,0 +1,23 @@
+package LityxTest.crypto_security;
+
+import crypto;
+
+print("=== Kriptografi & Kodlama Testi ===");
+str mesaj = "Lityx Türkçe Güvenli Mesaj 20.0!";
+str ozet = crypto.sha256(mesaj);
+str ozet2 = crypto.sha256(mesaj);
+str b64 = crypto.b64_encode(mesaj);
+str cozulmus = crypto.b64_decode(b64);
+str hex = crypto.hex_encode("Lityx");
+
+print("SHA-256: " + ozet);
+print("SHA-256 tekrar eşleşiyor mu: " + to_str(ozet == ozet2));
+print("Base64: " + b64);
+print("Base64 çözülmüş: " + cozulmus);
+print("Hex('Lityx'): " + hex);
+
+assert(ozet == ozet2, "sha256 determinism failed");
+assert(ozet.len() == 64, "sha256 length mismatch");
+assert(cozulmus == mesaj, "base64 utf8 round-trip failed");
+assert(hex == "4c69747978", "hex mismatch");
+print("CRYPTO SECURITY OK");

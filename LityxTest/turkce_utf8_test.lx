@@ -1,0 +1,27 @@
+package LityxTest.turkce_utf8_test;
+
+import tr;
+
+export fn selamla(str isim) -> str {
+    return "Selam " + tr.title(isim) + ", nasılsın?";
+}
+
+str şehir = "istanbul ışık çağdaş öğrenim şehir ümit";
+print("=== Türkçe UTF-8 & tr Modülü ===");
+print(selamla("güneş ışığı"));
+print("Büyük: " + tr.upper(şehir));
+print("Küçük: " + tr.lower("İSTANBUL IŞIK ÇAĞDAŞ ÖĞRENİM ŞEHİR ÜMİT"));
+print("ASCII Fold: " + tr.fold("ÇĞİIÖŞÜ çğıöşü"));
+print("Slug: " + tr.slug("Türkçe Oyun Geliştirme: 20.0 Sürümü!"));
+print("Alfabe ('çay' vs 'dal'): " + to_str(tr.compare("çay", "dal")));
+print("Alfabe ('ışık' vs 'iz'): " + to_str(tr.compare("ışık", "iz")));
+print("Ünlü mü ('ö'): " + to_str(tr.is_vowel("ö")));
+print("Ünlü mü ('ğ'): " + to_str(tr.is_vowel("ğ")));
+print("Ünlü sayısı: " + to_str(tr.count_vowels("güneş ışığı")));
+print("Kelime sayısı: " + to_str(tr.word_count("Bugün hava çok güzel görünüyor")));
+print("Sayı okunuşu (0): " + tr.number_to_words(0));
+print("Sayı okunuşu (2025): " + tr.number_to_words(2025));
+print("Sayı okunuşu (-1453): " + tr.number_to_words(-1453));
+print("Unicode kaçış: \u{0130}stanbul \u{0131}\u{015f}\u{011f}\u{00fc}\u{00f6}\u{00e7}");
+print("Hex kaçış: \x4C\x69\x74\x79\x78");
+print("TURKCE TEST BASARILI");

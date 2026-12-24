@@ -3,22 +3,8 @@
   "iconDefinitions": {
     "_lityx_file": {
       "iconPath": "../icons/lityx-file.svg"
-    },
-    "_default_file": {
-      "iconPath": "../icons/default-file.svg"
-    },
-    "_default_folder": {
-      "iconPath": "../icons/folder.svg"
-    },
-    "_default_folder_open": {
-      "iconPath": "../icons/folder-open.svg"
     }
   },
-  "file": "_default_file",
-  "folder": "_default_folder",
-  "folderExpanded": "_default_folder_open",
-  "rootFolder": "_default_folder",
-  "rootFolderExpanded": "_default_folder_open",
   "fileExtensions": {
     "lx": "_lityx_file"
   },

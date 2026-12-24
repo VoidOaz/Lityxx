@@ -46,7 +46,7 @@ LX_API uint32_t LX_CALL lx_c_abi_version(void) {
 }
 
 LX_API const char* LX_CALL lx_c_version_str(void) {
-  return "1.2.0-ligame3d-ultra";
+  return "20.0.0";
 }
 
 LX_API int32_t LX_CALL lx_c_init(void) {

@@ -1,0 +1,26 @@
+package LityxTest.timer_benchmark;
+
+import timer;
+
+print("=== Yüksek Çözünürlüklü Zamanlayıcı & Benchmark ===");
+int start_ms = timer.now_ms();
+int start_us = timer.now_us();
+
+int sum = 0;
+for (int i = 1; i <= 50_000; i++) {
+    sum += (i * 3) % 97;
+}
+
+int elapsed_us = timer.now_us() - start_us;
+int elapsed_ms = timer.since_ms(start_ms);
+
+print("Hesaplama toplamı: " + to_str(sum));
+print("Geçen süre: " + timer.format_ms(elapsed_ms) + " (" + to_str(elapsed_us) + " µs)");
+print("Biçimlendirme örnekleri:");
+print("  450 ms   -> " + timer.format_ms(450));
+print("  2450 ms  -> " + timer.format_ms(2450));
+print("  95300 ms -> " + timer.format_ms(95300));
+print("FPS (16.66ms): " + to_str(timer.fps_from_ms(16.6667)));
+print("FPS (8.33ms):  " + to_str(timer.fps_from_ms(8.3333)));
+assert(timer.format_ms(65000) == "1 dk 5.00 sn", "format_ms mismatch");
+print("TIMER BENCHMARK OK");

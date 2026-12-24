@@ -1,8 +1,8 @@
 {
   "name": "lityx",
   "displayName": "Lityx",
-  "description": "Lityx (.lx) language support with bundled Windows compiler, native LiGame 3D execution, and syntax highlighting.",
-  "version": "1.0.3",
+  "description": "Lityx (.lx) language support v20.0.0 — full Turkish UTF-8 engine, sub-5ms native Fast-VM, LiGame 3D OpenGL 3.3 GPU, C ABI, and modern stdlib (tr, vec, color, timer).",
+  "version": "20.0.0",
   "publisher": "lityx-lang",
   "license": "MIT",
   "icon": "images/lityx-icon.png",

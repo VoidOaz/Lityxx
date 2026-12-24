@@ -1,0 +1,35 @@
+package LityxTest.color_palette_gen;
+
+import color;
+
+print("=== Renk Paleti & HSL/Hex Üretici ===");
+str base = "#38BDF8";
+int br = color.hex_r(base);
+int bg = color.hex_g(base);
+int bb = color.hex_b(base);
+print("Temel: " + base + " -> RGB(" + to_str(br) + ", " + to_str(bg) + ", " + to_str(bb) + ") | Luma: " + to_str(color.luma(br, bg, bb)));
+
+str hedef = "#F43F5E";
+int tr = color.hex_r(hedef);
+int tg = color.hex_g(hedef);
+int tb = color.hex_b(hedef);
+
+print("Gradyan (#38BDF8 -> #F43F5E):");
+for (i in 0..5) {
+    float t = i / 4.0;
+    int r = color.lerp_r(br, tr, t);
+    int g = color.lerp_g(bg, tg, t);
+    int b = color.lerp_b(bb, tb, t);
+    print("  Adım " + to_str(i) + ": " + color.rgb_hex(r, g, b) + " (Luma: " + to_str(color.luma(r, g, b)) + ")");
+}
+
+print("HSL Gökkuşağı:");
+for (k in 0..4) {
+    float hue = k * 90.0;
+    int r = color.hsl_r(hue, 0.9, 0.5);
+    int g = color.hsl_g(hue, 0.9, 0.5);
+    int b = color.hsl_b(hue, 0.9, 0.5);
+    print("  H=" + to_str(hue) + "° -> " + color.rgb_hex(r, g, b));
+}
+assert(color.rgb_hex(56, 189, 248) == "#38BDF8", "hex mismatch");
+print("COLOR PALETTE OK");

@@ -1,5 +1,6 @@
 #include "lityx_runtime.hpp"
 #include "lityx_gc.hpp"
+#include "lityx_utf8.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -85,7 +86,10 @@ void trace_instance(void* payload) {
 
 extern "C" {
 
-void lx_rt_init(void) { lx_gc_init(); }
+void lx_rt_init(void) {
+  lx_utf8::enable_utf8_console();
+  lx_gc_init();
+}
 
 void lx_rt_shutdown(void) { lx_gc_shutdown(); }
 
@@ -141,17 +145,27 @@ LxString* lx_io_input_prompt(const LxString* prompt) {
 
 LxString* lx_io_read_file(const LxString* path) {
   if (!path) return lx_str_from_cstr("");
-  std::ifstream ifs(path->data, std::ios::binary);
+  std::string p(path->data, static_cast<size_t>(path->length));
+#ifdef _WIN32
+  std::ifstream ifs(lx_utf8::utf8_to_wide(p), std::ios::binary);
+#else
+  std::ifstream ifs(p, std::ios::binary);
+#endif
   if (!ifs) return lx_str_from_cstr("");
   std::ostringstream oss;
   oss << ifs.rdbuf();
   std::string content = oss.str();
-  return lx_str_from_cstr(content.c_str());
+  return lx_str_from_bytes(content.data(), static_cast<int64_t>(content.size()));
 }
 
 uint8_t lx_io_write_file(const LxString* path, const LxString* content) {
   if (!path) return 0;
-  std::ofstream ofs(path->data, std::ios::binary);
+  std::string p(path->data, static_cast<size_t>(path->length));
+#ifdef _WIN32
+  std::ofstream ofs(lx_utf8::utf8_to_wide(p), std::ios::binary);
+#else
+  std::ofstream ofs(p, std::ios::binary);
+#endif
   if (!ofs) return 0;
   if (content && content->length > 0) {
     ofs.write(content->data, content->length);
@@ -161,7 +175,12 @@ uint8_t lx_io_write_file(const LxString* path, const LxString* content) {
 
 uint8_t lx_io_exists(const LxString* path) {
   if (!path) return 0;
-  std::ifstream ifs(path->data);
+  std::string p(path->data, static_cast<size_t>(path->length));
+#ifdef _WIN32
+  std::ifstream ifs(lx_utf8::utf8_to_wide(p));
+#else
+  std::ifstream ifs(p);
+#endif
   return ifs.good() ? 1 : 0;
 }
 
@@ -357,15 +376,20 @@ uint8_t lx_dyn_eq(const LxDyn* a, const LxDyn* b) {
   return a->raw == b->raw ? 1 : 0;
 }
 
-// ---- Strings ----
+// ---- Strings (UTF-8 & Turkish-aware) ----
+LxString* lx_str_from_bytes(const char* data, int64_t len) {
+  size_t n = (data && len > 0) ? static_cast<size_t>(len) : 0;
+  auto* s = static_cast<LxString*>(
+      lx_gc_alloc(sizeof(LxString) + n, LX_OBJ_STRING, 0, nullptr, nullptr));
+  s->length = static_cast<int64_t>(n);
+  if (n > 0) std::memcpy(s->data, data, n);
+  s->data[n] = '\0';
+  return s;
+}
+
 LxString* lx_str_from_cstr(const char* cstr) {
   if (!cstr) cstr = "";
-  size_t len = std::strlen(cstr);
-  auto* s = static_cast<LxString*>(
-      lx_gc_alloc(sizeof(LxString) + len, LX_OBJ_STRING, 0, nullptr, nullptr));
-  s->length = static_cast<int64_t>(len);
-  std::memcpy(s->data, cstr, len + 1);
-  return s;
+  return lx_str_from_bytes(cstr, static_cast<int64_t>(std::strlen(cstr)));
 }
 
 LxString* lx_str_concat(const LxString* a, const LxString* b) {
@@ -384,6 +408,15 @@ LxString* lx_str_concat(const LxString* a, const LxString* b) {
 
 int64_t lx_str_len(const LxString* s) { return s ? s->length : 0; }
 
+int64_t lx_str_byte_len(const LxString* s) { return s ? s->length : 0; }
+
+int64_t lx_str_char_len(const LxString* s) {
+  if (!s || s->length <= 0) return 0;
+  return lx_utf8::char_count(s->data, static_cast<size_t>(s->length));
+}
+
+uint8_t lx_str_is_empty(const LxString* s) { return (!s || s->length == 0) ? 1 : 0; }
+
 uint8_t lx_str_eq(const LxString* a, const LxString* b) {
   if (a == b) return 1;
   if (!a || !b) return 0;
@@ -393,20 +426,52 @@ uint8_t lx_str_eq(const LxString* a, const LxString* b) {
 
 LxString* lx_str_upper(const LxString* s) {
   if (!s) return lx_str_from_cstr("");
-  std::string out(s->data, static_cast<size_t>(s->length));
-  for (char& ch : out) {
-    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-  }
-  return lx_str_from_cstr(out.c_str());
+  std::string out = lx_utf8::upper_tr(std::string(s->data, static_cast<size_t>(s->length)));
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
 }
 
 LxString* lx_str_lower(const LxString* s) {
   if (!s) return lx_str_from_cstr("");
-  std::string out(s->data, static_cast<size_t>(s->length));
-  for (char& ch : out) {
-    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  }
-  return lx_str_from_cstr(out.c_str());
+  std::string out = lx_utf8::lower_tr(std::string(s->data, static_cast<size_t>(s->length)));
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
+}
+
+LxString* lx_str_title(const LxString* s) {
+  if (!s) return lx_str_from_cstr("");
+  std::string out = lx_utf8::title_tr(std::string(s->data, static_cast<size_t>(s->length)));
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
+}
+
+LxString* lx_str_capitalize(const LxString* s) {
+  if (!s) return lx_str_from_cstr("");
+  std::string out = lx_utf8::capitalize_tr(std::string(s->data, static_cast<size_t>(s->length)));
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
+}
+
+LxString* lx_str_reverse(const LxString* s) {
+  if (!s) return lx_str_from_cstr("");
+  std::string out = lx_utf8::reverse_utf8(std::string(s->data, static_cast<size_t>(s->length)));
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
+}
+
+LxString* lx_str_slugify(const LxString* s) {
+  if (!s) return lx_str_from_cstr("");
+  std::string out = lx_utf8::slug_tr(std::string(s->data, static_cast<size_t>(s->length)));
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
+}
+
+LxString* lx_str_pad_left(const LxString* s, int64_t width, const LxString* fill) {
+  std::string base = s ? std::string(s->data, static_cast<size_t>(s->length)) : "";
+  std::string f = fill ? std::string(fill->data, static_cast<size_t>(fill->length)) : " ";
+  std::string out = lx_utf8::pad_left_utf8(base, width, f);
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
+}
+
+LxString* lx_str_pad_right(const LxString* s, int64_t width, const LxString* fill) {
+  std::string base = s ? std::string(s->data, static_cast<size_t>(s->length)) : "";
+  std::string f = fill ? std::string(fill->data, static_cast<size_t>(fill->length)) : " ";
+  std::string out = lx_utf8::pad_right_utf8(base, width, f);
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
 }
 
 LxString* lx_str_trim(const LxString* s) {
@@ -415,13 +480,14 @@ LxString* lx_str_trim(const LxString* s) {
   size_t end = static_cast<size_t>(s->length);
   while (start < end && std::isspace(static_cast<unsigned char>(s->data[start]))) start++;
   while (end > start && std::isspace(static_cast<unsigned char>(s->data[end - 1]))) end--;
-  std::string out(s->data + start, end - start);
-  return lx_str_from_cstr(out.c_str());
+  return lx_str_from_bytes(s->data + start, static_cast<int64_t>(end - start));
 }
 
 uint8_t lx_str_contains(const LxString* haystack, const LxString* needle) {
   if (!haystack || !needle) return 0;
-  return std::strstr(haystack->data, needle->data) != nullptr ? 1 : 0;
+  std::string hs(haystack->data, static_cast<size_t>(haystack->length));
+  std::string nd(needle->data, static_cast<size_t>(needle->length));
+  return hs.find(nd) != std::string::npos ? 1 : 0;
 }
 
 uint8_t lx_str_starts_with(const LxString* s, const LxString* prefix) {
@@ -466,31 +532,32 @@ LxArray* lx_str_split(const LxString* s, const LxString* sep) {
   std::string src(s->data, static_cast<size_t>(s->length));
   std::string sp = sep ? std::string(sep->data, static_cast<size_t>(sep->length)) : "";
   if (sp.empty()) {
-    for (char c : src) {
-      char buf[2] = {c, '\0'};
-      lx_array_push(arr, static_cast<int64_t>(reinterpret_cast<intptr_t>(lx_str_from_cstr(buf))));
+    size_t pos = 0;
+    while (pos < src.size()) {
+      size_t start = pos;
+      lx_utf8::decode_next(src.data(), src.size(), pos);
+      LxString* ch = lx_str_from_bytes(src.data() + start, static_cast<int64_t>(pos - start));
+      lx_array_push(arr, static_cast<int64_t>(reinterpret_cast<intptr_t>(ch)));
     }
     return arr;
   }
   size_t start = 0, pos = 0;
   while ((pos = src.find(sp, start)) != std::string::npos) {
-    LxString* part = lx_str_from_cstr(src.substr(start, pos - start).c_str());
+    LxString* part = lx_str_from_bytes(src.data() + start, static_cast<int64_t>(pos - start));
     lx_array_push(arr, static_cast<int64_t>(reinterpret_cast<intptr_t>(part)));
     start = pos + sp.size();
   }
-  LxString* tail = lx_str_from_cstr(src.substr(start).c_str());
+  LxString* tail = lx_str_from_bytes(src.data() + start, static_cast<int64_t>(src.size() - start));
   lx_array_push(arr, static_cast<int64_t>(reinterpret_cast<intptr_t>(tail)));
   return arr;
 }
 
 LxString* lx_str_substr(const LxString* s, int64_t start, int64_t len) {
-  if (!s || start < 0 || len <= 0 || start >= s->length) {
+  if (!s || start < 0 || len <= 0 || s->length <= 0) {
     return lx_str_from_cstr("");
   }
-  int64_t avail = s->length - start;
-  int64_t take = len < avail ? len : avail;
-  std::string out(s->data + start, static_cast<size_t>(take));
-  return lx_str_from_cstr(out.c_str());
+  std::string out = lx_utf8::substr_utf8(std::string(s->data, static_cast<size_t>(s->length)), start, len);
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
 }
 
 LxString* lx_str_repeat(const LxString* s, int64_t count) {
@@ -499,13 +566,13 @@ LxString* lx_str_repeat(const LxString* s, int64_t count) {
   std::string out;
   out.reserve(unit.size() * static_cast<size_t>(count));
   for (int64_t i = 0; i < count; ++i) out += unit;
-  return lx_str_from_cstr(out.c_str());
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
 }
 
 LxString* lx_str_char_at(const LxString* s, int64_t idx) {
-  if (!s || idx < 0 || idx >= s->length) return lx_str_from_cstr("");
-  char buf[2] = {s->data[idx], '\0'};
-  return lx_str_from_cstr(buf);
+  if (!s || idx < 0 || s->length <= 0) return lx_str_from_cstr("");
+  std::string ch = lx_utf8::char_at_utf8(std::string(s->data, static_cast<size_t>(s->length)), idx);
+  return lx_str_from_bytes(ch.data(), static_cast<int64_t>(ch.size()));
 }
 
 int64_t lx_str_to_int(const LxString* s) {
@@ -854,6 +921,29 @@ int64_t lx_gc_live_count(void) {
 
 int64_t lx_gc_bytes(void) {
   return static_cast<int64_t>(lx_gc_get_stats().bytes_allocated);
+}
+
+int64_t lx_gc_peak_bytes(void) {
+  return static_cast<int64_t>(lx_gc_get_stats().peak_bytes);
+}
+
+int64_t lx_gc_total_freed(void) {
+  return static_cast<int64_t>(lx_gc_get_stats().total_freed);
+}
+
+int64_t lx_gc_collections(void) {
+  return static_cast<int64_t>(lx_gc_get_stats().total_collections);
+}
+
+void lx_gc_set_threshold_i64(int64_t bytes) {
+  const size_t clamped = bytes > 0 ? static_cast<size_t>(bytes) : 0u;
+  lx_gc_set_threshold(clamped);
+}
+
+LxString* lx_gc_report(void) {
+  char buf[256];
+  lx_gc_format_stats(buf, sizeof(buf));
+  return lx_str_from_cstr(buf);
 }
 
 } // extern "C"

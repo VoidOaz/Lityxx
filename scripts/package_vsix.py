@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Generates the 128x128 Lityx PNG extension icon, stages the compiler sources and
-C++ runtime archive inside vscode-lityx/, and packages /lityx-lang-1.0.3.vsix
+C++ runtime archive inside vscode-lityx/, and packages /Lityx-20.0.0.vsix
 using the official @vscode/vsce packager so VS Code on Windows/macOS/Linux
 extracts and validates every file cleanly.
 """
@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 EXT_DIR = ROOT / "vscode-lityx"
 COMPILER_DIR = ROOT / "compiler"
-OUT_VSIX = ROOT / "lityx-lang-1.0.3.vsix"
+OUT_VSIX = ROOT / "Lityx-20.0.0.vsix"
 BUNDLED_WINDOWS_COMPILER = EXT_DIR / "bin" / "lx-native.exe"
 
 

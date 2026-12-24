@@ -88,7 +88,7 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
 
 pub fn find_closest_match<'a>(target: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
-    let max_dist = (target.len() / 2).max(2);
+    let max_dist = (target.chars().count() / 2).max(2);
     for cand in candidates {
         let d = edit_distance(target, cand);
         if d <= max_dist && best.as_ref().is_none_or(|(bd, _)| d < *bd) {

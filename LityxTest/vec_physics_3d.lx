@@ -1,0 +1,30 @@
+package LityxTest.vec_physics_3d;
+
+import vec;
+
+print("=== 3D Vektör & Fizik Simülasyonu ===");
+float v0x = 12.0;
+float v0y = 18.0;
+float v0z = 4.0;
+float g = -9.81;
+
+print("İlk hız büyüklüğü: " + to_str(vec.len3(v0x, v0y, v0z)));
+print("Birim yön dot((1,0,0),(0,1,0)): " + to_str(vec.dot3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0)));
+print("90° -> rad: " + to_str(vec.rad(90.0)) + " | pi -> deg: " + to_str(vec.deg(3.141592653589793)));
+print("angle2d(0,0 -> 0,5): " + to_str(vec.angle2d(0.0, 0.0, 0.0, 5.0)));
+
+for (step in 0..6) {
+    float t = step * 0.5;
+    float x = v0x * t;
+    float y = v0y * t + 0.5 * g * t * t;
+    float z = v0z * t;
+    if (y < 0.0) { y = 0.0; }
+    float dist = vec.dist3(0.0, 0.0, 0.0, x, y, z);
+    float s = vec.smoothstep(0.0, 2.5, t);
+    float remapped = vec.remap(t, 0.0, 2.5, 0.0, 100.0);
+    print("t=" + to_str(t) + "s -> pos=(" + to_str(x) + ", " + to_str(y) + ", " + to_str(z) + ") d=" + to_str(dist) + " smooth=" + to_str(s) + " %=" + to_str(remapped));
+}
+assert(vec.len3(3.0, 4.0, 0.0) == 5.0, "len3 mismatch");
+assert(vec.lerp(10.0, 20.0, 0.5) == 15.0, "lerp mismatch");
+assert(vec.clamp(120.0, 0.0, 100.0) == 100.0, "clamp mismatch");
+print("VEC PHYSICS OK");

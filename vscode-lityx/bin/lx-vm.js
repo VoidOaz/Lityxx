@@ -50,9 +50,115 @@ function editDistance(a, b) {
   return dp[a.length][b.length];
 }
 
+// ---- 0. Turkish UTF-8 Helpers ----
+function trUpper(str) {
+  return String(str).replace(/i/g, 'İ').replace(/ı/g, 'I').toLocaleUpperCase('tr-TR');
+}
+function trLower(str) {
+  return String(str).replace(/I/g, 'ı').replace(/İ/g, 'i').toLocaleLowerCase('tr-TR');
+}
+function trTitle(str) {
+  let newWord = true;
+  let out = '';
+  for (const ch of Array.from(String(str))) {
+    if (/[\p{L}\p{N}]/u.test(ch)) {
+      out += newWord ? trUpper(ch) : trLower(ch);
+      newWord = false;
+    } else {
+      out += ch;
+      newWord = true;
+    }
+  }
+  return out;
+}
+function trCapitalize(str) {
+  let first = true;
+  let out = '';
+  for (const ch of Array.from(String(str))) {
+    if (first && /[\p{L}\p{N}]/u.test(ch)) {
+      out += trUpper(ch);
+      first = false;
+    } else {
+      out += first ? ch : trLower(ch);
+      if (/[\p{L}\p{N}]/u.test(ch)) first = false;
+    }
+  }
+  return out;
+}
+function trFold(str) {
+  const map = { 'ç':'c','Ç':'c','ğ':'g','Ğ':'g','ı':'i','İ':'i','I':'i','ö':'o','Ö':'o','ş':'s','Ş':'s','ü':'u','Ü':'u','â':'a','Â':'a','î':'i','Î':'i','û':'u','Û':'u' };
+  let out = '';
+  for (const ch of Array.from(String(str))) {
+    out += map[ch] || (ch >= 'A' && ch <= 'Z' ? ch.toLowerCase() : ch);
+  }
+  return out;
+}
+function trSlug(str) {
+  return trFold(str).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+const TR_RANK = {
+  a:10, â:11, b:20, c:30, ç:31, d:40, e:50, f:60, g:70, ğ:71, h:80, ı:90, i:91, î:92,
+  j:100, k:110, l:120, m:130, n:140, o:150, ö:151, p:160, q:165, r:170, s:180, ş:181,
+  t:190, u:200, ü:201, û:202, v:210, w:215, x:220, y:230, z:240
+};
+function trCompare(a, b) {
+  const ca = Array.from(trLower(a));
+  const cb = Array.from(trLower(b));
+  const n = Math.min(ca.length, cb.length);
+  for (let i = 0; i < n; i++) {
+    const ra = TR_RANK[ca[i]] !== undefined ? TR_RANK[ca[i]] : 1000 + (ca[i].codePointAt(0) & 0xFFFF);
+    const rb = TR_RANK[cb[i]] !== undefined ? TR_RANK[cb[i]] : 1000 + (cb[i].codePointAt(0) & 0xFFFF);
+    if (ra !== rb) return ra < rb ? -1 : 1;
+  }
+  if (ca.length !== cb.length) return ca.length < cb.length ? -1 : 1;
+  return 0;
+}
+function trIsVowel(ch) {
+  const s = Array.from(trLower(ch));
+  return s.length > 0 && 'aeıioöuü'.includes(s[0]);
+}
+function trCountVowels(str) {
+  let n = 0;
+  for (const ch of Array.from(String(str))) if (trIsVowel(ch)) n++;
+  return n;
+}
+function trWordCount(str) {
+  const t = String(str).trim();
+  return t ? t.split(/\s+/u).length : 0;
+}
+function trNumberToWords(num) {
+  const n = BigInt(Math.trunc(Number(num) || 0));
+  if (n === 0n) return 'sıfır';
+  const ones = ['', 'bir', 'iki', 'üç', 'dört', 'beş', 'altı', 'yedi', 'sekiz', 'dokuz'];
+  const tens = ['', 'on', 'yirmi', 'otuz', 'kırk', 'elli', 'altmış', 'yetmiş', 'seksen', 'doksan'];
+  const scales = ['', 'bin', 'milyon', 'milyar', 'trilyon', 'katrilyon'];
+  const sign = n < 0n ? 'eksi ' : '';
+  let val = n < 0n ? -n : n;
+  const parts = [];
+  let scaleIdx = 0;
+  while (val > 0n && scaleIdx < scales.length) {
+    const group = Number(val % 1000n);
+    val /= 1000n;
+    if (group > 0) {
+      const gp = [];
+      const h = Math.floor(group / 100);
+      const t = Math.floor((group % 100) / 10);
+      const o = group % 10;
+      if (h === 1) gp.push('yüz');
+      else if (h > 1) { gp.push(ones[h]); gp.push('yüz'); }
+      if (t > 0) gp.push(tens[t]);
+      if (o > 0 && !(scaleIdx === 1 && group === 1)) gp.push(ones[o]);
+      if (scaleIdx > 0) gp.push(scales[scaleIdx]);
+      for (let k = gp.length - 1; k >= 0; k--) parts.push(gp[k]);
+    }
+    scaleIdx++;
+  }
+  return sign + parts.reverse().join(' ');
+}
+
 // ---- 1. Lexer ----
 const KEYWORDS = new Set([
-  'package', 'import', 'fn', 'class', 'enum', 'match', 'case', 'default',
+  'package', 'import', 'export', 'fn', 'class', 'enum', 'match', 'case', 'default',
   'try', 'catch', 'throw', 'return', 'if', 'else', 'while', 'for', 'in',
   'break', 'continue', 'new', 'this', 'true', 'false', 'null', 'var', 'const',
   'int', 'float', 'str', 'bool', 'void'
@@ -108,10 +214,33 @@ function tokenize(source, fileLabel = '<input>') {
           if (esc === 'n') out += '\n';
           else if (esc === 'r') out += '\r';
           else if (esc === 't') out += '\t';
+          else if (esc === 'b') out += '\b';
+          else if (esc === 'f') out += '\f';
           else if (esc === '\\') out += '\\';
           else if (esc === '"') out += '"';
+          else if (esc === "'") out += "'";
           else if (esc === '0') out += '\0';
-          else throw new LxDiagnostic('SyntaxError', `unknown escape '\\${esc}'`, fileLabel, line, col - 1, 2);
+          else if (esc === 'x') {
+            let hx = '';
+            for (let k = 0; k < 2 && i < len && /[0-9a-fA-F]/.test(peek()); k++) hx += adv();
+            if (hx.length !== 2) throw new LxDiagnostic('SyntaxError', 'invalid \\xHH hex escape', fileLabel, line, col - 1, 2);
+            out += String.fromCharCode(parseInt(hx, 16));
+          } else if (esc === 'u') {
+            if (peek() !== '{') throw new LxDiagnostic('SyntaxError', "expected '{' after \\u", fileLabel, line, col - 1, 2);
+            adv();
+            let hx = '';
+            while (i < len && peek() !== '}') {
+              const hc = adv();
+              if (!/[0-9a-fA-F]/.test(hc)) throw new LxDiagnostic('SyntaxError', 'invalid digit in \\u{...} escape', fileLabel, line, col - 1, 1);
+              hx += hc;
+            }
+            if (peek() !== '}') throw new LxDiagnostic('SyntaxError', 'unterminated \\u{...} escape', fileLabel, line, col - 1, 1);
+            adv();
+            if (!hx || hx.length > 6) throw new LxDiagnostic('SyntaxError', 'invalid \\u{...} codepoint', fileLabel, line, col - 1, 2);
+            const cp = parseInt(hx, 16);
+            if (cp > 0x10FFFF) throw new LxDiagnostic('SyntaxError', 'Unicode codepoint out of range', fileLabel, line, col - 1, 2);
+            out += String.fromCodePoint(cp);
+          } else throw new LxDiagnostic('SyntaxError', `unknown escape '\\${esc}'`, fileLabel, line, col - 1, 2);
         } else if (c === '\n') {
           throw new LxDiagnostic('SyntaxError', 'unterminated string literal', fileLabel, span.line, span.col, 1, 'You might have forgotten a closing \'"\' quote.');
         } else {
@@ -129,15 +258,41 @@ function tokenize(source, fileLabel = '<input>') {
       if (ch === '0' && (peek(1) === 'x' || peek(1) === 'X')) {
         adv(); adv();
         let hex = '';
-        while (i < len && /[0-9a-fA-F]/.test(peek())) hex += adv();
+        while (i < len && /[0-9a-fA-F_]/.test(peek())) {
+          const nc = adv();
+          if (nc !== '_') hex += nc;
+        }
         if (!hex) throw new LxDiagnostic('SyntaxError', 'invalid hex literal', fileLabel, span.line, span.col, 2);
         tokens.push({ type: 'INT', value: parseInt(hex, 16), span });
+        continue;
+      }
+      if (ch === '0' && (peek(1) === 'b' || peek(1) === 'B')) {
+        adv(); adv();
+        let bin = '';
+        while (i < len && /[01_]/.test(peek())) {
+          const nc = adv();
+          if (nc !== '_') bin += nc;
+        }
+        if (!bin) throw new LxDiagnostic('SyntaxError', 'invalid binary literal', fileLabel, span.line, span.col, 2);
+        tokens.push({ type: 'INT', value: parseInt(bin, 2), span });
+        continue;
+      }
+      if (ch === '0' && (peek(1) === 'o' || peek(1) === 'O')) {
+        adv(); adv();
+        let oct = '';
+        while (i < len && /[0-7_]/.test(peek())) {
+          const nc = adv();
+          if (nc !== '_') oct += nc;
+        }
+        if (!oct) throw new LxDiagnostic('SyntaxError', 'invalid octal literal', fileLabel, span.line, span.col, 2);
+        tokens.push({ type: 'INT', value: parseInt(oct, 8), span });
         continue;
       }
       let num = '';
       let isFloat = false;
       while (i < len) {
         if (/[0-9]/.test(peek())) num += adv();
+        else if (peek() === '_') adv();
         else if (peek() === '.' && !isFloat && /[0-9]/.test(peek(1) || '')) {
           isFloat = true;
           num += adv();
@@ -147,9 +302,9 @@ function tokenize(source, fileLabel = '<input>') {
       continue;
     }
 
-    if (/[a-zA-Z_]/.test(ch)) {
+    if (/[\p{L}_]/u.test(ch)) {
       let word = '';
-      while (i < len && /[a-zA-Z0-9_]/.test(peek())) word += adv();
+      while (i < len && /[\p{L}\p{N}_]/u.test(peek())) word += adv();
       tokens.push({ type: KEYWORDS.has(word) ? word.toUpperCase() : 'IDENT', value: word, span });
       continue;
     }
@@ -264,7 +419,8 @@ class Parser {
       this.expect(';', "';'");
     }
     while (!this.check('EOF')) {
-      if (this.check('ENUM')) enums.push(this.parseEnum());
+      if (this.check('EXPORT')) { this.adv(); functions.push(this.parseFn()); }
+      else if (this.check('ENUM')) enums.push(this.parseEnum());
       else if (this.check('FN')) functions.push(this.parseFn());
       else if (this.check('CLASS')) classes.push(this.parseClass());
       else topStmts.push(this.parseStmt());
@@ -619,6 +775,11 @@ class LityxVM {
     this.classes = new Map();
     this.enums = new Map();
     this.gcCollections = 0;
+    this.gcFreed = 0;
+    this.gcPeakBytes = 0;
+    this.gcThreshold = 4 * 1024 * 1024;
+    this.gcPaused = false;
+    this.gcLastPauseUs = 0;
     this.heapObjects = new Set();
     this.visitedFiles = new Set();
     this.sources = new Map();
@@ -637,9 +798,29 @@ class LityxVM {
     let n = 0;
     for (const ref of this.heapObjects) {
       if (ref.deref() !== undefined) n++;
-      else this.heapObjects.delete(ref);
+      else {
+        this.heapObjects.delete(ref);
+        this.gcFreed++;
+      }
     }
+    const bytes = n * 64;
+    if (bytes > this.gcPeakBytes) this.gcPeakBytes = bytes;
     return n;
+  }
+
+  gcCollectNow() {
+    const t0 = process.hrtime.bigint();
+    if (typeof global.gc === 'function') global.gc();
+    const live = this.liveCount();
+    this.gcCollections++;
+    this.gcLastPauseUs = Number((process.hrtime.bigint() - t0) / 1000n);
+    return live;
+  }
+
+  gcReport() {
+    const live = this.liveCount();
+    const bytes = live * 64;
+    return `[Lityx GC] live=${live} bytes=${bytes} peak=${this.gcPeakBytes} threshold=${this.gcThreshold} collections=${this.gcCollections} freed=${this.gcFreed} pause_us=${this.gcLastPauseUs} paused=${this.gcPaused ? 'true' : 'false'}`;
   }
 
   formatVal(v) {
@@ -789,6 +970,17 @@ class LityxVM {
       '(': [0x00, 0x1C, 0x22, 0x41, 0x00], ')': [0x00, 0x41, 0x22, 0x1C, 0x00],
       '%': [0x23, 0x13, 0x08, 0x64, 0x62], '?': [0x02, 0x01, 0x51, 0x09, 0x06],
       '_': [0x40, 0x40, 0x40, 0x40, 0x40], '*': [0x14, 0x08, 0x3E, 0x08, 0x14],
+      'Ç': [0x1C, 0x22, 0x62, 0x22, 0x14], 'ç': [0x1C, 0x22, 0x62, 0x22, 0x14],
+      'Ğ': [0x38, 0x45, 0x56, 0x55, 0x78], 'ğ': [0x38, 0x45, 0x56, 0x55, 0x78],
+      'İ': [0x00, 0x44, 0x7D, 0x44, 0x00], 'ı': [0x00, 0x44, 0x7C, 0x40, 0x00],
+      'Ö': [0x38, 0x45, 0x44, 0x45, 0x38], 'ö': [0x38, 0x45, 0x44, 0x45, 0x38],
+      'Ş': [0x24, 0x6A, 0x2A, 0x2A, 0x12], 'ş': [0x24, 0x6A, 0x2A, 0x2A, 0x12],
+      'Ü': [0x3C, 0x41, 0x40, 0x41, 0x3C], 'ü': [0x3C, 0x41, 0x40, 0x41, 0x3C],
+      '°': [0x00, 0x06, 0x09, 0x06, 0x00], '•': [0x00, 0x1C, 0x1C, 0x1C, 0x00],
+      '→': [0x08, 0x08, 0x2A, 0x1C, 0x08], '←': [0x08, 0x1C, 0x2A, 0x08, 0x08],
+      '↑': [0x04, 0x02, 0x7F, 0x02, 0x04], '↓': [0x10, 0x20, 0x7F, 0x20, 0x10],
+      ';': [0x00, 0x56, 0x36, 0x00, 0x00], '=': [0x14, 0x14, 0x14, 0x14, 0x14],
+      '#': [0x14, 0x7F, 0x14, 0x7F, 0x14], '@': [0x32, 0x49, 0x79, 0x41, 0x3E],
     };
 
     const httpRequestSync = (method, urlStr, bodyStr = '', headersObj = null) => {
@@ -929,13 +1121,24 @@ class LityxVM {
       },
       io: ioMod,
       gc: {
-        collect: () => { vm.gcCollections++; if (typeof global.gc === 'function') global.gc(); vm.liveCount(); },
-        stats: () => {
-          const live = vm.liveCount();
-          vm.stdout(`[Lityx GC] live=${live} collections=${vm.gcCollections}`);
-        },
+        collect: () => { vm.gcCollectNow(); },
+        stats: () => { vm.stdout(vm.gcReport()); },
+        report: () => vm.gcReport(),
         live_count: () => vm.liveCount(),
         bytes: () => vm.liveCount() * 64,
+        peak_bytes: () => { vm.liveCount(); return vm.gcPeakBytes; },
+        total_freed: () => { vm.liveCount(); return vm.gcFreed; },
+        collections: () => vm.gcCollections,
+        pause: () => { vm.gcPaused = true; },
+        resume: () => {
+          vm.gcPaused = false;
+          if (vm.liveCount() * 64 >= vm.gcThreshold) vm.gcCollectNow();
+        },
+        is_paused: () => vm.gcPaused,
+        set_threshold: (bytes) => {
+          const n = Math.trunc(Number(bytes) || 0);
+          vm.gcThreshold = Math.max(64 * 1024, n);
+        },
       },
       sys: {
         clock: () => Date.now(),
@@ -945,6 +1148,83 @@ class LityxVM {
         },
         exit: (code = 0) => process.exit(Number(code) || 0),
       },
+      lai: (() => {
+        const LAI_FAST_REV = '20.2.10-lai1';
+        const findFastBin = () => {
+          const name = process.platform === 'win32' ? 'lx-fast.exe' : 'lx-fast';
+          const bundled = path.join(__dirname, name);
+          if (fs.existsSync(bundled)) return bundled;
+          const home = process.env.USERPROFILE || process.env.HOME || require('os').homedir();
+          const lxHome = path.join(home, '.lityx');
+          const homeBin = path.join(lxHome, 'bin', name);
+          const revFile = path.join(lxHome, '.fast_rev');
+          if (fs.existsSync(homeBin)) {
+            if (fs.existsSync(revFile)) {
+              const rev = fs.readFileSync(revFile, 'utf8').trim();
+              if (rev === LAI_FAST_REV) return homeBin;
+            }
+          }
+          return '';
+        };
+        const runFastSnippet = (buildCode) => {
+          const { execFileSync } = require('child_process');
+          const fast = findFastBin();
+          if (!fast) throw new ThrowSignal("LAI1 engine requires up-to-date native lx-fast binary (run: lx setup, or check ~/.lityx/setup.log)");
+          const stem = `_lai_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+          const tmpScript = path.join(require('os').tmpdir(), `${stem}.lx`);
+          const code = typeof buildCode === 'function' ? buildCode(stem) : buildCode;
+          fs.writeFileSync(tmpScript, code, 'utf8');
+          try {
+            return execFileSync(fast, ['run', tmpScript], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
+          } finally {
+            try { fs.unlinkSync(tmpScript); } catch (_) {}
+          }
+        };
+        return {
+          devices: () => {
+            const fast = findFastBin();
+            if (fast) {
+              try {
+                return runFastSnippet((s) => `package ${s};\nimport lai;\nprint(lai.devices());\n`);
+              } catch (_) {}
+            }
+            return JSON.stringify([{ api: 'CPU', name: require('os').cpus()[0]?.model || 'CPU', compute_units: require('os').cpus().length, is_gpu: false }]);
+          },
+          hw: () => runFastSnippet((s) => `package ${s};\nimport lai;\nprint(lai.hw());\n`),
+          packs: () => runFastSnippet((s) => `package ${s};\nimport lai;\nprint(lai.packs());\n`),
+          train: (dataPath, outPath = 'model.lai') =>
+            runFastSnippet((s) => `package ${s};\nimport lai;\nprint(lai.train(${JSON.stringify(String(dataPath))}, ${JSON.stringify(String(outPath))}));\n`),
+          train_auto: (dataPath) =>
+            runFastSnippet((s) => `package ${s};\nimport lai;\nprint(lai.train_auto(${JSON.stringify(String(dataPath))}));\n`),
+          train_pro: (dataPath, outPath = 'model.lai', preset = 'auto', precision = 'f32', epochs = 0, systemPrompt = '', stdPacks = '', deepPacks = '') =>
+            runFastSnippet((s) => `package ${s};\nimport lai;\nprint(lai.train_pro(${JSON.stringify(String(dataPath))}, ${JSON.stringify(String(outPath))}, ${JSON.stringify(String(preset))}, ${JSON.stringify(String(precision))}, ${Math.trunc(Number(epochs) || 0)}, ${JSON.stringify(String(systemPrompt))}, ${JSON.stringify(String(stdPacks))}, ${JSON.stringify(String(deepPacks))}));\n`),
+          train_pack: (packsCsv, outPath = 'model.lai', deep = false, precision = 'f32', preset = 'auto') =>
+            runFastSnippet((s) => `package ${s};\nimport lai;\nprint(lai.train_pack(${JSON.stringify(String(packsCsv))}, ${JSON.stringify(String(outPath))}, ${Boolean(deep)}, ${JSON.stringify(String(precision))}, ${JSON.stringify(String(preset))}));\n`),
+          inspect: (laiPath) => {
+            try {
+              return runFastSnippet((s) => `package ${s};\nimport lai;\nprint(lai.inspect(${JSON.stringify(String(laiPath))}));\n`);
+            } catch (e) {
+              return JSON.stringify({ ok: false, error: String(e.message || e) });
+            }
+          },
+          ask: (laiPath, prompt) =>
+            runFastSnippet((s) => `package ${s};\nimport lai;\nprint(lai.ask(${JSON.stringify(String(laiPath))}, ${JSON.stringify(String(prompt))}));\n`),
+          ask_deep: (laiPath, prompt, steps = 4) =>
+            runFastSnippet((s) => `package ${s};\nimport lai;\nprint(lai.ask_deep(${JSON.stringify(String(laiPath))}, ${JSON.stringify(String(prompt))}, ${Math.trunc(Number(steps) || 4)}));\n`),
+          test_ui: (laiPath = 'model.lai') => {
+            const { spawnSync } = require('child_process');
+            const fast = findFastBin();
+            if (!fast) throw new ThrowSignal("LAI test UI requires up-to-date native lx-fast binary (run: lx setup)");
+            spawnSync(fast, ['run', 'test', String(laiPath)], { stdio: 'inherit' });
+          },
+          runai: (laiPath = 'model.lai') => {
+            const { spawnSync } = require('child_process');
+            const fast = findFastBin();
+            if (!fast) throw new ThrowSignal("LAI runai requires up-to-date native lx-fast binary (run: lx setup)");
+            spawnSync(fast, ['runai', String(laiPath)], { stdio: 'inherit' });
+          },
+        };
+      })(),
       random: {
         seed: (s) => { rngState = Math.trunc(Number(s) || 0); },
         int: (lo, hi) => {
@@ -1180,8 +1460,8 @@ class LityxVM {
         text: (x, y, msg, r, gr, b) => {
           let cx = Math.trunc(x);
           const cy = Math.trunc(y);
-          for (const rawCh of String(msg)) {
-            const cols = GLYPHS[rawCh.toUpperCase()] || [0, 0, 0, 0, 0];
+          for (const rawCh of Array.from(String(msg))) {
+            const cols = GLYPHS[rawCh] || GLYPHS[trUpper(rawCh)] || GLYPHS[rawCh.toUpperCase()] || [0, 0, 0, 0, 0];
             for (let c = 0; c < 5; c++)
               for (let row = 0; row < 7; row++)
                 if ((cols[c] >> row) & 1) putPx(cx + c, cy + row, r, gr, b);
@@ -1192,8 +1472,8 @@ class LityxVM {
           let cx = Math.trunc(x);
           const cy = Math.trunc(y);
           const sc = Math.max(1, Math.min(12, Math.trunc(Number(scale) || 1)));
-          for (const rawCh of String(msg)) {
-            const cols = GLYPHS[rawCh.toUpperCase()] || [0, 0, 0, 0, 0];
+          for (const rawCh of Array.from(String(msg))) {
+            const cols = GLYPHS[rawCh] || GLYPHS[trUpper(rawCh)] || GLYPHS[rawCh.toUpperCase()] || [0, 0, 0, 0, 0];
             for (let c = 0; c < 5; c++)
               for (let row = 0; row < 7; row++)
                 if ((cols[c] >> row) & 1)
@@ -1203,12 +1483,12 @@ class LityxVM {
           }
         },
         text_center: (cx, y, msg, scale, r, gr, b) => {
-          const s = String(msg);
+          const chars = Array.from(String(msg));
           const sc = Math.max(1, Math.min(12, Math.trunc(Number(scale) || 1)));
-          let x = Math.trunc(cx - (s.length * 6 * sc - sc) / 2);
+          let x = Math.trunc(cx - (chars.length * 6 * sc - sc) / 2);
           const cy = Math.trunc(y);
-          for (const rawCh of s) {
-            const cols = GLYPHS[rawCh.toUpperCase()] || [0, 0, 0, 0, 0];
+          for (const rawCh of chars) {
+            const cols = GLYPHS[rawCh] || GLYPHS[trUpper(rawCh)] || GLYPHS[rawCh.toUpperCase()] || [0, 0, 0, 0, 0];
             for (let c = 0; c < 5; c++)
               for (let row = 0; row < 7; row++)
                 if ((cols[c] >> row) & 1)
@@ -1415,6 +1695,90 @@ class LityxVM {
         dirname: (p) => path.dirname(String(p)),
         ext: (p) => path.extname(String(p)),
       },
+      tr: {
+        upper: (s) => trUpper(s),
+        lower: (s) => trLower(s),
+        title: (s) => trTitle(s),
+        fold: (s) => trFold(s),
+        slug: (s) => trSlug(s),
+        compare: (a, b) => trCompare(a, b),
+        is_vowel: (ch) => trIsVowel(ch),
+        count_vowels: (s) => trCountVowels(s),
+        word_count: (s) => trWordCount(s),
+        number_to_words: (n) => trNumberToWords(n),
+      },
+      vec: {
+        len3: (x, y, z) => Math.sqrt(x * x + y * y + z * z),
+        dist3: (x1, y1, z1, x2, y2, z2) => Math.hypot(x2 - x1, y2 - y1, z2 - z1),
+        dot3: (x1, y1, z1, x2, y2, z2) => x1 * x2 + y1 * y2 + z1 * z2,
+        lerp: (a, b, t) => a + (b - a) * t,
+        clamp: (x, lo, hi) => Math.max(lo, Math.min(hi, x)),
+        smoothstep: (e0, e1, x) => {
+          const d = e1 - e0;
+          const t = Math.abs(d) > 1e-12 ? Math.max(0, Math.min(1, (x - e0) / d)) : 0;
+          return t * t * (3 - 2 * t);
+        },
+        remap: (v, a, b, c, d) => {
+          const den = b - a;
+          const t = Math.abs(den) > 1e-12 ? (v - a) / den : 0;
+          return c + (d - c) * t;
+        },
+        deg: (rad) => rad * (180 / Math.PI),
+        rad: (deg) => deg * (Math.PI / 180),
+        angle2d: (x1, y1, x2, y2) => Math.atan2(y2 - y1, x2 - x1) * (180 / Math.PI),
+      },
+      color: (() => {
+        const parseHex = (h) => {
+          let s = String(h || '').trim();
+          if (s.startsWith('#')) s = s.slice(1);
+          if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+          if (s.length < 6) return 0;
+          return parseInt(s.slice(0, 6), 16) || 0;
+        };
+        const hslToRgb = (h, s, l) => {
+          h = ((h % 360) + 360) % 360;
+          s = Math.max(0, Math.min(1, s));
+          l = Math.max(0, Math.min(1, l));
+          const c = (1 - Math.abs(2 * l - 1)) * s;
+          const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+          const m = l - c * 0.5;
+          let r = 0, g = 0, b = 0;
+          if (h < 60) { r = c; g = x; }
+          else if (h < 120) { r = x; g = c; }
+          else if (h < 180) { g = c; b = x; }
+          else if (h < 240) { g = x; b = c; }
+          else if (h < 300) { r = x; b = c; }
+          else { r = c; b = x; }
+          const cl = (v) => Math.max(0, Math.min(255, Math.round((v + m) * 255)));
+          return [cl(r), cl(g), cl(b)];
+        };
+        const cl = (v) => Math.max(0, Math.min(255, Math.round(v)));
+        return {
+          rgb_hex: (r, g, b) => '#' + [r, g, b].map((v) => cl(v).toString(16).toUpperCase().padStart(2, '0')).join(''),
+          hex_r: (h) => (parseHex(h) >> 16) & 0xFF,
+          hex_g: (h) => (parseHex(h) >> 8) & 0xFF,
+          hex_b: (h) => parseHex(h) & 0xFF,
+          lerp_r: (a, b, t) => cl(a + (b - a) * t),
+          lerp_g: (a, b, t) => cl(a + (b - a) * t),
+          lerp_b: (a, b, t) => cl(a + (b - a) * t),
+          hsl_r: (h, s, l) => hslToRgb(h, s, l)[0],
+          hsl_g: (h, s, l) => hslToRgb(h, s, l)[1],
+          hsl_b: (h, s, l) => hslToRgb(h, s, l)[2],
+          luma: (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b,
+        };
+      })(),
+      timer: {
+        now_ms: () => Math.trunc(performance.now()),
+        now_us: () => Math.trunc(performance.now() * 1000),
+        since_ms: (start) => Math.trunc(performance.now()) - Math.trunc(Number(start) || 0),
+        format_ms: (ms) => {
+          const v = Math.max(0, Math.trunc(Number(ms) || 0));
+          if (v < 1000) return `${v} ms`;
+          if (v < 60000) return `${(v / 1000).toFixed(2)} sn`;
+          return `${Math.trunc(v / 60000)} dk ${((v % 60000) / 1000).toFixed(2)} sn`;
+        },
+        fps_from_ms: (fms) => (fms > 1e-6 ? 1000 / fms : 0),
+      },
       ffi: {
         load: () => 0,
         close: () => false,
@@ -1450,7 +1814,10 @@ class LityxVM {
 
     for (const imp of prog.imports) {
       const dotted = imp.join('.');
-      if (['math', 'io', 'gc', 'str', 'sys', 'random', 'time', 'os', 'json', 'http', 'ligame', 'crypto', 'path'].includes(dotted)) continue;
+      if (this.stdlibRegistry && this.stdlibRegistry[dotted]) {
+        globalEnv.set(dotted, this.stdlibRegistry[dotted]);
+        continue;
+      }
       const rel = imp.join('/') + '.lx';
       const candidates = [
         path.join(baseDir, rel),
@@ -1478,7 +1845,7 @@ class LityxVM {
   run(entryPath) {
     const rootScope = new Map();
     const mods = this.stdlibModules();
-    for (const [k, v] of Object.entries(mods)) rootScope.set(k, v);
+    this.stdlibRegistry = mods;
     rootScope.set('print', (...args) => {
       for (const a of args) this.stdout(this.formatVal(a));
     });
@@ -1487,7 +1854,7 @@ class LityxVM {
       else for (const a of args) this.stdout(this.formatVal(a));
     });
     rootScope.set('input', mods.io.input);
-    rootScope.set('len', (x) => (x instanceof Map ? x.size : x && x.length !== undefined ? x.length : 0));
+    rootScope.set('len', (x) => (x instanceof Map ? x.size : typeof x === 'string' ? Array.from(x).length : x && x.length !== undefined ? x.length : 0));
     rootScope.set('to_str', (x) => this.formatVal(x));
     rootScope.set('to_int', (x) => parseInt(x, 10) || 0);
     rootScope.set('to_float', (x) => parseFloat(x) || 0);
@@ -1521,6 +1888,7 @@ class LityxVM {
   newScope(parent) {
     const m = new Map();
     m.__parent = parent;
+    m.__consts = new Set();
     return m;
   }
 
@@ -1533,6 +1901,9 @@ class LityxVM {
       case 'VarDecl': {
         const val = s.init ? this.evalExpr(s.init, env) : null;
         env.set(s.name, val);
+        if (!env.__consts) env.__consts = new Set();
+        if (s.isConst) env.__consts.add(s.name);
+        else env.__consts.delete(s.name);
         break;
       }
       case 'Assign': {
@@ -1553,6 +1924,9 @@ class LityxVM {
           const owner = this.lookup(env, s.target.name);
           if (!owner) {
             throw new LxDiagnostic('NameError', `name '${s.target.name}' is not defined`, this.currentFile, s.span.line, s.span.col, s.target.name.length);
+          }
+          if (owner.__consts && owner.__consts.has(s.target.name)) {
+            throw new LxDiagnostic('ConstError', `cannot reassign constant '${s.target.name}'`, this.currentFile, s.span.line, s.span.col, s.target.name.length);
           }
           owner.set(s.target.name, applyOp(owner.get(s.target.name), s.op, rhs));
         } else if (s.target.kind === 'Member') {
@@ -1709,6 +2083,14 @@ class LityxVM {
         const owner = this.lookup(env, e.name);
         if (owner) return owner.get(e.name);
         if (this.functions.has(e.name)) return { __lxFn: this.functions.get(e.name) };
+        if (this.stdlibRegistry && this.stdlibRegistry[e.name]) {
+          throw new LxDiagnostic(
+            'ImportError',
+            `module '${e.name}' is used without 'import ${e.name};'`,
+            this.currentFile, e.span.line, e.span.col, e.name.length,
+            `Add 'import ${e.name};' at the top of this file.`
+          );
+        }
         let best = '';
         let bestDist = 3;
         for (const cand of this.allNames(env)) {
@@ -1734,26 +2116,61 @@ class LityxVM {
           return cont[idx];
         }
         if (typeof cont === 'string') {
-          return idx >= 0 && idx < cont.length ? cont[idx] : '';
+          const chars = Array.from(cont);
+          return idx >= 0 && idx < chars.length ? chars[idx] : '';
         }
         throw new LxDiagnostic('TypeError', 'object is not indexable', this.currentFile, e.span.line, e.span.col);
       }
       case 'Member': {
         const obj = this.evalExpr(e.obj, env);
         if (typeof obj === 'string') {
-          if (e.field === 'len') return () => obj.length;
-          if (e.field === 'upper') return () => obj.toUpperCase();
-          if (e.field === 'lower') return () => obj.toLowerCase();
+          if (e.field === 'len') return () => Array.from(obj).length;
+          if (e.field === 'char_len') return () => Array.from(obj).length;
+          if (e.field === 'byte_len') return () => Buffer.byteLength(obj, 'utf8');
+          if (e.field === 'is_empty') return () => obj.length === 0;
+          if (e.field === 'upper') return () => trUpper(obj);
+          if (e.field === 'lower') return () => trLower(obj);
+          if (e.field === 'title') return () => trTitle(obj);
+          if (e.field === 'capitalize') return () => trCapitalize(obj);
+          if (e.field === 'reverse') return () => Array.from(obj).reverse().join('');
+          if (e.field === 'slugify') return () => trSlug(obj);
+          if (e.field === 'pad_left') return (w, fill = ' ') => {
+            const len = Array.from(obj).length;
+            const width = Math.trunc(Number(w) || 0);
+            if (len >= width) return obj;
+            const unit = Array.from(String(fill || ' '))[0] || ' ';
+            return unit.repeat(width - len) + obj;
+          };
+          if (e.field === 'pad_right') return (w, fill = ' ') => {
+            const len = Array.from(obj).length;
+            const width = Math.trunc(Number(w) || 0);
+            if (len >= width) return obj;
+            const unit = Array.from(String(fill || ' '))[0] || ' ';
+            return obj + unit.repeat(width - len);
+          };
           if (e.field === 'trim') return () => obj.trim();
           if (e.field === 'contains') return (sub) => obj.includes(String(sub));
           if (e.field === 'starts_with') return (p) => obj.startsWith(String(p));
           if (e.field === 'ends_with') return (s) => obj.endsWith(String(s));
           if (e.field === 'replace') return (a, b) => obj.split(String(a)).join(String(b));
-          if (e.field === 'split') return (sep) => this.trackObj(obj.split(String(sep)));
-          if (e.field === 'substr') return (st, l) => obj.substr(st, l);
+          if (e.field === 'split') return (sep) => {
+            const s = String(sep);
+            return this.trackObj(s === '' ? Array.from(obj) : obj.split(s));
+          };
+          if (e.field === 'substr') return (st, l) => {
+            const chars = Array.from(obj);
+            const s = Math.trunc(Number(st) || 0);
+            const n = Math.trunc(Number(l) || 0);
+            if (s < 0 || n <= 0 || s >= chars.length) return '';
+            return chars.slice(s, s + n).join('');
+          };
           if (e.field === 'index_of') return (sub) => obj.indexOf(String(sub));
           if (e.field === 'repeat') return (n) => obj.repeat(Math.max(0, Math.trunc(Number(n) || 0)));
-          if (e.field === 'char_at') return (i) => obj.charAt(Math.trunc(Number(i) || 0));
+          if (e.field === 'char_at') return (i) => {
+            const chars = Array.from(obj);
+            const idx = Math.trunc(Number(i) || 0);
+            return idx >= 0 && idx < chars.length ? chars[idx] : '';
+          };
         }
         if (Array.isArray(obj)) {
           if (e.field === 'len') return () => obj.length;
@@ -1893,15 +2310,54 @@ if (require.main === module) {
   const cmd = args[0];
   if (cmd === 'run') {
     if (!args[1]) {
-      console.error('Usage: lx run <class.lx>');
+      console.error('Usage: lx run <class.lx> | lx run test <model.lai> | lx runai <model.lai>');
+      process.exit(1);
+    }
+    if (args[1] === 'test') {
+      const modelPath = args[2] || 'model.lai';
+      const { spawnSync } = require('child_process');
+      const name = process.platform === 'win32' ? 'lx-fast.exe' : 'lx-fast';
+      const bundled = path.join(__dirname, name);
+      const home = process.env.USERPROFILE || process.env.HOME || require('os').homedir();
+      const lxHome = path.join(home, '.lityx');
+      const homeBin = path.join(lxHome, 'bin', name);
+      const revFile = path.join(lxHome, '.fast_rev');
+      const rev = fs.existsSync(revFile) ? fs.readFileSync(revFile, 'utf8').trim() : '';
+      const fast = fs.existsSync(bundled)
+        ? bundled
+        : (fs.existsSync(homeBin) && rev === '20.2.10-lai1' ? homeBin : '');
+      if (fast) {
+        const res = spawnSync(fast, ['run', 'test', modelPath], { stdio: 'inherit' });
+        process.exit(res.status || 0);
+      }
+      console.error(`Lityx Error: up-to-date native LAI1 test engine (${name}) not found. Install g++ or clang++ and run 'lx setup' (log: ${path.join(lxHome, 'setup.log')}).`);
       process.exit(1);
     }
     process.exit(runLityxFile(args[1]));
+  } else if (cmd === 'runai') {
+    const modelPath = args[1] || 'model.lai';
+    const { spawnSync } = require('child_process');
+    const name = process.platform === 'win32' ? 'lx-fast.exe' : 'lx-fast';
+    const bundled = path.join(__dirname, name);
+    const home = process.env.USERPROFILE || process.env.HOME || require('os').homedir();
+    const lxHome = path.join(home, '.lityx');
+    const homeBin = path.join(lxHome, 'bin', name);
+    const revFile = path.join(lxHome, '.fast_rev');
+    const rev = fs.existsSync(revFile) ? fs.readFileSync(revFile, 'utf8').trim() : '';
+    const fast = fs.existsSync(bundled)
+      ? bundled
+      : (fs.existsSync(homeBin) && rev === '20.2.10-lai1' ? homeBin : '');
+    if (fast) {
+      const res = spawnSync(fast, ['runai', modelPath], { stdio: 'inherit' });
+      process.exit(res.status || 0);
+    }
+    console.error(`Lityx Error: up-to-date native LAI1 engine (${name}) not found. Install g++ or clang++ and run 'lx setup'.`);
+    process.exit(1);
   } else if (cmd === 'check') {
     if (!args[1]) process.exit(1);
     process.exit(checkLityxFile(args[1]));
   } else if (cmd === 'version' || cmd === '--version' || cmd === '-v') {
-    console.log('lityx (lx) 1.0.0');
+    console.log('lityx (lx) 20.0.0');
   } else {
     console.error(`Unknown command: ${cmd}`);
     process.exit(1);

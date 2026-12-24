@@ -108,6 +108,19 @@ impl<'a> LlvmEmitter<'a> {
         writeln!(body, "declare void @lx_gc_print_stats()").unwrap();
         writeln!(body, "declare i64 @lx_gc_live_count()").unwrap();
         writeln!(body, "declare i64 @lx_gc_bytes()").unwrap();
+        writeln!(body, "declare i64 @lx_gc_peak_bytes()").unwrap();
+        writeln!(body, "declare i64 @lx_gc_total_freed()").unwrap();
+        writeln!(body, "declare i64 @lx_gc_collections()").unwrap();
+        writeln!(body, "declare void @lx_gc_pause()").unwrap();
+        writeln!(body, "declare void @lx_gc_resume()").unwrap();
+        writeln!(body, "declare i8 @lx_gc_is_paused()").unwrap();
+        writeln!(body, "declare void @lx_gc_set_threshold_i64(i64)").unwrap();
+        writeln!(body, "declare ptr @lx_gc_report()").unwrap();
+        writeln!(body, "declare ptr @lx_lai_devices_cstr()").unwrap();
+        writeln!(body, "declare ptr @lx_lai_train_cstr(ptr, ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_lai_inspect_cstr(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_lai_ask_cstr(ptr, ptr, i32)").unwrap();
+        writeln!(body, "declare i32 @lx_lai_test_ui(ptr)").unwrap();
         writeln!(body, "declare void @lx_print_str(ptr)").unwrap();
         writeln!(body, "declare void @lx_print_int(i64)").unwrap();
         writeln!(body, "declare void @lx_print_float(double)").unwrap();
@@ -146,9 +159,18 @@ impl<'a> LlvmEmitter<'a> {
         writeln!(body, "declare ptr @lx_str_from_cstr(ptr)").unwrap();
         writeln!(body, "declare ptr @lx_str_concat(ptr, ptr)").unwrap();
         writeln!(body, "declare i64 @lx_str_len(ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_str_char_len(ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_str_byte_len(ptr)").unwrap();
+        writeln!(body, "declare i8 @lx_str_is_empty(ptr)").unwrap();
         writeln!(body, "declare i8 @lx_str_eq(ptr, ptr)").unwrap();
         writeln!(body, "declare ptr @lx_str_upper(ptr)").unwrap();
         writeln!(body, "declare ptr @lx_str_lower(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_str_title(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_str_capitalize(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_str_reverse(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_str_slugify(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_str_pad_left(ptr, i64, ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_str_pad_right(ptr, i64, ptr)").unwrap();
         writeln!(body, "declare ptr @lx_str_trim(ptr)").unwrap();
         writeln!(body, "declare i8 @lx_str_contains(ptr, ptr)").unwrap();
         writeln!(body, "declare i8 @lx_str_starts_with(ptr, ptr)").unwrap();
@@ -401,6 +423,43 @@ impl<'a> LlvmEmitter<'a> {
         writeln!(body, "declare double @lx_ffi_call_f64_3(i64, ptr, double, double, double)").unwrap();
         writeln!(body, "declare ptr @lx_ffi_call_str_0(i64, ptr)").unwrap();
         writeln!(body, "declare ptr @lx_ffi_call_str_1(i64, ptr, ptr)").unwrap();
+        // Lityx 20.0.0: tr, vec, color, timer
+        writeln!(body, "declare ptr @lx_tr_upper(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_tr_lower(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_tr_title(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_tr_fold(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_tr_slug(ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_tr_compare(ptr, ptr)").unwrap();
+        writeln!(body, "declare i8 @lx_tr_is_vowel(ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_tr_count_vowels(ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_tr_word_count(ptr)").unwrap();
+        writeln!(body, "declare ptr @lx_tr_number_to_words(i64)").unwrap();
+        writeln!(body, "declare double @lx_vec_len3(double, double, double)").unwrap();
+        writeln!(body, "declare double @lx_vec_dist3(double, double, double, double, double, double)").unwrap();
+        writeln!(body, "declare double @lx_vec_dot3(double, double, double, double, double, double)").unwrap();
+        writeln!(body, "declare double @lx_vec_lerp(double, double, double)").unwrap();
+        writeln!(body, "declare double @lx_vec_clamp(double, double, double)").unwrap();
+        writeln!(body, "declare double @lx_vec_smoothstep(double, double, double)").unwrap();
+        writeln!(body, "declare double @lx_vec_remap(double, double, double, double, double)").unwrap();
+        writeln!(body, "declare double @lx_vec_deg(double)").unwrap();
+        writeln!(body, "declare double @lx_vec_rad(double)").unwrap();
+        writeln!(body, "declare double @lx_vec_angle2d(double, double, double, double)").unwrap();
+        writeln!(body, "declare ptr @lx_color_rgb_hex(i64, i64, i64)").unwrap();
+        writeln!(body, "declare i64 @lx_color_hex_r(ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_color_hex_g(ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_color_hex_b(ptr)").unwrap();
+        writeln!(body, "declare i64 @lx_color_lerp_r(i64, i64, double)").unwrap();
+        writeln!(body, "declare i64 @lx_color_lerp_g(i64, i64, double)").unwrap();
+        writeln!(body, "declare i64 @lx_color_lerp_b(i64, i64, double)").unwrap();
+        writeln!(body, "declare i64 @lx_color_hsl_r(double, double, double)").unwrap();
+        writeln!(body, "declare i64 @lx_color_hsl_g(double, double, double)").unwrap();
+        writeln!(body, "declare i64 @lx_color_hsl_b(double, double, double)").unwrap();
+        writeln!(body, "declare double @lx_color_luma(i64, i64, i64)").unwrap();
+        writeln!(body, "declare i64 @lx_timer_now_ms()").unwrap();
+        writeln!(body, "declare i64 @lx_timer_now_us()").unwrap();
+        writeln!(body, "declare i64 @lx_timer_since_ms(i64)").unwrap();
+        writeln!(body, "declare ptr @lx_timer_format_ms(i64)").unwrap();
+        writeln!(body, "declare double @lx_timer_fps_from_ms(double)").unwrap();
         // sys
         writeln!(body, "declare i64 @lx_clock_ms()").unwrap();
         writeln!(body, "declare void @lx_sys_sleep(i64)").unwrap();
@@ -2322,10 +2381,20 @@ impl<'a> LlvmEmitter<'a> {
                         "crypto" => return self.emit_crypto_call(field, args, env, class_name),
                         "path" => return self.emit_path_call(field, args, env, class_name),
                         "ffi" => return self.emit_ffi_call(field, args, env, class_name),
+                        "tr" => return self.emit_tr_call(field, args, env, class_name),
+                        "vec" => return self.emit_vec_call(field, args, env, class_name),
+                        "color" => return self.emit_color_call(field, args, env, class_name),
+                        "timer" => return self.emit_timer_call(field, args, env, class_name),
+                        "lai" => return self.emit_lai_call(field, args, env, class_name),
                         "gc" => {
                             match field.as_str() {
                                 "collect" => writeln!(self.out, "  call void @lx_gc_collect()").unwrap(),
                                 "stats" => writeln!(self.out, "  call void @lx_gc_print_stats()").unwrap(),
+                                "report" => {
+                                    let r = self.next_reg();
+                                    writeln!(self.out, "  {} = call ptr @lx_gc_report()", r).unwrap();
+                                    return (r, TypeExpr::Str);
+                                }
                                 "live_count" => {
                                     let r = self.next_reg();
                                     writeln!(self.out, "  {} = call i64 @lx_gc_live_count()", r).unwrap();
@@ -2335,6 +2404,32 @@ impl<'a> LlvmEmitter<'a> {
                                     let r = self.next_reg();
                                     writeln!(self.out, "  {} = call i64 @lx_gc_bytes()", r).unwrap();
                                     return (r, TypeExpr::Int);
+                                }
+                                "peak_bytes" => {
+                                    let r = self.next_reg();
+                                    writeln!(self.out, "  {} = call i64 @lx_gc_peak_bytes()", r).unwrap();
+                                    return (r, TypeExpr::Int);
+                                }
+                                "total_freed" => {
+                                    let r = self.next_reg();
+                                    writeln!(self.out, "  {} = call i64 @lx_gc_total_freed()", r).unwrap();
+                                    return (r, TypeExpr::Int);
+                                }
+                                "collections" => {
+                                    let r = self.next_reg();
+                                    writeln!(self.out, "  {} = call i64 @lx_gc_collections()", r).unwrap();
+                                    return (r, TypeExpr::Int);
+                                }
+                                "pause" => writeln!(self.out, "  call void @lx_gc_pause()").unwrap(),
+                                "resume" => writeln!(self.out, "  call void @lx_gc_resume()").unwrap(),
+                                "is_paused" => {
+                                    let r = self.next_reg();
+                                    writeln!(self.out, "  {} = call i8 @lx_gc_is_paused()", r).unwrap();
+                                    return (r, TypeExpr::Bool);
+                                }
+                                "set_threshold" if !args.is_empty() => {
+                                    let (v, _) = self.emit_expr(&args[0], env, class_name);
+                                    writeln!(self.out, "  call void @lx_gc_set_threshold_i64(i64 {})", v).unwrap();
                                 }
                                 _ => {}
                             }
@@ -2484,6 +2579,23 @@ impl<'a> LlvmEmitter<'a> {
                         writeln!(self.out, "  {} = call i64 @lx_str_len(ptr {})", r, obj_reg).unwrap();
                         (r, TypeExpr::Int)
                     }
+                    (TypeExpr::Str, "char_len") => {
+                        let r = self.next_reg();
+                        writeln!(self.out, "  {} = call i64 @lx_str_char_len(ptr {})", r, obj_reg).unwrap();
+                        (r, TypeExpr::Int)
+                    }
+                    (TypeExpr::Str, "byte_len") => {
+                        let r = self.next_reg();
+                        writeln!(self.out, "  {} = call i64 @lx_str_byte_len(ptr {})", r, obj_reg).unwrap();
+                        (r, TypeExpr::Int)
+                    }
+                    (TypeExpr::Str, "is_empty") => {
+                        let b8 = self.next_reg();
+                        writeln!(self.out, "  {} = call i8 @lx_str_is_empty(ptr {})", b8, obj_reg).unwrap();
+                        let b1 = self.next_reg();
+                        writeln!(self.out, "  {} = icmp ne i8 {}, 0", b1, b8).unwrap();
+                        (b1, TypeExpr::Bool)
+                    }
                     (TypeExpr::Str, "upper") => {
                         let r = self.next_reg();
                         writeln!(self.out, "  {} = call ptr @lx_str_upper(ptr {})", r, obj_reg).unwrap();
@@ -2492,6 +2604,62 @@ impl<'a> LlvmEmitter<'a> {
                     (TypeExpr::Str, "lower") => {
                         let r = self.next_reg();
                         writeln!(self.out, "  {} = call ptr @lx_str_lower(ptr {})", r, obj_reg).unwrap();
+                        (r, TypeExpr::Str)
+                    }
+                    (TypeExpr::Str, "title") => {
+                        let r = self.next_reg();
+                        writeln!(self.out, "  {} = call ptr @lx_str_title(ptr {})", r, obj_reg).unwrap();
+                        (r, TypeExpr::Str)
+                    }
+                    (TypeExpr::Str, "capitalize") => {
+                        let r = self.next_reg();
+                        writeln!(self.out, "  {} = call ptr @lx_str_capitalize(ptr {})", r, obj_reg).unwrap();
+                        (r, TypeExpr::Str)
+                    }
+                    (TypeExpr::Str, "reverse") => {
+                        let r = self.next_reg();
+                        writeln!(self.out, "  {} = call ptr @lx_str_reverse(ptr {})", r, obj_reg).unwrap();
+                        (r, TypeExpr::Str)
+                    }
+                    (TypeExpr::Str, "slugify") => {
+                        let r = self.next_reg();
+                        writeln!(self.out, "  {} = call ptr @lx_str_slugify(ptr {})", r, obj_reg).unwrap();
+                        (r, TypeExpr::Str)
+                    }
+                    (TypeExpr::Str, "pad_left") if args.len() >= 1 => {
+                        let (wr, wt) = self.emit_expr(&args[0], env, class_name);
+                        let wi = self.coerce_to_int(&wr, &wt);
+                        let fs = if args.len() >= 2 {
+                            let (fr, ft) = self.emit_expr(&args[1], env, class_name);
+                            self.coerce_to_str(&fr, &ft)
+                        } else {
+                            let (sym, len) = self.intern_cstr(" ");
+                            let g = self.next_reg();
+                            writeln!(self.out, "  {} = getelementptr inbounds [{} x i8], ptr {}, i64 0, i64 0", g, len, sym).unwrap();
+                            let s = self.next_reg();
+                            writeln!(self.out, "  {} = call ptr @lx_str_from_cstr(ptr {})", s, g).unwrap();
+                            s
+                        };
+                        let r = self.next_reg();
+                        writeln!(self.out, "  {} = call ptr @lx_str_pad_left(ptr {}, i64 {}, ptr {})", r, obj_reg, wi, fs).unwrap();
+                        (r, TypeExpr::Str)
+                    }
+                    (TypeExpr::Str, "pad_right") if args.len() >= 1 => {
+                        let (wr, wt) = self.emit_expr(&args[0], env, class_name);
+                        let wi = self.coerce_to_int(&wr, &wt);
+                        let fs = if args.len() >= 2 {
+                            let (fr, ft) = self.emit_expr(&args[1], env, class_name);
+                            self.coerce_to_str(&fr, &ft)
+                        } else {
+                            let (sym, len) = self.intern_cstr(" ");
+                            let g = self.next_reg();
+                            writeln!(self.out, "  {} = getelementptr inbounds [{} x i8], ptr {}, i64 0, i64 0", g, len, sym).unwrap();
+                            let s = self.next_reg();
+                            writeln!(self.out, "  {} = call ptr @lx_str_from_cstr(ptr {})", s, g).unwrap();
+                            s
+                        };
+                        let r = self.next_reg();
+                        writeln!(self.out, "  {} = call ptr @lx_str_pad_right(ptr {}, i64 {}, ptr {})", r, obj_reg, wi, fs).unwrap();
                         (r, TypeExpr::Str)
                     }
                     (TypeExpr::Str, "trim") => {
@@ -3726,6 +3894,199 @@ impl<'a> LlvmEmitter<'a> {
         }
     }
 
+    fn emit_tr_call(
+        &mut self,
+        func: &str,
+        args: &[Expr],
+        env: &[HashMap<String, VarSlot>],
+        class_name: Option<&str>,
+    ) -> (String, TypeExpr) {
+        let mut evals = Vec::new();
+        for a in args {
+            evals.push(self.emit_expr(a, env, class_name));
+        }
+        match func {
+            "upper" | "lower" | "title" | "fold" | "slug" if !evals.is_empty() => {
+                let s = self.coerce_to_str(&evals[0].0, &evals[0].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_tr_{}(ptr {})", r, func, s).unwrap();
+                (r, TypeExpr::Str)
+            }
+            "compare" if evals.len() >= 2 => {
+                let a = self.coerce_to_str(&evals[0].0, &evals[0].1);
+                let b = self.coerce_to_str(&evals[1].0, &evals[1].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_tr_compare(ptr {}, ptr {})", r, a, b).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "is_vowel" if !evals.is_empty() => {
+                let s = self.coerce_to_str(&evals[0].0, &evals[0].1);
+                let b8 = self.next_reg();
+                writeln!(self.out, "  {} = call i8 @lx_tr_is_vowel(ptr {})", b8, s).unwrap();
+                let b1 = self.next_reg();
+                writeln!(self.out, "  {} = icmp ne i8 {}, 0", b1, b8).unwrap();
+                (b1, TypeExpr::Bool)
+            }
+            "count_vowels" | "word_count" if !evals.is_empty() => {
+                let s = self.coerce_to_str(&evals[0].0, &evals[0].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_tr_{}(ptr {})", r, func, s).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "number_to_words" if !evals.is_empty() => {
+                let n = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_tr_number_to_words(i64 {})", r, n).unwrap();
+                (r, TypeExpr::Str)
+            }
+            _ => ("null".to_string(), TypeExpr::Str),
+        }
+    }
+
+    fn emit_vec_call(
+        &mut self,
+        func: &str,
+        args: &[Expr],
+        env: &[HashMap<String, VarSlot>],
+        class_name: Option<&str>,
+    ) -> (String, TypeExpr) {
+        let mut evals = Vec::new();
+        for a in args {
+            evals.push(self.emit_expr(a, env, class_name));
+        }
+        match func {
+            "len3" | "lerp" | "clamp" | "smoothstep" if evals.len() >= 3 => {
+                let a = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                let b = self.coerce_to_float(&evals[1].0, &evals[1].1);
+                let c = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_vec_{}(double {}, double {}, double {})", r, func, a, b, c).unwrap();
+                (r, TypeExpr::Float)
+            }
+            "dist3" | "dot3" if evals.len() >= 6 => {
+                let mut f = Vec::new();
+                for e in evals.iter().take(6) { f.push(self.coerce_to_float(&e.0, &e.1)); }
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_vec_{}(double {}, double {}, double {}, double {}, double {}, double {})", r, func, f[0], f[1], f[2], f[3], f[4], f[5]).unwrap();
+                (r, TypeExpr::Float)
+            }
+            "remap" if evals.len() >= 5 => {
+                let mut f = Vec::new();
+                for e in evals.iter().take(5) { f.push(self.coerce_to_float(&e.0, &e.1)); }
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_vec_remap(double {}, double {}, double {}, double {}, double {})", r, f[0], f[1], f[2], f[3], f[4]).unwrap();
+                (r, TypeExpr::Float)
+            }
+            "deg" | "rad" if !evals.is_empty() => {
+                let a = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_vec_{}(double {})", r, func, a).unwrap();
+                (r, TypeExpr::Float)
+            }
+            "angle2d" if evals.len() >= 4 => {
+                let mut f = Vec::new();
+                for e in evals.iter().take(4) { f.push(self.coerce_to_float(&e.0, &e.1)); }
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_vec_angle2d(double {}, double {}, double {}, double {})", r, f[0], f[1], f[2], f[3]).unwrap();
+                (r, TypeExpr::Float)
+            }
+            _ => ("0.0".to_string(), TypeExpr::Float),
+        }
+    }
+
+    fn emit_color_call(
+        &mut self,
+        func: &str,
+        args: &[Expr],
+        env: &[HashMap<String, VarSlot>],
+        class_name: Option<&str>,
+    ) -> (String, TypeExpr) {
+        let mut evals = Vec::new();
+        for a in args {
+            evals.push(self.emit_expr(a, env, class_name));
+        }
+        match func {
+            "rgb_hex" if evals.len() >= 3 => {
+                let r0 = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let g0 = self.coerce_to_int(&evals[1].0, &evals[1].1);
+                let b0 = self.coerce_to_int(&evals[2].0, &evals[2].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_color_rgb_hex(i64 {}, i64 {}, i64 {})", r, r0, g0, b0).unwrap();
+                (r, TypeExpr::Str)
+            }
+            "hex_r" | "hex_g" | "hex_b" if !evals.is_empty() => {
+                let s = self.coerce_to_str(&evals[0].0, &evals[0].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_color_{}(ptr {})", r, func, s).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "lerp_r" | "lerp_g" | "lerp_b" if evals.len() >= 3 => {
+                let a = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let b = self.coerce_to_int(&evals[1].0, &evals[1].1);
+                let t = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_color_{}(i64 {}, i64 {}, double {})", r, func, a, b, t).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "hsl_r" | "hsl_g" | "hsl_b" if evals.len() >= 3 => {
+                let h = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                let s = self.coerce_to_float(&evals[1].0, &evals[1].1);
+                let l = self.coerce_to_float(&evals[2].0, &evals[2].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_color_{}(double {}, double {}, double {})", r, func, h, s, l).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "luma" if evals.len() >= 3 => {
+                let r0 = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let g0 = self.coerce_to_int(&evals[1].0, &evals[1].1);
+                let b0 = self.coerce_to_int(&evals[2].0, &evals[2].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_color_luma(i64 {}, i64 {}, i64 {})", r, r0, g0, b0).unwrap();
+                (r, TypeExpr::Float)
+            }
+            _ => ("0".to_string(), TypeExpr::Int),
+        }
+    }
+
+    fn emit_timer_call(
+        &mut self,
+        func: &str,
+        args: &[Expr],
+        env: &[HashMap<String, VarSlot>],
+        class_name: Option<&str>,
+    ) -> (String, TypeExpr) {
+        let mut evals = Vec::new();
+        for a in args {
+            evals.push(self.emit_expr(a, env, class_name));
+        }
+        match func {
+            "now_ms" | "now_us" => {
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_timer_{}()", r, func).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "since_ms" if !evals.is_empty() => {
+                let s = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call i64 @lx_timer_since_ms(i64 {})", r, s).unwrap();
+                (r, TypeExpr::Int)
+            }
+            "format_ms" if !evals.is_empty() => {
+                let ms = self.coerce_to_int(&evals[0].0, &evals[0].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_timer_format_ms(i64 {})", r, ms).unwrap();
+                (r, TypeExpr::Str)
+            }
+            "fps_from_ms" if !evals.is_empty() => {
+                let ms = self.coerce_to_float(&evals[0].0, &evals[0].1);
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call double @lx_timer_fps_from_ms(double {})", r, ms).unwrap();
+                (r, TypeExpr::Float)
+            }
+            _ => ("0".to_string(), TypeExpr::Int),
+        }
+    }
+
     fn emit_ffi_call(
         &mut self,
         func: &str,
@@ -3845,6 +4206,92 @@ impl<'a> LlvmEmitter<'a> {
                 (r, TypeExpr::Str)
             }
             _ => ("0".to_string(), TypeExpr::Int),
+        }
+    }
+
+    fn emit_lai_call(
+        &mut self,
+        field: &str,
+        args: &[Expr],
+        env: &mut [HashMap<String, VarSlot>],
+        class_name: Option<&str>,
+    ) -> (String, TypeExpr) {
+        let mut evals = Vec::with_capacity(args.len());
+        for a in args {
+            evals.push(self.emit_expr(a, env, class_name));
+        }
+        let cstr_of = |this: &mut Self, idx: usize| -> String {
+            let s = this.coerce_to_str(&evals[idx].0, &evals[idx].1);
+            let ptr = this.next_reg();
+            writeln!(this.out, "  {} = call ptr @lx_c_str_data(ptr {})", ptr, s).unwrap();
+            ptr
+        };
+        match field {
+            "devices" => {
+                let c = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_lai_devices_cstr()", c).unwrap();
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_str_from_cstr(ptr {})", r, c).unwrap();
+                (r, TypeExpr::Str)
+            }
+            "train" if evals.len() >= 2 => {
+                let dp = cstr_of(self, 0);
+                let op = cstr_of(self, 1);
+                let c = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_lai_train_cstr(ptr {}, ptr {})", c, dp, op).unwrap();
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_str_from_cstr(ptr {})", r, c).unwrap();
+                (r, TypeExpr::Str)
+            }
+            "train_auto" if !evals.is_empty() => {
+                let dp = cstr_of(self, 0);
+                let def = self.emit_str_lit("model.lai");
+                let def_c = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_c_str_data(ptr {})", def_c, def).unwrap();
+                let c = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_lai_train_cstr(ptr {}, ptr {})", c, dp, def_c).unwrap();
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_str_from_cstr(ptr {})", r, c).unwrap();
+                (r, TypeExpr::Str)
+            }
+            "inspect" if !evals.is_empty() => {
+                let mp = cstr_of(self, 0);
+                let c = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_lai_inspect_cstr(ptr {})", c, mp).unwrap();
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_str_from_cstr(ptr {})", r, c).unwrap();
+                (r, TypeExpr::Str)
+            }
+            "ask" if evals.len() >= 2 => {
+                let mp = cstr_of(self, 0);
+                let pr = cstr_of(self, 1);
+                let c = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_lai_ask_cstr(ptr {}, ptr {}, i32 0)", c, mp, pr).unwrap();
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_str_from_cstr(ptr {})", r, c).unwrap();
+                (r, TypeExpr::Str)
+            }
+            "ask_deep" if evals.len() >= 3 => {
+                let mp = cstr_of(self, 0);
+                let pr = cstr_of(self, 1);
+                let st64 = self.coerce_to_int(&evals[2].0, &evals[2].1);
+                let st32 = self.next_reg();
+                writeln!(self.out, "  {} = trunc i64 {} to i32", st32, st64).unwrap();
+                let c = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_lai_ask_cstr(ptr {}, ptr {}, i32 {})", c, mp, pr, st32).unwrap();
+                let r = self.next_reg();
+                writeln!(self.out, "  {} = call ptr @lx_str_from_cstr(ptr {})", r, c).unwrap();
+                (r, TypeExpr::Str)
+            }
+            "test_ui" if !evals.is_empty() => {
+                let mp = cstr_of(self, 0);
+                writeln!(self.out, "  call i32 @lx_lai_test_ui(ptr {})", mp).unwrap();
+                ("0".to_string(), TypeExpr::Void)
+            }
+            _ => {
+                let r = self.emit_str_lit("");
+                (r, TypeExpr::Str)
+            }
         }
     }
 }

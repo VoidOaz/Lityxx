@@ -7,7 +7,7 @@ use std::path::Path;
 
 const STDLIB_MODULES: &[&str] = &[
     "math", "io", "gc", "str", "sys", "random", "time", "os", "json", "http", "ligame", "crypto",
-    "path", "ffi",
+    "path", "ffi", "tr", "vec", "color", "timer", "lai",
 ];
 
 #[derive(Debug, Clone)]
@@ -67,7 +67,7 @@ pub fn validate_package_rule(prog: &Program, entry_path: &Path) -> Result<(), Lx
                 stem
             ),
             span,
-            last.len().max(1),
+            last.chars().count().max(1),
             format!(
                 "Change it to 'package {};' (or rename the file to '{}.lx').",
                 stem, last
@@ -128,14 +128,15 @@ impl SemanticContext {
 
         let file_label = entry_path.to_string_lossy().to_string();
         let mut scopes: Vec<HashMap<String, TypeExpr>> = vec![HashMap::new()];
+        let mut const_scopes: Vec<HashSet<String>> = vec![HashSet::new()];
         for imported in &imported_programs {
             for s in &imported.top_stmts {
-                ctx.check_stmt(s, &mut scopes, &TypeExpr::Void, None)
+                ctx.check_stmt(s, &mut scopes, &mut const_scopes, &TypeExpr::Void, None)
                     .map_err(|e| (e.with_file(&file_label), entry_src.clone()))?;
             }
         }
         for s in &prog.top_stmts {
-            ctx.check_stmt(s, &mut scopes, &TypeExpr::Void, None)
+            ctx.check_stmt(s, &mut scopes, &mut const_scopes, &TypeExpr::Void, None)
                 .map_err(|e| (e.with_file(&file_label), entry_src.clone()))?;
         }
         for f in &prog.functions {
@@ -253,24 +254,30 @@ impl SemanticContext {
 
     fn check_fn(&self, func: &FnDecl, current_class: Option<&str>) -> Result<(), LxError> {
         let mut scopes = vec![HashMap::new()];
+        let mut const_scopes = vec![HashSet::new()];
         for p in &func.params {
             scopes[0].insert(p.name.clone(), p.ty.clone());
         }
         for s in &func.body {
-            self.check_stmt(s, &mut scopes, &func.ret_ty, current_class)?;
+            self.check_stmt(s, &mut scopes, &mut const_scopes, &func.ret_ty, current_class)?;
         }
         Ok(())
+    }
+
+    fn is_const_var(name: &str, const_scopes: &[HashSet<String>]) -> bool {
+        const_scopes.iter().rev().any(|s| s.contains(name))
     }
 
     fn check_stmt(
         &self,
         stmt: &Stmt,
         scopes: &mut Vec<HashMap<String, TypeExpr>>,
+        const_scopes: &mut Vec<HashSet<String>>,
         ret_ty: &TypeExpr,
         current_class: Option<&str>,
     ) -> Result<(), LxError> {
         match stmt {
-            Stmt::VarDecl { ty, name, init, .. } => {
+            Stmt::VarDecl { ty, name, is_const, init, .. } => {
                 let resolved = if let Some(expr) = init {
                     let inferred = self.infer_expr(expr, scopes, current_class)?;
                     if *ty == TypeExpr::Auto {
@@ -282,8 +289,24 @@ impl SemanticContext {
                     ty.clone()
                 };
                 scopes.last_mut().unwrap().insert(name.clone(), resolved);
+                if *is_const {
+                    const_scopes.last_mut().unwrap().insert(name.clone());
+                } else {
+                    const_scopes.last_mut().unwrap().remove(name);
+                }
             }
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign { target, value, span, .. } => {
+                if let Expr::Ident(name, _) = target {
+                    if Self::is_const_var(name, const_scopes) {
+                        return Err(LxError::new(
+                            "ConstError",
+                            format!("cannot reassign immutable constant '{}'", name),
+                            *span,
+                            name.chars().count().max(1),
+                            format!("Declare '{}' with 'var' or a mutable type instead of 'const'.", name),
+                        ));
+                    }
+                }
                 self.infer_expr(target, scopes, current_class)?;
                 self.infer_expr(value, scopes, current_class)?;
             }
@@ -307,16 +330,20 @@ impl SemanticContext {
                 ..
             } => {
                 scopes.push(HashMap::new());
+                const_scopes.push(HashSet::new());
                 for s in try_body {
-                    self.check_stmt(s, scopes, ret_ty, current_class)?;
+                    self.check_stmt(s, scopes, const_scopes, ret_ty, current_class)?;
                 }
                 scopes.pop();
+                const_scopes.pop();
                 scopes.push(HashMap::new());
+                const_scopes.push(HashSet::new());
                 scopes.last_mut().unwrap().insert(err_name.clone(), TypeExpr::Str);
                 for s in catch_body {
-                    self.check_stmt(s, scopes, ret_ty, current_class)?;
+                    self.check_stmt(s, scopes, const_scopes, ret_ty, current_class)?;
                 }
                 scopes.pop();
+                const_scopes.pop();
             }
             Stmt::Throw { value, .. } => {
                 self.infer_expr(value, scopes, current_class)?;
@@ -329,16 +356,20 @@ impl SemanticContext {
             } => {
                 self.infer_expr(cond, scopes, current_class)?;
                 scopes.push(HashMap::new());
+                const_scopes.push(HashSet::new());
                 for s in then_branch {
-                    self.check_stmt(s, scopes, ret_ty, current_class)?;
+                    self.check_stmt(s, scopes, const_scopes, ret_ty, current_class)?;
                 }
                 scopes.pop();
+                const_scopes.pop();
                 if let Some(eb) = else_branch {
                     scopes.push(HashMap::new());
+                    const_scopes.push(HashSet::new());
                     for s in eb {
-                        self.check_stmt(s, scopes, ret_ty, current_class)?;
+                        self.check_stmt(s, scopes, const_scopes, ret_ty, current_class)?;
                     }
                     scopes.pop();
+                    const_scopes.pop();
                 }
             }
             Stmt::Match {
@@ -351,26 +382,32 @@ impl SemanticContext {
                 for c in cases {
                     self.infer_expr(&c.pattern, scopes, current_class)?;
                     scopes.push(HashMap::new());
+                    const_scopes.push(HashSet::new());
                     for s in &c.body {
-                        self.check_stmt(s, scopes, ret_ty, current_class)?;
+                        self.check_stmt(s, scopes, const_scopes, ret_ty, current_class)?;
                     }
                     scopes.pop();
+                    const_scopes.pop();
                 }
                 if let Some(db) = default_body {
                     scopes.push(HashMap::new());
+                    const_scopes.push(HashSet::new());
                     for s in db {
-                        self.check_stmt(s, scopes, ret_ty, current_class)?;
+                        self.check_stmt(s, scopes, const_scopes, ret_ty, current_class)?;
                     }
                     scopes.pop();
+                    const_scopes.pop();
                 }
             }
             Stmt::While { cond, body, .. } => {
                 self.infer_expr(cond, scopes, current_class)?;
                 scopes.push(HashMap::new());
+                const_scopes.push(HashSet::new());
                 for s in body {
-                    self.check_stmt(s, scopes, ret_ty, current_class)?;
+                    self.check_stmt(s, scopes, const_scopes, ret_ty, current_class)?;
                 }
                 scopes.pop();
+                const_scopes.pop();
             }
             Stmt::For {
                 init,
@@ -380,19 +417,21 @@ impl SemanticContext {
                 ..
             } => {
                 scopes.push(HashMap::new());
+                const_scopes.push(HashSet::new());
                 if let Some(i) = init {
-                    self.check_stmt(i, scopes, ret_ty, current_class)?;
+                    self.check_stmt(i, scopes, const_scopes, ret_ty, current_class)?;
                 }
                 if let Some(c) = cond {
                     self.infer_expr(c, scopes, current_class)?;
                 }
                 if let Some(st) = step {
-                    self.check_stmt(st, scopes, ret_ty, current_class)?;
+                    self.check_stmt(st, scopes, const_scopes, ret_ty, current_class)?;
                 }
                 for s in body {
-                    self.check_stmt(s, scopes, ret_ty, current_class)?;
+                    self.check_stmt(s, scopes, const_scopes, ret_ty, current_class)?;
                 }
                 scopes.pop();
+                const_scopes.pop();
             }
             Stmt::ForRange {
                 var_name,
@@ -404,11 +443,13 @@ impl SemanticContext {
                 self.infer_expr(start, scopes, current_class)?;
                 self.infer_expr(end, scopes, current_class)?;
                 scopes.push(HashMap::new());
+                const_scopes.push(HashSet::new());
                 scopes.last_mut().unwrap().insert(var_name.clone(), TypeExpr::Int);
                 for s in body {
-                    self.check_stmt(s, scopes, ret_ty, current_class)?;
+                    self.check_stmt(s, scopes, const_scopes, ret_ty, current_class)?;
                 }
                 scopes.pop();
+                const_scopes.pop();
             }
             Stmt::ForIn {
                 var_name,
@@ -424,11 +465,13 @@ impl SemanticContext {
                     _ => TypeExpr::Int,
                 };
                 scopes.push(HashMap::new());
+                const_scopes.push(HashSet::new());
                 scopes.last_mut().unwrap().insert(var_name.clone(), elem_ty);
                 for s in body {
-                    self.check_stmt(s, scopes, ret_ty, current_class)?;
+                    self.check_stmt(s, scopes, const_scopes, ret_ty, current_class)?;
                 }
                 scopes.pop();
+                const_scopes.pop();
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::ExprStmt { expr, .. } => {
@@ -473,6 +516,18 @@ impl SemanticContext {
                     return Ok(TypeExpr::Named(format!("__enum_{}", name)));
                 }
                 if STDLIB_MODULES.contains(&name.as_str()) {
+                    if !self.imported_modules.contains(name) {
+                        return Err(LxError::new(
+                            "ImportError",
+                            format!(
+                                "module '{}' is used without 'import {};'",
+                                name, name
+                            ),
+                            *span,
+                            name.len().max(1),
+                            format!("Add 'import {};' at the top of this file.", name),
+                        ));
+                    }
                     return Ok(TypeExpr::Named(format!("__mod_{}", name)));
                 }
                 let mut candidates: Vec<&str> = vec![
@@ -500,7 +555,7 @@ impl SemanticContext {
                     "NameError",
                     format!("name '{}' is not defined", name),
                     *span,
-                    name.len(),
+                    name.chars().count().max(1),
                     hint,
                 ))
             }
@@ -571,7 +626,7 @@ impl SemanticContext {
                         "TypeError",
                         format!("unknown class '{}'", class_name),
                         *span,
-                        class_name.len(),
+                        class_name.chars().count().max(1),
                         hint,
                     ));
                 }
@@ -605,7 +660,7 @@ impl SemanticContext {
                                     "NameError",
                                     format!("function '{}' is not defined", name),
                                     *span,
-                                    name.len(),
+                                    name.chars().count().max(1),
                                     hint,
                                 ))
                             }
@@ -682,14 +737,37 @@ impl SemanticContext {
                             },
                             TypeExpr::Named(ref m) if m == "__mod_crypto" => Ok(TypeExpr::Str),
                             TypeExpr::Named(ref m) if m == "__mod_path" => Ok(TypeExpr::Str),
+                            TypeExpr::Named(ref m) if m == "__mod_tr" => match field.as_str() {
+                                "compare" | "count_vowels" | "word_count" => Ok(TypeExpr::Int),
+                                "is_vowel" => Ok(TypeExpr::Bool),
+                                _ => Ok(TypeExpr::Str),
+                            },
+                            TypeExpr::Named(ref m) if m == "__mod_vec" => Ok(TypeExpr::Float),
+                            TypeExpr::Named(ref m) if m == "__mod_color" => match field.as_str() {
+                                "rgb_hex" => Ok(TypeExpr::Str),
+                                "luma" => Ok(TypeExpr::Float),
+                                _ => Ok(TypeExpr::Int),
+                            },
+                            TypeExpr::Named(ref m) if m == "__mod_timer" => match field.as_str() {
+                                "format_ms" => Ok(TypeExpr::Str),
+                                "fps_from_ms" => Ok(TypeExpr::Float),
+                                _ => Ok(TypeExpr::Int),
+                            },
                             TypeExpr::Named(ref m) if m == "__mod_io" => match field.as_str() {
                                 "read_file" | "input" => Ok(TypeExpr::Str),
                                 "write_file" | "exists" => Ok(TypeExpr::Bool),
                                 _ => Ok(TypeExpr::Void),
                             },
                             TypeExpr::Named(ref m) if m == "__mod_gc" => match field.as_str() {
-                                "live_count" | "bytes" => Ok(TypeExpr::Int),
+                                "live_count" | "bytes" | "peak_bytes" | "total_freed"
+                                | "collections" => Ok(TypeExpr::Int),
+                                "is_paused" => Ok(TypeExpr::Bool),
+                                "report" => Ok(TypeExpr::Str),
                                 _ => Ok(TypeExpr::Void),
+                            },
+                            TypeExpr::Named(ref m) if m == "__mod_lai" => match field.as_str() {
+                                "test_ui" => Ok(TypeExpr::Void),
+                                _ => Ok(TypeExpr::Str),
                             },
                             TypeExpr::Named(ref m) if m == "__mod_sys" => match field.as_str() {
                                 "clock" => Ok(TypeExpr::Int),
@@ -722,11 +800,12 @@ impl SemanticContext {
                                 _ => Ok(TypeExpr::Dyn),
                             },
                             TypeExpr::Str => match field.as_str() {
-                                "len" | "index_of" => Ok(TypeExpr::Int),
-                                "contains" | "starts_with" | "ends_with" => Ok(TypeExpr::Bool),
+                                "len" | "char_len" | "byte_len" | "index_of" => Ok(TypeExpr::Int),
+                                "contains" | "starts_with" | "ends_with" | "is_empty" => Ok(TypeExpr::Bool),
                                 "split" => Ok(TypeExpr::Array(Box::new(TypeExpr::Str))),
-                                "upper" | "lower" | "trim" | "substr" | "replace"
-                                | "repeat" | "char_at" => Ok(TypeExpr::Str),
+                                "upper" | "lower" | "title" | "capitalize" | "reverse"
+                                | "slugify" | "pad_left" | "pad_right" | "trim" | "substr"
+                                | "replace" | "repeat" | "char_at" => Ok(TypeExpr::Str),
                                 _ => Ok(TypeExpr::Void),
                             },
                             _ => Ok(TypeExpr::Void),

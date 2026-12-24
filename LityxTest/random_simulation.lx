@@ -1,0 +1,29 @@
+package LityxTest.random_simulation;
+
+import random;
+
+print("=== Rastgelelik & Monte Carlo Pi Simülasyonu ===");
+random.seed(2025);
+
+int inside = 0;
+const int samples = 10000;
+for (int i = 0; i < samples; i++) {
+    float x = random.float();
+    float y = random.float();
+    if (x * x + y * y <= 1.0) {
+        inside++;
+    }
+}
+float pi_est = (4.0 * inside) / samples;
+print("Monte Carlo Pi (" + to_str(samples) + " örnek): " + to_str(pi_est));
+print("Rastgele int [1..100]: " + to_str(random.int(1, 100)));
+print("Rastgele range(10, 20): " + to_str(random.range(10, 20)));
+print("Rastgele bool: " + to_str(random.bool()));
+print("Şans (%75): " + to_str(random.chance(0.75)));
+print("UUID: " + random.uuid());
+
+var kartlar = ["Maça As", "Kupa Papaz", "Sinek Kız", "Karo Vale", "Joker"];
+print("Seçilen kart: " + random.choice(kartlar));
+var karisik = random.shuffle(kartlar);
+print("Karıştırılmış: " + karisik.join(" | "));
+print("RANDOM SIMULATION OK");

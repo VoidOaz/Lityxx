@@ -1,8 +1,23 @@
 # LiGame 2D & 3D Ultra Engine (Lityx)
 
-`ligame` is Lityx's standalone native C++17 2D & 3D game engine — compiled directly into Lityx native executables via the Rust/LLVM backend and built into the sub-10ms `lx-fast` native runner (`1.2.0-ligame3d-ultra`).
+`ligame` is Lityx's standalone native C++17 2D & 3D game engine — compiled directly into Lityx native executables via the Rust/LLVM backend and powered by a **zero-dependency OpenGL 3.3 Core GPU renderer** (`1.3.0-ligame3d-opengl`).
 
-## What's New in 3D Ultra (`1.2.0-ligame3d-ultra`)
+## What's New in OpenGL 3.3 GPU (`1.3.0-ligame3d-opengl`)
+
+1. **Hardware-Accelerated GPU Pipeline (Zero External SDKs)**:
+   - Dynamically loads built-in Windows `opengl32.dll` + `gdi32.dll` (no GLAD/GLEW/Raylib/SDL install required) and requests an **OpenGL 3.3 Core Profile** context.
+   - Automatically falls back to the CPU software rasterizer when headless, on Linux, or on systems without OpenGL 3.3.
+2. **Real VRAM Caching (VAO / VBO / Mipmapped Textures)**:
+   - `ligame.mesh_draw()` uploads mesh geometry once into GPU VRAM (`GL_STATIC_DRAW`) and sends only a `4x4` model matrix + `3x3` normal matrix uniform per draw.
+   - Procedural and BMP textures live in GPU VRAM with hardware trilinear mipmaps (`GL_LINEAR_MIPMAP_LINEAR`) and anisotropic filtering (up to 8×).
+   - Dynamic primitives (`cube3d`, `sphere3d`, `box3d`, etc.) are material-batched into a single streaming VBO with buffer orphaning.
+3. **Hardware 4× MSAA**:
+   - Requests `WGL_SAMPLES_ARB = 4` (with automatic `2×` / `0×` fallback) and renders the 3D scene into a `4× MSAA` `RGBA16F` HDR renderbuffer resolved via `glBlitFramebuffer`.
+4. **GPU Shaders & Dirty-Band 2D HUD Overlay**:
+   - Full GLSL 330 Core passes: directional shadow map (`3×3` PCF), exact perspective sky + HDR sun corona, PBR-lite lighting + 16 point lights + fog, quarter-res separable HDR bloom, ACES filmic tone mapping + vignette.
+   - Existing `.lx` 2D HUD calls (`text`, `panel`, `bar`, `rect`, etc.) composite cleanly via a dirty-band `glTexSubImage2D` alpha overlay with zero changes to `.lx` game code.
+
+## 3D Ultra Rendering Stages (`1.2.0`+)
 
 1. **Deferred HDR Rendering Pipeline (`begin_3d()` / `end_3d()`)**:
    - Calling `ligame.end_3d()` (or any 2D draw call / `present()`) executes the full multi-pass HDR pipeline before crisp 2D HUD overlays are drawn.

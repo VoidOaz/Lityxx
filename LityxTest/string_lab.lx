@@ -1,0 +1,27 @@
+package LityxTest.string_lab;
+
+print("=== UTF-8 String Laboratuvarı ===");
+str metin = "  merhaba türkçe dünya  ";
+str temiz = metin.trim();
+print("Trim: [" + temiz + "]");
+print("Karakter (len): " + to_str(temiz.len()));
+print("char_len: " + to_str(temiz.char_len()) + " | byte_len: " + to_str(temiz.byte_len()));
+print("is_empty(''): " + to_str("".is_empty()) + " | is_empty(temiz): " + to_str(temiz.is_empty()));
+print("title: " + temiz.title());
+print("capitalize: " + "İSTANBUL GÜZEL ŞEHİR".capitalize());
+print("reverse('güneş ışığı'): " + "güneş ışığı".reverse());
+print("slugify: " + "Lityx Çekirdek & Grafik 20.0!".slugify());
+print("pad_left: [" + "ış".pad_left(6, "0") + "]");
+print("pad_right: [" + "ış".pad_right(6, ".") + "]");
+print("substr(8, 6): " + temiz.substr(8, 6));
+print("char_at(8): " + temiz.char_at(8) + " | indeks[8]: " + temiz[8]);
+print("starts_with: " + to_str(temiz.starts_with("merhaba")));
+print("ends_with: " + to_str(temiz.ends_with("dünya")));
+print("contains: " + to_str(temiz.contains("türkçe")));
+print("replace: " + temiz.replace("dünya", "evren"));
+print("repeat: " + "★".repeat(5));
+var parcalar = "ıİğüöşç".split("");
+print("split('') uzunluk: " + to_str(parcalar.len()));
+assert(temiz.char_len() == 20, "char_len mismatch");
+assert("ışık".reverse() == "kışı", "reverse mismatch");
+print("STRING LAB OK");

@@ -1,0 +1,28 @@
+package LityxTest.ligame_headless_scene;
+
+import ligame;
+
+print("=== LiGame 2D Headless Sahne & Türkçe HUD ===");
+ligame.set_headless(true);
+ligame.init("Lityx Türkçe Sahne", 320, 200);
+ligame.clear(14, 18, 28);
+ligame.gradient_rect(0, 0, 320, 120, 20, 34, 64, 10, 14, 24);
+ligame.rounded_rect(18, 16, 284, 52, 8, 24, 34, 54);
+ligame.text_center(160, 28, "LİTYX 20.0 TÜRKÇE", 2, 56, 189, 248);
+ligame.panel(20, 86, 280, 94, 18, 24, 38, 210, 56, 189, 248);
+ligame.bar(36, 104, 248, 16, 78, 100, 34, 197, 94, 30, 41, 59);
+ligame.circle(90, 150, 18, 244, 63, 94);
+ligame.triangle(155, 132, 135, 168, 175, 168, 250, 204, 21);
+ligame.line(205, 166, 275, 134, 168, 85, 247);
+ligame.text(38, 128, "ÇĞİIÖŞÜ çğıöşü → ★", 241, 245, 249);
+ligame.present();
+
+bool hit_rect = ligame.collide_rect(0, 0, 50, 50, 25, 25, 40, 40);
+bool hit_circle = ligame.collide_circle(10, 10, 15, 25, 10, 15);
+print("Genişlik x Yükseklik: " + to_str(ligame.width()) + "x" + to_str(ligame.height()));
+print("Kutu çarpışma: " + to_str(hit_rect) + " | Daire çarpışma: " + to_str(hit_circle));
+assert(ligame.width() == 320 && ligame.height() == 200, "canvas size mismatch");
+assert(hit_rect == true, "rect collision expected");
+assert(hit_circle == true, "circle collision expected");
+ligame.close();
+print("LIGAME HEADLESS OK");

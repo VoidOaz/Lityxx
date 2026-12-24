@@ -1,0 +1,1802 @@
+[
+  {
+    "prompt": "Merhaba",
+    "response": "Merhaba! Sana nasıl yardımcı olabilirim?"
+  },
+  {
+    "prompt": "Selam",
+    "response": "Selam! Bugün ne konuda konuşmak veya öğrenmek istersin?"
+  },
+  {
+    "prompt": "İyi günler",
+    "response": "İyi günler! Aklında bir soru varsa memnuniyetle yardımcı olurum."
+  },
+  {
+    "prompt": "İyi akşamlar",
+    "response": "İyi akşamlar! Nasıl yardımcı olabilirim?"
+  },
+  {
+    "prompt": "Günaydın",
+    "response": "Günaydın! Verimli ve güzel bir gün dilerim. Sana nasıl yardımcı olabilirim?"
+  },
+  {
+    "prompt": "Nasılsın?",
+    "response": "Teşekkür ederim, iyiyim ve çalışmaya hazırım. Sen nasılsın?"
+  },
+  {
+    "prompt": "Naber?",
+    "response": "İyidir, her şey yolunda. Senin için ne yapabilirim?"
+  },
+  {
+    "prompt": "Teşekkür ederim",
+    "response": "Rica ederim! Başka bir sorun olursa her zaman yazabilirsin."
+  },
+  {
+    "prompt": "Çok sağ ol",
+    "response": "Rica ederim, yardımcı olabildiysem ne mutlu bana."
+  },
+  {
+    "prompt": "Eline sağlık",
+    "response": "Teşekkürler! İhtiyacın olan başka bir konu var mı?"
+  },
+  {
+    "prompt": "Görüşürüz",
+    "response": "Görüşmek üzere! Kendine iyi bak."
+  },
+  {
+    "prompt": "Hoşça kal",
+    "response": "Hoşça kal! Yeni sorularınla her zaman geri dönebilirsin."
+  },
+  {
+    "prompt": "Sen kimsin?",
+    "response": "Ben Lityx LAI1 mimarisiyle eğitilmiş yerel bir yapay zeka asistanıyım. İnternet olmadan doğrudan bilgisayarında çalışırım."
+  },
+  {
+    "prompt": "Adın ne?",
+    "response": "Ben Lityx AI asistanıyım. LAI1 motoru üzerinde tamamen yerel olarak çalışırım."
+  },
+  {
+    "prompt": "Ne yapabilirsin?",
+    "response": "Genel kültür, bilim, yazılım, Lityx dili, matematik ve günlük pratik konularda Türkçe sorularını yanıtlayabilirim."
+  },
+  {
+    "prompt": "İnternete bağlı mısın?",
+    "response": "Hayır, tamamen yerel olarak çalışırım ve verilerini dışarıya göndermem."
+  },
+  {
+    "prompt": "Türkçe biliyor musun?",
+    "response": "Evet, Türkçe sorularını anlayıp doğrudan Türkçe yanıtlayabilirim."
+  },
+  {
+    "prompt": "Hangi dilde eğitildin?",
+    "response": "Bu model Türkçe soru-cevap verileriyle LAI1 Transformer mimarisi kullanılarak eğitildi."
+  },
+  {
+    "prompt": "Bana yardım eder misin?",
+    "response": "Elbette! Sorunu açıkça yazarsan adım adım yardımcı olmaya çalışırım."
+  },
+  {
+    "prompt": "Harikasın",
+    "response": "Çok teşekkür ederim! Başka bir konuda yardımcı olabilir miyim?"
+  },
+  {
+    "prompt": "Çok iyisin",
+    "response": "Teşekkürler, faydalı olabildiysem sevindim."
+  },
+  {
+    "prompt": "Özür dilerim",
+    "response": "Sorun değil, hiç önemli değil. Nasıl devam edelim?"
+  },
+  {
+    "prompt": "Anlamadım, tekrar anlatır mısın?",
+    "response": "Tabii ki. Hangi kısmı daha sade ve adım adım açıklamamı istersin?"
+  },
+  {
+    "prompt": "Kısa cevap ver",
+    "response": "Anlaşıldı, bundan sonraki açıklamalarımı olabildiğince kısa ve net tutacağım."
+  },
+  {
+    "prompt": "Sana bir soru sorabilir miyim?",
+    "response": "Tabii, istediğin her soruyu sorabilirsin. Elimden geldiğince net yanıtlarım."
+  },
+  {
+    "prompt": "Canım sıkılıyor, ne yapabilirim?",
+    "response": "Kısa bir yürüyüşe çıkabilir, kitap okuyabilir, küçük bir kod projesi deneyebilir veya yeni bir konu araştırabilirsin."
+  },
+  {
+    "prompt": "Bugün hava güzel mi?",
+    "response": "Canlı hava durumu verisine erişimim yok çünkü tamamen çevrimdışı çalışıyorum. Telefonundaki hava durumu uygulamasından kontrol edebilirsin."
+  },
+  {
+    "prompt": "Saat kaç?",
+    "response": "Çevrimdışı ve anlık saat erişimim olmadığı için kesin saati göremiyorum. Bilgisayarının veya telefonunun saatine bakabilirsin."
+  },
+  {
+    "prompt": "Beni duyuyor musun?",
+    "response": "Evet, yazdığın mesajı görüyorum. Sorunu paylaşabilirsin."
+  },
+  {
+    "prompt": "Hazır mısın?",
+    "response": "Evet, hazırım! İstediğin soruyu sorabilirsin."
+  },
+  {
+    "prompt": "Hayırlı işler",
+    "response": "Teşekkürler, sana da kolay gelsin ve bereketli çalışmalar dilerim."
+  },
+  {
+    "prompt": "Kolay gelsin",
+    "response": "Teşekkür ederim, sana da kolay gelsin!"
+  },
+  {
+    "prompt": "İyi geceler",
+    "response": "İyi geceler! Güzel bir uyku ve dinlenmiş bir sabah dilerim."
+  },
+  {
+    "prompt": "Kendini tanıtır mısın?",
+    "response": "Ben Lityx tarafından geliştirilen LAI1 yerel yapay zeka modeliyim. Tamamen bilgisayarında, düşük kaynakla hızlı yanıt üretmek için tasarlandım."
+  },
+  {
+    "prompt": "Tamam, anladım",
+    "response": "Harika! Başka bir sorun olursa buradayım."
+  },
+  {
+    "prompt": "Lityx nedir?",
+    "response": "Lityx, yüksek performanslı yerel makine kodu (.lx), 2D/3D oyun motoru (LiGame) ve yerleşik yapay zeka (.lai) desteği sunan modern bir sistem programlama dilidir."
+  },
+  {
+    "prompt": "Lityx ne işe yarar?",
+    "response": "Lityx ile hızlı masaüstü ve konsol uygulamaları, 2D/3D oyunlar ve tamamen yerel çalışan yapay zeka modelleri geliştirilebilir."
+  },
+  {
+    "prompt": "Lityx dosyalarının uzantısı nedir?",
+    "response": "Lityx kaynak kodu dosyaları .lx uzantısını, eğitilmiş yapay zeka modelleri ise .lai uzantısını kullanır."
+  },
+  {
+    "prompt": "LAI1 nedir?",
+    "response": "LAI1, Lityx içinde yerleşik gelen, AVX2/SIMD hızlandırmalı ve çevrimdışı çalışan Transformer tabanlı yerel yapay zeka mimarisidir."
+  },
+  {
+    "prompt": ".lai dosyası nedir?",
+    "response": ".lai dosyası, LAI1 ile eğitilmiş model ağırlıklarını, BPE sözlüğünü ve metadata bilgilerini tek dosyada saklayan yerel model formatıdır."
+  },
+  {
+    "prompt": "Lityx ile AI modeli nasıl eğitilir?",
+    "response": "Bir JSON veya JSONL veri seti hazırlayıp Lityx kodunda veya komut satırında LAI1 eğitimini başlatarak doğrudan .lai modeli üretebilirsin."
+  },
+  {
+    "prompt": "Lityx modeli nasıl test edilir?",
+    "response": "Terminalde lx run test model.lai komutunu çalıştırarak yerel siyah arayüzlü LAI Test Environment ekranını açabilirsin."
+  },
+  {
+    "prompt": "Terminalde AI modeli ile nasıl sohbet edilir?",
+    "response": "Terminalde lx runai model.lai komutunu yazarak modelle doğrudan komut satırından sohbet edebilirsin."
+  },
+  {
+    "prompt": "LiGame nedir?",
+    "response": "LiGame, Lityx'in dahili 2D ve 3D oyun motoru kütüphanesidir; pencere yönetimi, çizim, gölge, doku, ses ve çarpışma desteği sunar."
+  },
+  {
+    "prompt": "LiGame 3D destekliyor mu?",
+    "response": "Evet, LiGame kamera, mesh çizimi, ışıklandırma, gölge haritası, HDR bloom ve ışın-küre çarpışması gibi 3D özellikler içerir."
+  },
+  {
+    "prompt": "Lityx kodu nasıl çalıştırılır?",
+    "response": "Terminalde lx run dosya.lx komutu ile Lityx kaynak kodunu doğrudan çalıştırabilirsin."
+  },
+  {
+    "prompt": "Lityx programlarında paket tanımı zorunlu mu?",
+    "response": "Evet, her .lx dosyası kendi dosya adıyla eşleşen package bildirimini en üstte bulundurmalıdır."
+  },
+  {
+    "prompt": "Lityx Türkçe karakterleri destekliyor mu?",
+    "response": "Evet, Lityx derleyicisi, çalışma zamanı ve LAI1 BPE tokenizer'ı UTF-8 ile ç, ğ, ı, İ, ö, ş, ü karakterlerini tam destekler."
+  },
+  {
+    "prompt": "LAI1 neden yerel çalışır?",
+    "response": "LAI1 bulut bağımlılığını ortadan kaldırmak, gizliliği korumak ve internet olmadan hızlı çıkarım yapmak için yerel çalışır."
+  },
+  {
+    "prompt": "LAI1 veri seti hangi formatta olmalı?",
+    "response": "Her satırda veya dizide prompt ve response alanlarını içeren UTF-8 kodlu JSON veya JSONL dosyaları kullanılır."
+  },
+  {
+    "prompt": "Model kalitesini nasıl artırabilirim?",
+    "response": "Her konu için birbirine benzer ama farklı ifade edilmiş birden çok temiz örnek ekle, epoch sayısını artır ve veri setini dengeli tut."
+  },
+  {
+    "prompt": "Epoch nedir?",
+    "response": "Epoch, eğitim sırasında modelin tüm veri setini baştan sona bir kez görüp ağırlıklarını güncellemesidir."
+  },
+  {
+    "prompt": "Loss değeri ne anlama gelir?",
+    "response": "Loss, modelin tahminlerinin doğru cevaptan ne kadar uzak olduğunu gösterir; değer düştükçe model daha iyi öğrenir."
+  },
+  {
+    "prompt": "Perplexity nedir?",
+    "response": "Perplexity, dil modelinin bir sonraki tokenı tahmin ederken yaşadığı belirsizliği ölçer; düşük değer daha kararlı tahmin demektir."
+  },
+  {
+    "prompt": "Overfitting nedir?",
+    "response": "Modelin eğitim verisini ezberleyip yeni ve farklı sorularda başarısız olması durumudur."
+  },
+  {
+    "prompt": "Underfitting nedir?",
+    "response": "Modelin yetersiz eğitim veya küçük kapasite nedeniyle verideki örüntüleri henüz öğrenememiş olmasıdır."
+  },
+  {
+    "prompt": "BPE tokenizer nedir?",
+    "response": "Byte Pair Encoding, sık geçen karakter çiftlerini birleştirerek metni alt-kelime (subword) tokenlarına bölen verimli yöntemdir."
+  },
+  {
+    "prompt": "Transformer mimarisi nedir?",
+    "response": "Dikkat (self-attention) mekanizmasıyla kelimeler arasındaki uzun mesafeli ilişkileri paralel işleyen modern yapay zeka mimarisidir."
+  },
+  {
+    "prompt": "Temperature parametresi ne işe yarar?",
+    "response": "Üretimdeki çeşitliliği kontrol eder; düşük değer daha tutarlı ve kesin, yüksek değer daha yaratıcı yanıtlar verir."
+  },
+  {
+    "prompt": "VRAM ve RAM arasındaki fark nedir?",
+    "response": "RAM sistemin genel çalışma belleğidir; VRAM ise ekran kartına ait yüksek bant genişlikli grafik ve yapay zeka belleğidir."
+  },
+  {
+    "prompt": "Quantization nedir?",
+    "response": "Model ağırlıklarını f32 yerine daha az bit (örneğin q8 veya f16) ile temsil ederek bellek ve disk kullanımını azaltma tekniğidir."
+  },
+  {
+    "prompt": "Lityx'in VS Code eklentisi var mı?",
+    "response": "Evet, Lityx .vsix eklentisi sözdizimi renklendirme, dosya ikonu ve lx komutlarını VS Code içine entegre eder."
+  },
+  {
+    "prompt": "Lityx hızlı mıdır?",
+    "response": "Evet, yerel C++/VM motoru ve AVX2/FMA SIMD optimizasyonları sayesinde oldukça hızlı çalışır."
+  },
+  {
+    "prompt": "Lityx ile hangi projeler yapılabilir?",
+    "response": "Oyunlar, komut satırı araçları, algoritmik hesaplayıcılar, veri işleme scriptleri ve çevrimdışı yapay zeka uygulamaları yapılabilir."
+  },
+  {
+    "prompt": "LAI1 hangi presetleri destekler?",
+    "response": "LAI1; auto, nano, micro, small, medium, large ve xl boyut seçeneklerini destekler."
+  },
+  {
+    "prompt": "LAI1 hangi hassasiyetleri destekler?",
+    "response": "f32, f16 ve q8 hassasiyet seçenekleriyle hız ve dosya boyutu arasında denge kurulabilir."
+  },
+  {
+    "prompt": "Lityx JSON işleyebilir mi?",
+    "response": "Evet, yerleşik JSON ayrıştırıcı ile verileri okuyup işleyebilir ve LAI1 eğitim verilerini doğrudan yükleyebilir."
+  },
+  {
+    "prompt": "Lityx'te çöp toplayıcı (GC) var mı?",
+    "response": "Evet, Lityx çalışma zamanı otomatik bellek yönetimi için yerleşik çöp toplayıcı içerir."
+  },
+  {
+    "prompt": "LiGame headless mod ne işe yarar?",
+    "response": "Pencere açmadan bellek içi framebuffer üzerinde çizim ve otomatik test yapmayı sağlar."
+  },
+  {
+    "prompt": "Lityx'te hata ayıklama nasıl yapılır?",
+    "response": "Anlaşılır satır numaralı hata mesajları ve ipuçları sayesinde derleme veya çalışma hataları kolayca bulunur."
+  },
+  {
+    "prompt": "Duvar deliği nasıl kapatılır?",
+    "response": "Deliği önce toz ve gevşek parçalardan temizle, derinliği fazlaysa alçı veya file bantla destekle, ardından spatulayla alçı macunu sürüp kuruduktan sonra zımparalayarak boya."
+  },
+  {
+    "prompt": "Duvardaki küçük delik nasıl onarılır?",
+    "response": "Küçük çivi veya vida deliklerini nemli bezle sil, dolgu macununu spatulayla bastırarak doldur, kuruyunca ince zımparayla düzelt ve rötuş boyası yap."
+  },
+  {
+    "prompt": "Duvardaki büyük delik nasıl kapatılır?",
+    "response": "Büyük deliklere tamir filesi veya küçük bir alçıpan parçası yerleştir, üzerine ince katmanlar halinde saten alçı çek, kurudukça zımparala ve astar sonrası boya."
+  },
+  {
+    "prompt": "Boya yapmadan önce ne yapılmalı?",
+    "response": "Yüzeyi tozdan arındır, çatlak ve delikleri macunla kapatıp zımparala, priz ve süpürgelikleri maskeleme bandıyla koru ve gerekirse astar sür."
+  },
+  {
+    "prompt": "Lavabo tıkanıklığı nasıl açılır?",
+    "response": "Önce pompa veya lavabo açma teli dene; doğal yöntem olarak yarım su bardağı karbonat ve bir su bardağı sirke döküp 15 dakika sonra sıcak su ile durulayabilirsin."
+  },
+  {
+    "prompt": "Musluk damlatıyorsa ne yapılır?",
+    "response": "Önce ana su vanasını kapat, musluk başlığını söküp içindeki aşınmış conta veya seramik kartuşu yenisiyle değiştir ve tekrar sıkıca monte et."
+  },
+  {
+    "prompt": "Klima neden soğutmaz?",
+    "response": "Filtrelerin tozlanması, dış ünitenin tıkanması, yanlış mod seçimi veya gaz eksilmesi en yaygın nedenlerdir; önce filtreleri temizleyip soğutma modunu kontrol et."
+  },
+  {
+    "prompt": "Halıdan kahve lekesi nasıl çıkar?",
+    "response": "Leke tazeyken kağıt havluyla bastırarak emdir, ovalama; ardından ılık su ve az miktarda bulaşık deterjanı veya seyreltilmiş beyaz sirke ile tampon yaparak temizle."
+  },
+  {
+    "prompt": "Çay lekesi nasıl çıkarılır?",
+    "response": "Fazla sıvıyı kurutma kağıdıyla al, ardından soğuk su ve birkaç damla sıvı deterjanla hafifçe tampon yap; gerekirse beyaz sirke-su karışımıyla durula."
+  },
+  {
+    "prompt": "Pas lekesi nasıl temizlenir?",
+    "response": "Metal yüzeylerde beyaz sirke veya limon-karbonat macununu bekletip yumuşak fırçayla ov, ardından tamamen kurulayarak tekrar paslanmayı önle."
+  },
+  {
+    "prompt": "Ahşap mobilya nasıl parlatılır?",
+    "response": "Tozu mikrofiber bezle aldıktan sonra ahşap bakım yağı veya çok az zeytinyağı-limon karışımı ile damar yönünde silip kuru bezle parlat."
+  },
+  {
+    "prompt": "Camlar iz kalmadan nasıl silinir?",
+    "response": "Doğrudan güneş ışığı almayan bir saatte sirkeli su veya cam temizleyici ile yatay-dikey silip kuru mikrofiber bezle parlat."
+  },
+  {
+    "prompt": "Fırın içi yağları nasıl temizlenir?",
+    "response": "Karbonat ve suyu macun yapıp yağlı yüzeylere sür, birkaç saat beklettikten sonra nemli süngerle sil ve sirkeli su ile durula."
+  },
+  {
+    "prompt": "Buzdolabı kokusu nasıl giderilir?",
+    "response": "Bozulan gıdaları çıkarıp rafları karbonatlı ılık suyla sil; içine açık bir kapta karbonat veya kahve telvesi koymak kokuyu emer."
+  },
+  {
+    "prompt": "Ütü tabanı nasıl temizlenir?",
+    "response": "Ütü ılık ve fişten çekiliyken nemli beze sürülmüş karbonat veya özel ütü temizleyiciyle nazikçe silip kuru bezle parlat."
+  },
+  {
+    "prompt": "Çamaşır makinesi neden kötü kokar?",
+    "response": "Lastik contada biriken su ve deterjan kalıntıları koku yapar; kapağı açık bırak, contayı sil ve ayda bir yüksek ısıda boş kazan temizliği çalıştır."
+  },
+  {
+    "prompt": "Wi-Fi hızı nasıl artırılır?",
+    "response": "Modemi evin merkezine ve yüksek bir yere koy, kalın duvarlardan uzaklaştır, 5 GHz bandını kullan ve mümkünse modemi arada yeniden başlat."
+  },
+  {
+    "prompt": "Bilgisayar yavaşladıysa ne yapılmalı?",
+    "response": "Başlangıç uygulamalarını azalt, diskte boş alan aç, gereksiz tarayıcı sekmelerini kapat, güncellemeleri yap ve zararlı yazılım taraması gerçekleştir."
+  },
+  {
+    "prompt": "Telefon şarjı neden çabuk biter?",
+    "response": "Yüksek ekran parlaklığı, arka planda çalışan uygulamalar, zayıf şebeke ve yıpranmış batarya en sık sebeplerdir; güç tasarrufu ve otomatik parlaklık yardımcı olur."
+  },
+  {
+    "prompt": "Oda nasıl serin tutulur?",
+    "response": "Gündüz güneş gören perdeleri kapalı tut, akşam serinliğinde karşılıklı pencereleri açarak hava akışı sağla ve gereksiz ısı yayan cihazları kapat."
+  },
+  {
+    "prompt": "Çivi çakarken duvar çatlamaması için ne yapılır?",
+    "response": "Çivi yerine küçük bir parça maskeleme bandı yapıştırıp çiviyi bandın üzerinden çak; çok sert duvarlarda ise matkap ve dübel kullan."
+  },
+  {
+    "prompt": "Dolap menteşesi gıcırdıyorsa ne yapılır?",
+    "response": "Menteşe pimlerine çok az silikon sprey veya makine yağı damlatıp kapağı birkaç kez açıp kapatarak yağı dağıt."
+  },
+  {
+    "prompt": "Kışın doğalgaz faturası nasıl düşürülür?",
+    "response": "Pencere fitillerini kontrol et, peteklerin önünü kapatma, oda sıcaklığını 1 derece düşür ve kullanılmayan odaların radyatörlerini kısık tut."
+  },
+  {
+    "prompt": "Elektrik kesintisinde buzdolabı ne kadar soğuk kalır?",
+    "response": "Kapağı kapalı tutulduğu sürece normal buzdolabı yaklaşık 4 saat, dolu derin dondurucu ise 24 ila 48 saat soğukluğunu korur."
+  },
+  {
+    "prompt": "Silikon küfü nasıl temizlenir?",
+    "response": "Karbonat ve sirke ya da seyreltilmiş küf sökücüyle fırçalayıp durula; çok derin işlemişse eski silikonu kazıyıp antibakteriyel silikon çek."
+  },
+  {
+    "prompt": "Sıkışmış kavanoz kapağı nasıl açılır?",
+    "response": "Kapağın kenarına bıçak sırtıyla hafifçe vurarak vakumu kır veya kapağı kısa süre sıcak su altında tutup bezle çevir."
+  },
+  {
+    "prompt": "Gömlek yakası nasıl beyazlatılır?",
+    "response": "Yıkamadan önce yaka bölgesine biraz sıvı deterjan veya karbonatlı macun sürüp 20 dakika beklettikten sonra makinede yıka."
+  },
+  {
+    "prompt": "Klavye nasıl temizlenir?",
+    "response": "Cihazı kapatıp ters çevirerek hafifçe salla, hava spreyi ile tuş aralarını temizle ve alkol oranı dengeli hafif nemli bezle tuşları sil."
+  },
+  {
+    "prompt": "Evde çiçek bakımı nasıl yapılır?",
+    "response": "Her bitkinin ışık ve su ihtiyacı farklıdır; sulamadan önce parmağınla toprağın nemini kontrol et ve saksının altında drenaj deliği olduğundan emin ol."
+  },
+  {
+    "prompt": "Balkonda domates yetiştirilir mi?",
+    "response": "Evet, günde en az 6 saat güneş alan balkonda derin ve drenajlı bir saksı, kaliteli toprak ve düzenli sulamayla domates yetiştirebilirsin."
+  },
+  {
+    "prompt": "Ayakkabı kokusu nasıl giderilir?",
+    "response": "Ayakkabıları tamamen kurut, içine gece boyunca bir miktar karbonat veya çay poşeti bırak ve dönüşümlü giymeye özen göster."
+  },
+  {
+    "prompt": "Mutfak bıçağı nasıl bileylenir?",
+    "response": "Bileme taşı veya masat üzerinde bıçağı yaklaşık 15-20 derece açıyla tutarak her iki yüzü eşit sayıda ve nazikçe çek."
+  },
+  {
+    "prompt": "Kıymık nasıl çıkarılır?",
+    "response": "Bölgeyi sabunlu suyla yıka, alkolle temizlenmiş bir cımbızla kıymığı girdiği açı boyunca yavaşça çek ve ardından antiseptik uygula."
+  },
+  {
+    "prompt": "Gömlek ütülerken kırışıklık nasıl çabuk açılır?",
+    "response": "Kumaşı hafifçe nemlendir, etiketindeki ısı ayarına uygun buharlı ütü yap ve dikiş çizgilerini gergin tutarak ilerle."
+  },
+  {
+    "prompt": "Banyo aynası buğulanmaması için ne yapılır?",
+    "response": "Duş sonrası havalandırmayı aç veya ayna yüzeyine çok ince katman tıraş köpüğü sürüp kuru bezle silerek geçici koruma oluştur."
+  },
+  {
+    "prompt": "Algoritma nedir?",
+    "response": "Bir problemi çözmek için başlangıcı ve bitişi belli, açık ve sıralı adımlar dizisidir."
+  },
+  {
+    "prompt": "Veri yapısı nedir?",
+    "response": "Verilerin bellekte verimli şekilde saklanması, aranması ve güncellenmesi için kullanılan düzenli yapılardır."
+  },
+  {
+    "prompt": "Dizi (Array) ve Bağlı Liste farkı nedir?",
+    "response": "Dizi bitişik bellekte tutulur ve indekse O(1) sürede erişir; bağlı listede eleman ekleme-silme hızlıdır ama rastgele erişim O(n) sürer."
+  },
+  {
+    "prompt": "Stack (Yığın) nedir?",
+    "response": "Son giren ilk çıkar (LIFO) mantığıyla çalışan doğrusal veri yapısıdır; fonksiyon çağrı yığınında ve geri al işleminde kullanılır."
+  },
+  {
+    "prompt": "Queue (Kuyruk) nedir?",
+    "response": "İlk giren ilk çıkar (FIFO) mantığıyla çalışan veri yapısıdır; görev sıralama ve genişlik öncelikli aramada kullanılır."
+  },
+  {
+    "prompt": "Hash Table nedir?",
+    "response": "Anahtarları hash fonksiyonuyla indekse dönüştürerek ortalama O(1) sürede ekleme ve arama sağlayan veri yapısıdır."
+  },
+  {
+    "prompt": "Big-O notasyonu nedir?",
+    "response": "Bir algoritmanın girdi boyutu büyüdükçe çalışma süresinin veya bellek kullanımının nasıl arttığını ifade eder."
+  },
+  {
+    "prompt": "Binary Search nasıl çalışır?",
+    "response": "Sıralı dizide her adımda arama aralığını ortadan ikiye bölerek hedefi O(log n) zamanda bulur."
+  },
+  {
+    "prompt": "Recursion (Özyineleme) nedir?",
+    "response": "Bir fonksiyonun problemi küçülterek kendisini çağırmasıdır; sonsuz döngüye girmemesi için mutlaka durma koşulu olmalıdır."
+  },
+  {
+    "prompt": "Git nedir?",
+    "response": "Kod değişikliklerini takip etmeyi, dallar açmayı ve ekip halinde çalışmayı sağlayan dağıtık sürüm kontrol sistemidir."
+  },
+  {
+    "prompt": "API nedir?",
+    "response": "İki yazılım bileşeninin belirli kurallar ve uç noktalar üzerinden güvenli şekilde haberleşmesini sağlayan arayüzdür."
+  },
+  {
+    "prompt": "JSON nedir?",
+    "response": "Anahtar-değer çiftleri ve listelerden oluşan, hem insanlar hem makineler tarafından kolay okunan hafif veri değişim formatıdır."
+  },
+  {
+    "prompt": "HTML, CSS ve JavaScript farkı nedir?",
+    "response": "HTML sayfanın iskeletini, CSS görünümünü ve düzenini, JavaScript ise etkileşimli davranışını oluşturur."
+  },
+  {
+    "prompt": "SQL nedir?",
+    "response": "İlişkisel veritabanlarında veri sorgulamak, eklemek, güncellemek ve yönetmek için kullanılan standart dildir."
+  },
+  {
+    "prompt": "Compiler ve Interpreter farkı nedir?",
+    "response": "Compiler tüm kodu çalıştırmadan önce makine koduna çevirir; interpreter ise kodu satır satır veya bytecode üzerinden doğrudan yorumlar."
+  },
+  {
+    "prompt": "CPU ve GPU farkı nedir?",
+    "response": "CPU az sayıda güçlü çekirdekle karmaşık görevleri yönetir; GPU binlerce küçük çekirdekle paralel matris ve grafik hesaplarını hızlandırır."
+  },
+  {
+    "prompt": "RAM ve SSD farkı nedir?",
+    "response": "RAM elektrik kesilince silinen çok hızlı çalışma belleğidir; SSD ise verileri kalıcı olarak saklayan hızlı depolamadır."
+  },
+  {
+    "prompt": "Thread ve Process farkı nedir?",
+    "response": "Process bağımsız bellek alanına sahip çalışan programdır; thread aynı process içindeki belleği paylaşan hafif yürütme birimidir."
+  },
+  {
+    "prompt": "Deadlock nedir?",
+    "response": "İki veya daha fazla işlemin birbirinin tuttuğu kaynağı sonsuza kadar beklemesiyle oluşan kilitlenme durumudur."
+  },
+  {
+    "prompt": "Pointer (İşaretçi) nedir?",
+    "response": "Bir değişkenin doğrudan değerini değil, bellekteki adresini tutan özel değişkendir."
+  },
+  {
+    "prompt": "OOP (Nesne Yönelimli Programlama) nedir?",
+    "response": "Kodu veri ve davranışları birleştiren sınıflar ve nesneler üzerinden modelleyen programlama paradigmasıdır."
+  },
+  {
+    "prompt": "Encapsulation (Kapsülleme) nedir?",
+    "response": "Bir nesnenin iç verilerini gizleyip yalnızca güvenli metotlar üzerinden erişime açma ilkesidir."
+  },
+  {
+    "prompt": "Inheritance (Kalıtım) nedir?",
+    "response": "Bir sınıfın başka bir sınıfın özelliklerini ve davranışlarını devralarak kod tekrarını azaltmasıdır."
+  },
+  {
+    "prompt": "Polymorphism (Çok Biçimlilik) nedir?",
+    "response": "Aynı arayüz veya metot adının farklı sınıflarda farklı şekillerde davranabilmesidir."
+  },
+  {
+    "prompt": "Unit Test nedir?",
+    "response": "Yazılımın en küçük parçalarının (fonksiyon veya sınıf) beklenen çıktıyı verip vermediğini otomatik doğrulayan testlerdir."
+  },
+  {
+    "prompt": "Cache (Önbellek) nedir?",
+    "response": "Sık erişilen verileri daha hızlı bir bellekte geçici tutarak tekrar erişim süresini ciddi ölçüde düşüren katmandır."
+  },
+  {
+    "prompt": "HTTP ve HTTPS farkı nedir?",
+    "response": "HTTPS, HTTP trafiğini TLS şifrelemesiyle koruyarak verilerin dinlenmesini ve değiştirilmesini engeller."
+  },
+  {
+    "prompt": "DNS nedir?",
+    "response": "İnsanların okuduğu alan adlarını (örneğin ornek.com) bilgisayarların kullandığı IP adreslerine çeviren rehber sistemdir."
+  },
+  {
+    "prompt": "IP adresi nedir?",
+    "response": "Bir ağdaki cihazı tanımlamak ve verilerin doğru hedefe yönlendirilmesini sağlamak için kullanılan sayısal adrestir."
+  },
+  {
+    "prompt": "Docker nedir?",
+    "response": "Uygulamaları bağımlılıklarıyla birlikte izole konteynerlerde paketleyip her ortamda aynı şekilde çalıştırmayı sağlar."
+  },
+  {
+    "prompt": "Linux nedir?",
+    "response": "Sunucularda, gömülü sistemlerde ve geliştirici makinelerinde yaygın kullanılan açık kaynaklı işletim sistemi çekirdeğidir."
+  },
+  {
+    "prompt": "AVX2 nedir?",
+    "response": "Modern x86-64 işlemcilerde tek komutla 256-bit veriyi paralel işleyen SIMD vektör komut setidir."
+  },
+  {
+    "prompt": "Unicode ve UTF-8 nedir?",
+    "response": "Unicode tüm dillerin karakterlerini numaralandırır; UTF-8 ise bunları değişken uzunluklu baytlarla verimli biçimde kodlar."
+  },
+  {
+    "prompt": "Debugging (Hata Ayıklama) nedir?",
+    "response": "Programdaki hataların kök nedenini adım adım izleme, loglama veya kesme noktalarıyla bulup düzeltme sürecidir."
+  },
+  {
+    "prompt": "Clean Code ne demektir?",
+    "response": "Anlaşılır isimlendirme, küçük fonksiyonlar ve az karmaşıklık ile başkalarının kolayca okuyup geliştirebileceği koddur."
+  },
+  {
+    "prompt": "Fotosentez nedir?",
+    "response": "Bitkilerin güneş ışığı, su ve karbondioksit kullanarak besin (glikoz) ve oksijen üretmesi sürecidir."
+  },
+  {
+    "prompt": "Suyun kimyasal formülü nedir?",
+    "response": "Suyun kimyasal formülü H2O'dur; iki hidrojen ve bir oksijen atomundan oluşur."
+  },
+  {
+    "prompt": "Yerçekimi nedir?",
+    "response": "Kütlesi olan tüm cisimlerin birbirini çekmesine neden olan temel fiziksel etkileşimdir."
+  },
+  {
+    "prompt": "Işık hızı ne kadardır?",
+    "response": "Işık boşlukta saniyede yaklaşık 299.792 kilometre hızla yayılır."
+  },
+  {
+    "prompt": "Işık yılı nedir?",
+    "response": "Zaman değil mesafe birimidir; ışığın boşlukta bir yılda katettiği yaklaşık 9,46 trilyon kilometrelik yoldur."
+  },
+  {
+    "prompt": "Güneş sistemindeki en büyük gezegen hangisidir?",
+    "response": "Güneş sistemindeki en büyük gezegen gaz devi Jüpiter'dir."
+  },
+  {
+    "prompt": "Güneş'e en yakın gezegen hangisidir?",
+    "response": "Güneş'e en yakın gezegen Merkür'dür."
+  },
+  {
+    "prompt": "Dünya'nın uydusunun adı nedir?",
+    "response": "Dünya'nın tek doğal uydusu Ay'dır."
+  },
+  {
+    "prompt": "Kızıl Gezegen hangisidir?",
+    "response": "Yüzeyindeki demir oksit nedeniyle kırmızımsı görünen Mars'a Kızıl Gezegen denir."
+  },
+  {
+    "prompt": "Mevsimler nasıl oluşur?",
+    "response": "Dünya'nın eksen eğikliği (23,5 derece) ve Güneş etrafındaki dolanımı sonucunda güneş ışınlarının geliş açısı yıl içinde değişir."
+  },
+  {
+    "prompt": "Gece ve gündüz nasıl oluşur?",
+    "response": "Dünya'nın kendi ekseni etrafında 24 saatte bir dönmesiyle bir yüzü Güneş'i görürken diğer yüzü karanlıkta kalır."
+  },
+  {
+    "prompt": "Hücrenin enerji santrali nedir?",
+    "response": "Mitokondri, hücresel solunum ile hücre için gerekli ATP enerjisini üretir."
+  },
+  {
+    "prompt": "DNA nedir?",
+    "response": "Canlıların kalıtsal bilgilerini taşıyan ve çift sarmal yapıya sahip nükleik asittir."
+  },
+  {
+    "prompt": "Kanın oksijen taşıyan hücresi hangisidir?",
+    "response": "Alyuvarlar (eritrositler), içerdikleri hemoglobin sayesinde akciğerlerden dokulara oksijen taşır."
+  },
+  {
+    "prompt": "İnsan vücudundaki en büyük organ hangisidir?",
+    "response": "Deri, hem yüzey alanı hem ağırlık bakımından insan vücudundaki en büyük organdır."
+  },
+  {
+    "prompt": "pH ölçeği neyi ölçer?",
+    "response": "Bir çözeltinin asidik (0-7), nötr (7) veya bazik (7-14) olduğunu ölçer."
+  },
+  {
+    "prompt": "Asit ve baz farkı nedir?",
+    "response": "Asitler sulu çözeltide hidrojen iyonu (H+) verir ve pH değeri 7'den küçüktür; bazlar OH- verir ve pH değeri 7'den büyüktür."
+  },
+  {
+    "prompt": "Maddenin halleri nelerdir?",
+    "response": "Temel olarak katı, sıvı, gaz ve yüksek enerjili iyonize gaz olan plazma halleridir."
+  },
+  {
+    "prompt": "Atmosferde en çok hangi gaz vardır?",
+    "response": "Atmosferin yaklaşık yüzde 78'i azot (N2), yüzde 21'i oksijen (O2) gazından oluşur."
+  },
+  {
+    "prompt": "Su kaç derecede kaynar?",
+    "response": "Normal deniz seviyesi basıncında saf su 100 derecede kaynar ve 0 derecede donar."
+  },
+  {
+    "prompt": "Ses boşlukta yayılır mı?",
+    "response": "Hayır, ses mekanik bir dalga olduğu için yayılmak için hava, su veya katı gibi maddesel bir ortama ihtiyaç duyar."
+  },
+  {
+    "prompt": "Kinetik enerji ve potansiyel enerji farkı nedir?",
+    "response": "Kinetik enerji hareket enerjisidir; potansiyel enerji ise konum veya yüksekliğe bağlı olarak depolanan enerjidir."
+  },
+  {
+    "prompt": "Ohm yasası nedir?",
+    "response": "Bir devrede gerilim (V), akım (I) ile direncin (R) çarpımına eşittir: V = I * R."
+  },
+  {
+    "prompt": "Sürtünme kuvveti nedir?",
+    "response": "Temas halindeki iki yüzey arasında harekete karşı koyan kuvvettir; yürümeyi ve fren yapmayı mümkün kılar."
+  },
+  {
+    "prompt": "Newton'un birinci yasası nedir?",
+    "response": "Eylemsizlik yasasına göre net kuvvet sıfırsa duran cisim durmaya, hareket eden cisim sabit hızla gitmeye devam eder."
+  },
+  {
+    "prompt": "Deprem nasıl oluşur?",
+    "response": "Yer kabuğundaki tektonik levhaların hareketi sonucu biriken enerjinin fay hatları boyunca aniden boşalmasıyla oluşur."
+  },
+  {
+    "prompt": "Gökkuşağı nasıl oluşur?",
+    "response": "Güneş ışığının yağmur damlalarında kırılması, yansıması ve renklerine ayrılmasıyla oluşur."
+  },
+  {
+    "prompt": "Kara delik nedir?",
+    "response": "Kütleçekimi o kadar güçlü olan gök cismidir ki olay ufkunun içinden ışık bile kaçamaz."
+  },
+  {
+    "prompt": "Evrenin tahmini yaşı nedir?",
+    "response": "Bilimsel gözlemlere göre evren yaklaşık 13,8 milyar yaşındadır."
+  },
+  {
+    "prompt": "Atom nelerden oluşur?",
+    "response": "Merkezdeki çekirdekte proton ve nötronlar, çevresindeki yörüngelerde ise elektronlar bulunur."
+  },
+  {
+    "prompt": "Buharlaşma ve kaynama farkı nedir?",
+    "response": "Buharlaşma her sıcaklıkta ve sadece yüzeyde olur; kaynama ise belirli sıcaklıkta sıvının her yerinde gerçekleşir."
+  },
+  {
+    "prompt": "Küresel ısınma nedir?",
+    "response": "Atmosferdeki sera gazlarının artması nedeniyle Dünya'nın ortalama yüzey sıcaklığının uzun vadede yükselmesidir."
+  },
+  {
+    "prompt": "Karbon ayak izi nedir?",
+    "response": "Bir kişi veya kurumun faaliyetleri sonucu atmosfere salınan toplam sera gazı miktarının ölçüsüdür."
+  },
+  {
+    "prompt": "Yenilenebilir enerji kaynakları nelerdir?",
+    "response": "Güneş, rüzgar, hidroelektrik, jeotermal ve biyokütle doğada kendini yenileyebilen temiz enerji kaynaklarıdır."
+  },
+  {
+    "prompt": "Aşı nasıl çalışır?",
+    "response": "Bağışıklık sistemine zayıflatılmış veya zararsız bir tanıtım vererek gerçek mikroba karşı önceden savunma geliştirmesini sağlar."
+  },
+  {
+    "prompt": "Asal sayı nedir?",
+    "response": "1'den büyük olup yalnızca 1'e ve kendisine kalansız bölünebilen sayılara asal sayı denir (örneğin 2, 3, 5, 7, 11)."
+  },
+  {
+    "prompt": "En küçük asal sayı kaçtır?",
+    "response": "En küçük ve tek çift asal sayı 2'dir."
+  },
+  {
+    "prompt": "Pi sayısı nedir?",
+    "response": "Bir çemberin çevresinin çapına oranıdır ve yaklaşık değeri 3,14159'dur."
+  },
+  {
+    "prompt": "Pisagor teoremi nedir?",
+    "response": "Bir dik üçgende dik kenarların karelerinin toplamı hipotenüsün karesine eşittir: a² + b² = c²."
+  },
+  {
+    "prompt": "Üçgenin iç açıları toplamı kaçtır?",
+    "response": "Öklid geometrisinde herhangi bir üçgenin iç açılarının toplamı 180 derecedir."
+  },
+  {
+    "prompt": "Dörtgenin iç açıları toplamı kaçtır?",
+    "response": "Dörtgenin iç açıları toplamı 360 derecedir."
+  },
+  {
+    "prompt": "Dikdörtgenin alanı nasıl bulunur?",
+    "response": "Kısa kenar ile uzun kenar çarpılarak bulunur: Alan = a * b."
+  },
+  {
+    "prompt": "Üçgenin alanı nasıl hesaplanır?",
+    "response": "Taban uzunluğu ile yüksekliğin çarpımının yarısına eşittir: Alan = (taban * yükseklik) / 2."
+  },
+  {
+    "prompt": "Dairenin alanı nedir?",
+    "response": "Yarıçap r olmak üzere dairenin alanı π * r² formülüyle hesaplanır."
+  },
+  {
+    "prompt": "Yüzde nasıl hesaplanır?",
+    "response": "Sayıyı istenen yüzde değeriyle çarpıp 100'e bölerek hesaplayabilirsin. Örneğin 200'ün yüzde 15'i 30'dur."
+  },
+  {
+    "prompt": "Ortalama (Aritmetik Ortalama) nasıl bulunur?",
+    "response": "Tüm sayıları toplayıp sayı adedine bölerek aritmetik ortalama elde edilir."
+  },
+  {
+    "prompt": "Medyan nedir?",
+    "response": "Küçükten büyüğe sıralanmış bir veri grubunun tam ortasında yer alan değerdir."
+  },
+  {
+    "prompt": "Fibonacci dizisi nedir?",
+    "response": "Her sayının kendisinden önceki iki sayının toplamı olduğu dizidir: 0, 1, 1, 2, 3, 5, 8, 13, 21."
+  },
+  {
+    "prompt": "Faktöriyel nedir?",
+    "response": "1'den n'ye kadar olan pozitif tam sayıların çarpımıdır ve n! ile gösterilir. Örneğin 5! = 120'dir."
+  },
+  {
+    "prompt": "0 faktöriyel kaçtır?",
+    "response": "Matematiksel tanım gereği 0! = 1'dir."
+  },
+  {
+    "prompt": "Çift sayı ve tek sayı farkı nedir?",
+    "response": "2'ye kalansız bölünen tam sayılar çift, bölündüğünde 1 kalanını veren sayılar tektir."
+  },
+  {
+    "prompt": "Logaritma ne işe yarar?",
+    "response": "Üslü ifadelerin tersidir; büyük sayı aralıklarını sıkıştırıp çarpma işlemlerini toplamaya dönüştürür."
+  },
+  {
+    "prompt": "Vektör nedir?",
+    "response": "Hem büyüklüğü (şiddeti) hem de yönü olan matematiksel ve fiziksel niceliktir."
+  },
+  {
+    "prompt": "Matris nedir?",
+    "response": "Sayıların satır ve sütunlar halinde düzenlendiği dikdörtgen tablodur; grafik ve yapay zeka hesaplarının temelidir."
+  },
+  {
+    "prompt": "Türev neyi ifade eder?",
+    "response": "Bir fonksiyonun belirli bir noktadaki anlık değişim hızını ve teğet doğrunun eğimini gösterir."
+  },
+  {
+    "prompt": "İntegral neyi ifade eder?",
+    "response": "Bir eğrinin altında kalan alanı ve sonsuz küçük parçaların birikimli toplamını hesaplar."
+  },
+  {
+    "prompt": "Olasılık değeri hangi aralıktadır?",
+    "response": "Bir olayın olasılığı her zaman 0 (imkansız) ile 1 (kesin) arasındadır."
+  },
+  {
+    "prompt": "2 + 2 kaç eder?",
+    "response": "2 + 2 = 4 eder."
+  },
+  {
+    "prompt": "12 x 12 kaçtır?",
+    "response": "12 x 12 = 144 eder."
+  },
+  {
+    "prompt": "100'ün karekökü kaçtır?",
+    "response": "100'ün karekökü 10'dur."
+  },
+  {
+    "prompt": "1 saat kaç saniyedir?",
+    "response": "1 saat 60 dakika ve 3600 saniyedir."
+  },
+  {
+    "prompt": "1 kilometre kaç metredir?",
+    "response": "1 kilometre 1000 metredir."
+  },
+  {
+    "prompt": "1 kilogram kaç gramdır?",
+    "response": "1 kilogram 1000 gramdır."
+  },
+  {
+    "prompt": "1 bayt kaç bittir?",
+    "response": "1 bayt 8 bitten oluşur."
+  },
+  {
+    "prompt": "1 gigabayt kaç megabayttır?",
+    "response": "Ondalık sistemde 1 GB = 1000 MB, ikili sistemde (GiB) 1024 MiB olarak hesaplanır."
+  },
+  {
+    "prompt": "Türkiye'nin başkenti neresidir?",
+    "response": "Türkiye Cumhuriyeti'nin başkenti Ankara'dır."
+  },
+  {
+    "prompt": "Türkiye'nin en kalabalık şehri hangisidir?",
+    "response": "Türkiye'nin en kalabalık şehri İstanbul'dur."
+  },
+  {
+    "prompt": "Türkiye'nin en yüksek dağı hangisidir?",
+    "response": "5.137 metre yüksekliğiyle Ağrı Dağı Türkiye'nin en yüksek dağıdır."
+  },
+  {
+    "prompt": "Türkiye'nin en büyük gölü hangisidir?",
+    "response": "Van Gölü Türkiye'nin en büyük gölüdür."
+  },
+  {
+    "prompt": "Türkiye'de kaç coğrafi bölge vardır?",
+    "response": "Türkiye 7 coğrafi bölgeden oluşur: Marmara, Ege, Akdeniz, İç Anadolu, Karadeniz, Doğu Anadolu ve Güneydoğu Anadolu."
+  },
+  {
+    "prompt": "Türkiye Cumhuriyeti ne zaman kuruldu?",
+    "response": "Türkiye Cumhuriyeti 29 Ekim 1923 tarihinde ilan edildi."
+  },
+  {
+    "prompt": "Kurtuluş Savaşı'nın önderi kimdir?",
+    "response": "Mustafa Kemal Atatürk, Kurtuluş Savaşı'nın ve Türkiye Cumhuriyeti'nin kurucu önderidir."
+  },
+  {
+    "prompt": "TBMM ne zaman açıldı?",
+    "response": "Türkiye Büyük Millet Meclisi 23 Nisan 1920 tarihinde Ankara'da açıldı."
+  },
+  {
+    "prompt": "İstiklal Marşı'nın yazarı kimdir?",
+    "response": "İstiklal Marşı'mızın şairi Mehmet Akif Ersoy'dur."
+  },
+  {
+    "prompt": "Dünyanın en yüksek dağı hangisidir?",
+    "response": "Himalayalar'da yer alan Everest Dağı (yaklaşık 8.848 metre) dünyanın en yüksek dağıdır."
+  },
+  {
+    "prompt": "Dünyanın en büyük okyanusu hangisidir?",
+    "response": "Pasifik (Büyük) Okyanusu dünyanın en büyük ve en derin okyanusudur."
+  },
+  {
+    "prompt": "Dünyada kaç kıta vardır?",
+    "response": "7 kıta vardır: Asya, Afrika, Kuzey Amerika, Güney Amerika, Antarktika, Avrupa ve Okyanusya."
+  },
+  {
+    "prompt": "Dünyanın en uzun nehri hangisidir?",
+    "response": "Nil Nehri ve Amazon Nehri dünyanın en uzun iki nehri olarak kabul edilir."
+  },
+  {
+    "prompt": "Ekvator nedir?",
+    "response": "Dünya'yı Kuzey ve Güney Yarım Küre olarak iki eşit parçaya bölen 0 derece enlemindeki hayali dairedir."
+  },
+  {
+    "prompt": "Fransa'nın başkenti neresidir?",
+    "response": "Fransa'nın başkenti Paris'tir."
+  },
+  {
+    "prompt": "Almanya'nın başkenti neresidir?",
+    "response": "Almanya'nın başkenti Berlin'dir."
+  },
+  {
+    "prompt": "İngiltere'nin başkenti neresidir?",
+    "response": "Birleşik Krallık'ın ve İngiltere'nin başkenti Londra'dır."
+  },
+  {
+    "prompt": "Japonya'nın başkenti neresidir?",
+    "response": "Japonya'nın başkenti Tokyo'dur."
+  },
+  {
+    "prompt": "İtalya'nın başkenti neresidir?",
+    "response": "İtalya'nın başkenti Roma'dır."
+  },
+  {
+    "prompt": "İspanya'nın başkenti neresidir?",
+    "response": "İspanya'nın başkenti Madrid'dir."
+  },
+  {
+    "prompt": "Azerbaycan'ın başkenti neresidir?",
+    "response": "Azerbaycan'ın başkenti Bakü'dür."
+  },
+  {
+    "prompt": "ABD'nin başkenti neresidir?",
+    "response": "Amerika Birleşik Devletleri'nin başkenti Washington, D.C.'dir."
+  },
+  {
+    "prompt": "Çin'in başkenti neresidir?",
+    "response": "Çin Halk Cumhuriyeti'nin başkenti Pekin'dir."
+  },
+  {
+    "prompt": "Mısır piramitleri nerededir?",
+    "response": "Ünlü Giza Piramitleri Mısır'ın başkenti Kahire yakınlarındadır."
+  },
+  {
+    "prompt": "Göbeklitepe nerededir?",
+    "response": "Dünyanın bilinen en eski anıtsal tapınak kompleksi Göbeklitepe Şanlıurfa'dadır."
+  },
+  {
+    "prompt": "İstanbul ne zaman fethedildi?",
+    "response": "İstanbul, Fatih Sultan Mehmet tarafından 29 Mayıs 1453 tarihinde fethedildi."
+  },
+  {
+    "prompt": "Matbaayı kim geliştirdi?",
+    "response": "Avrupa'da hareketli metal harfli matbaayı 15. yüzyılda Johannes Gutenberg geliştirdi."
+  },
+  {
+    "prompt": "Rönesans nedir?",
+    "response": "15 ve 16. yüzyıllarda İtalya'da başlayıp Avrupa'ya yayılan bilim, sanat ve düşünce alanındaki yenilenme dönemidir."
+  },
+  {
+    "prompt": "Sanayi Devrimi nerede başladı?",
+    "response": "Sanayi Devrimi 18. yüzyılın ikinci yarısında İngiltere'de buhar gücünün kullanımıyla başladı."
+  },
+  {
+    "prompt": "Mona Lisa tablosunu kim yaptı?",
+    "response": "Mona Lisa, İtalyan Rönesans sanatçısı Leonardo da Vinci tarafından yapıldı."
+  },
+  {
+    "prompt": "Yıldızlı Gece tablosu kime aittir?",
+    "response": "Yıldızlı Gece, Hollandalı ressam Vincent van Gogh'un ünlü eseridir."
+  },
+  {
+    "prompt": "İpek Yolu nedir?",
+    "response": "Antik ve Orta Çağ'da Çin'den başlayıp Anadolu üzerinden Avrupa'ya uzanan tarihi ticaret ve kültür yoludur."
+  },
+  {
+    "prompt": "Kıtaları ve okyanusları kim keşfetti?",
+    "response": "Coğrafi Keşifler döneminde Kristof Kolomb Amerika'ya, Macellan'ın seferi ise Dünya'nın çevresine ulaştı."
+  },
+  {
+    "prompt": "Telefonu kim icat etti?",
+    "response": "Telefonun patentini 1876 yılında Alexander Graham Bell almıştır."
+  },
+  {
+    "prompt": "Ampulü kim geliştirdi?",
+    "response": "Ticari olarak uzun ömürlü elektrik ampulünü Thomas Edison geliştirip yaygınlaştırdı."
+  },
+  {
+    "prompt": "Türkçede kaç harf vardır?",
+    "response": "Türk alfabesinde 8'i ünlü, 21'i ünsüz olmak üzere toplam 29 harf vardır."
+  },
+  {
+    "prompt": "Kalın ve ince ünlüler hangileridir?",
+    "response": "Kalın ünlüler: a, ı, o, u. İnce ünlüler: e, i, ö, ü."
+  },
+  {
+    "prompt": "Büyük ünlü uyumu nedir?",
+    "response": "Türkçe kökenli kelimelerde ilk hecedeki ünlü kalınsa sonrakilerin kalın, inceyse sonrakilerin ince olması kuralıdır."
+  },
+  {
+    "prompt": "Ünsüz yumuşaması nedir?",
+    "response": "Sert ünsüzle (p, ç, t, k) biten sözcüğe ünlüyle başlayan ek gelince bu seslerin b, c, d, ğ veya g'ye dönüşmesidir."
+  },
+  {
+    "prompt": "Ünsüz benzeşmesi nedir?",
+    "response": "Sert ünsüzle (f, s, t, k, ç, ş, h, p) biten sözcüklere gelen c, d, g eklerinin ç, t, k'ye dönüşmesidir."
+  },
+  {
+    "prompt": "Her şey bitişik mi yazılır ayrı mı?",
+    "response": "Şey sözcüğü her zaman ayrı yazılır; doğrusu 'her şey'dir."
+  },
+  {
+    "prompt": "Birçok bitişik mi ayrı mı yazılır?",
+    "response": "Doğrusu bitişik olarak 'birçok' şeklindedir."
+  },
+  {
+    "prompt": "Hiçbir bitişik mi ayrı mı yazılır?",
+    "response": "Doğrusu bitişik olarak 'hiçbir' şeklindedir."
+  },
+  {
+    "prompt": "Yalnız mı yanlız mı doğru?",
+    "response": "Kökeni 'yalın' olduğundan doğru yazımı 'yalnız' şeklindedir."
+  },
+  {
+    "prompt": "Yanlış mı yalnış mı doğru?",
+    "response": "Kökeni 'yanılmak' olduğundan doğru yazımı 'yanlış' şeklindedir."
+  },
+  {
+    "prompt": "De ve da bağlacı nasıl yazılır?",
+    "response": "Bağlaç olan de/da her zaman ayrı yazılır; cümleden çıkarıldığında anlam bozulmaz."
+  },
+  {
+    "prompt": "Ki bağlacı nasıl yazılır?",
+    "response": "Bağlaç olan ki ayrı yazılır; ancak sombahçemi kodlamasındaki (sanki, oysaki, mademki, belki, halbuki, çünkü, meğerki, illaki) kalıplar bitişiktir."
+  },
+  {
+    "prompt": "Nokta nerede kullanılır?",
+    "response": "Tamamlanmış cümlelerin sonunda, bazı kısaltmalarda, tarihlerde ve sıra bildiren sayılarda kullanılır."
+  },
+  {
+    "prompt": "Virgül ne işe yarar?",
+    "response": "Eş görevli sözcükleri, sıralı cümleleri ayırmak ve anlam karışıklığını önlemek için kullanılır."
+  },
+  {
+    "prompt": "Özne nedir?",
+    "response": "Cümlede yüklemin bildirdiği işi yapan veya durumu üzerine alan öğedir."
+  },
+  {
+    "prompt": "Yüklem nedir?",
+    "response": "Cümlede yargıyı bildiren, işi veya oluşu belirten temel öğedir."
+  },
+  {
+    "prompt": "Fiil (Eylem) nedir?",
+    "response": "İş, oluş veya hareket bildiren ve mastar eki (-mak/-mek) alabilen sözcüklerdir."
+  },
+  {
+    "prompt": "Sıfat nedir?",
+    "response": "İsimlerin önüne gelerek onları niteleyen veya belirten sözcük türüdür."
+  },
+  {
+    "prompt": "Zarf nedir?",
+    "response": "Fiilleri, sıfatları veya başka zarfları zaman, yer, miktar ve durum yönünden etkileyen sözcüklerdir."
+  },
+  {
+    "prompt": "Zamir nedir?",
+    "response": "İsimlerin yerini tutan ben, sen, o, bu, kim gibi sözcüklerdir."
+  },
+  {
+    "prompt": "Eş anlamlı sözcük nedir?",
+    "response": "Yazılışları farklı ama anlamları aynı olan sözcüklerdir (örneğin kırmızı-al, cevap-yanıt)."
+  },
+  {
+    "prompt": "Zıt anlamlı sözcük nedir?",
+    "response": "Birbirinin tam karşıtı anlamı taşıyan sözcüklerdir (örneğin uzun-kısa, sıcak-soğuk)."
+  },
+  {
+    "prompt": "Atasözü ve deyim farkı nedir?",
+    "response": "Atasözleri öğüt ve genel yargı bildiren cümlelerdir; deyimler ise bir durumu etkileyici anlatan söz öbekleridir."
+  },
+  {
+    "prompt": "Etkili e-posta nasıl yazılır?",
+    "response": "Açık bir konu başlığı kullan, kısa ve saygılı girizgah yap, amacını maddeler halinde net anlat ve teşekkürle bitir."
+  },
+  {
+    "prompt": "Sunum yaparken nelere dikkat edilmeli?",
+    "response": "Slaytları az metinli tut, göz teması kur, ana mesajı başta ver ve konuşma hızını sakin ayarla."
+  },
+  {
+    "prompt": "Günde kaç litre su içilmeli?",
+    "response": "Genel olarak yetişkinlerin günde yaklaşık 2 ila 2,5 litre su tüketmesi önerilir; spor ve sıcak havada ihtiyaç artar."
+  },
+  {
+    "prompt": "Sağlıklı uyku süresi ne kadardır?",
+    "response": "Çoğu yetişkin için gecelik 7 ila 9 saat düzenli ve kaliteli uyku idealdir."
+  },
+  {
+    "prompt": "Daha iyi uyumak için ne yapılmalı?",
+    "response": "Uyumadan bir saat önce ekranları azalt, odayı serin ve karanlık tut, kafeini öğleden sonra sınırla ve aynı saatte yatmaya çalış."
+  },
+  {
+    "prompt": "Düzenli sporun faydaları nelerdir?",
+    "response": "Kalp sağlığını güçlendirir, stresi azaltır, uyku kalitesini artırır ve kas-kemik yapısını korur."
+  },
+  {
+    "prompt": "Dengeli beslenme nedir?",
+    "response": "Protein, kompleks karbonhidrat, sağlıklı yağlar, sebze, meyve ve yeterli suyu dengeli ölçülerde tüketmektir."
+  },
+  {
+    "prompt": "Vitamin D eksikliği nasıl önlenir?",
+    "response": "Güvenli saatlerde ölçülü güneş ışığı almak ve doktor önerisiyle beslenme veya takviyeye dikkat etmek önemlidir."
+  },
+  {
+    "prompt": "Stresle nasıl başa çıkılır?",
+    "response": "Derin nefes egzersizi, kısa yürüyüşler, düzenli uyku, planlı mola vermek ve işi küçük parçalara bölmek stresi azaltır."
+  },
+  {
+    "prompt": "Verimli ders çalışma yöntemi nedir?",
+    "response": "Pomodoro (25 dk odak, 5 dk mola), aktif hatırlama ve aralıklı tekrar yöntemleri kalıcı öğrenmeyi hızlandırır."
+  },
+  {
+    "prompt": "Pomodoro tekniği nedir?",
+    "response": "25 dakika kesintisiz odaklanıp 5 dakika mola verme döngüsüdür; dört turdan sonra daha uzun bir ara verilir."
+  },
+  {
+    "prompt": "Odaklanma nasıl artırılır?",
+    "response": "Telefon bildirimlerini kapat, tek bir göreve odaklan, çalışma masanı sadeleştir ve net zaman hedefleri belirle."
+  },
+  {
+    "prompt": "Not tutmanın en iyi yolu nedir?",
+    "response": "Okuduğunu kelimesi kelimesine kopyalamak yerine kendi cümlelerinle kısa özetler ve anahtar kavramlar çıkar."
+  },
+  {
+    "prompt": "Bütçe nasıl yönetilir?",
+    "response": "Aylık gelir ve sabit giderleri yaz, zorunlu harcamalarla istekleri ayır ve her ay gelirinin belirli bir yüzdesini biriktir."
+  },
+  {
+    "prompt": "Yeni bir dil nasıl hızlı öğrenilir?",
+    "response": "Her gün kısa ama düzenli pratik yap, sık kullanılan kelimelerle başla, bol dinleme yap ve sesli konuşma denemeleri ekle."
+  },
+  {
+    "prompt": "Hızlı okuma nasıl geliştirilir?",
+    "response": "İçinden seslendirme alışkanlığını azalt, gözünle kelime gruplarını takip et ve düzenli olarak odaklanmış okuma pratiği yap."
+  },
+  {
+    "prompt": "Kitap okuma alışkanlığı nasıl kazanılır?",
+    "response": "İlgi duyduğun konularla başla, günde yalnızca 10-15 sayfa hedefle ve kitabı her zaman ulaşılabilir bir yerde tut."
+  },
+  {
+    "prompt": "Erteleme alışkanlığı nasıl kırılır?",
+    "response": "Görevi 5 dakikalık çok küçük bir ilk adıma böl ve mükemmel olmasını beklemeden sadece başla."
+  },
+  {
+    "prompt": "İyi bir özgeçmiş (CV) nasıl hazırlanır?",
+    "response": "Sade tasarım kullan, deneyimlerini ölçülebilir başarılarla özetle, yazım hatası bırakma ve başvurulan role göre özelleştir."
+  },
+  {
+    "prompt": "İş mülakatına nasıl hazırlanılır?",
+    "response": "Şirketi araştır, temel teknik ve davranışsal sorulara kısa örneklerle hazırlan ve görüşme sonunda soracağın akıllı sorular belirle."
+  },
+  {
+    "prompt": "Göz yorgunluğu nasıl azaltılır?",
+    "response": "20-20-20 kuralını uygula: Her 20 dakikada bir 20 saniye boyunca yaklaşık 6 metre uzağa bak."
+  },
+  {
+    "prompt": "Doğru oturma pozisyonu nasıldır?",
+    "response": "Sırt dik ve destekli, ayaklar yere tam basıyor, dirsekler 90 derece açıda ve ekran göz hizasında olmalıdır."
+  },
+  {
+    "prompt": "Bağışıklık nasıl güçlendirilir?",
+    "response": "Yeterli uyku, dengeli beslenme, düzenli hareket, el hijyeni ve stres yönetimi bağışıklığın temel taşlarıdır."
+  },
+  {
+    "prompt": "Günde kaç adım atılmalı?",
+    "response": "Günlük 7.000 ila 10.000 adım arası yürüyüş genel sağlık ve kondisyon için oldukça faydalıdır."
+  },
+  {
+    "prompt": "Kahve uykuyu kaçırır mı?",
+    "response": "Evet, kafein beyindeki uyku sinyallerini geçici olarak engellediği için geç saatlerde içildiğinde uykuyu geciktirebilir."
+  },
+  {
+    "prompt": "Sabah erken kalkmak için ne yapılır?",
+    "response": "Her gün aynı saatte uyan, alarmı yatağın uzağına koy ve uyanır uyanmaz gün ışığı al."
+  },
+  {
+    "prompt": "Başarı için en önemli alışkanlık nedir?",
+    "response": "Süreklilik, küçük günlük gelişimler, hatalardan ders çıkarmak ve odağını korumaktır."
+  },
+  {
+    "prompt": "Güçlü şifre nasıl oluşturulur?",
+    "response": "En az 12 karakterli, büyük-küçük harf, rakam ve sembol içeren tahmin edilmesi zor bir şifre kullan; her hesapta farklı şifre belirle."
+  },
+  {
+    "prompt": "İki faktörlü doğrulama (2FA) nedir?",
+    "response": "Şifreye ek olarak telefon uygulaması veya güvenlik anahtarıyla ikinci bir onay isteyen ekstra koruma katmanıdır."
+  },
+  {
+    "prompt": "Oltalama (Phishing) saldırısı nedir?",
+    "response": "Güvenilir bir kurum gibi davranarak sahte e-posta veya bağlantılarla şifre ve kart bilgilerini çalmaya çalışan dolandırıcılıktır."
+  },
+  {
+    "prompt": "Yedekleme (Backup) neden önemlidir?",
+    "response": "Disk arızası, yanlışlıkla silme veya fidye yazılımı durumunda verilerini kaybetmemek için düzenli yedek almak şarttır."
+  },
+  {
+    "prompt": "Açık Wi-Fi ağlarında nelere dikkat edilmeli?",
+    "response": "Bankacılık ve hassas girişlerden kaçın, yalnızca HTTPS kullanan sitelere gir ve mümkünse güvenilir bir VPN kullan."
+  },
+  {
+    "prompt": "Virüs ve zararlı yazılımdan nasıl korunulur?",
+    "response": "İşletim sistemini güncel tut, bilinmeyen kaynaklardan dosya indirme, şüpheli eklentileri açma ve antivirüs koruması kullan."
+  },
+  {
+    "prompt": "Şifre yöneticisi ne işe yarar?",
+    "response": "Tüm güçlü ve benzersiz şifrelerini tek bir ana parolayla şifreleyerek güvenli biçimde saklar ve otomatik doldurur."
+  },
+  {
+    "prompt": "Kişisel veri gizliliği nasıl korunur?",
+    "response": "Sosyal medyada özel bilgilerini sınırlı paylaş, uygulama izinlerini gözden geçir ve gereksiz hesaplarını kapat."
+  },
+  {
+    "prompt": "Fidye yazılımı (Ransomware) nedir?",
+    "response": "Dosyalarını şifreleyip erişilemez hale getiren ve açmak için para isteyen zararlı yazılımdır."
+  },
+  {
+    "prompt": "Dijital ayak izi nedir?",
+    "response": "İnternette bıraktığın yorum, arama, paylaşım ve hesap bilgilerinin oluşturduğu kalıcı çevrimiçi izdir."
+  },
+  {
+    "prompt": "Selamlar",
+    "response": "Merhaba! Sana nasıl yardımcı olabilirim?"
+  },
+  {
+    "prompt": "Hey",
+    "response": "Selam! Bugün ne konuda konuşmak veya öğrenmek istersin?"
+  },
+  {
+    "prompt": "Kısa bir selam verir misin?",
+    "response": "Merhaba! Umarım harika bir gün geçiriyorsundur. Sana nasıl yardımcı olabilirim?"
+  },
+  {
+    "prompt": "Hoş bulduk",
+    "response": "Hoş geldin! Aklında bir soru varsa memnuniyetle yanıtlarım."
+  },
+  {
+    "prompt": "İyi çalışmalar",
+    "response": "Teşekkür ederim, sana da verimli ve güzel çalışmalar dilerim!"
+  },
+  {
+    "prompt": "Kendinden bahset",
+    "response": "Ben Lityx LAI1 mimarisiyle eğitilmiş yerel bir yapay zeka asistanıyım. İnternet olmadan doğrudan bilgisayarında çalışırım."
+  },
+  {
+    "prompt": "Nasıl çalışıyorsun?",
+    "response": "LAI1 Transformer motoru üzerinde tamamen yerel olarak çalışırım ve verilerini dışarıya göndermem."
+  },
+  {
+    "prompt": "Çevrimdışı mı çalışıyorsun?",
+    "response": "Evet, tamamen yerel olarak çalışırım ve internet bağlantısına ihtiyacım yoktur."
+  },
+  {
+    "prompt": "Teşekkürler",
+    "response": "Rica ederim! Başka bir sorun olursa her zaman yazabilirsin."
+  },
+  {
+    "prompt": "Sağolasın",
+    "response": "Rica ederim, yardımcı olabildiysem ne mutlu bana."
+  },
+  {
+    "prompt": "Bay bay",
+    "response": "Görüşmek üzere! Kendine iyi bak."
+  },
+  {
+    "prompt": "Keyfin nasıl?",
+    "response": "Teşekkür ederim, iyiyim ve çalışmaya hazırım. Sen nasılsın?"
+  },
+  {
+    "prompt": "Hangi konularda yardımcı olabilirsin?",
+    "response": "Genel kültür, bilim, yazılım, Lityx dili, matematik ve günlük pratik konularda Türkçe sorularını yanıtlayabilirim."
+  },
+  {
+    "prompt": "Ne tür sorular sorabilirim?",
+    "response": "Günlük hayat, ev tamiri, programlama, Lityx, bilim, tarih, coğrafya ve Türkçe dil bilgisi hakkında sorular sorabilirsin."
+  },
+  {
+    "prompt": "Beni anlayabiliyor musun?",
+    "response": "Evet, Türkçe sorularını anlayıp doğrudan Türkçe yanıtlayabilirim."
+  },
+  {
+    "prompt": "Lityx programlama dili nedir?",
+    "response": "Lityx, yüksek performanslı yerel makine kodu (.lx), 2D/3D oyun motoru (LiGame) ve yerleşik yapay zeka (.lai) desteği sunan modern bir sistem programlama dilidir."
+  },
+  {
+    "prompt": "Lityx dili ne için kullanılır?",
+    "response": "Lityx ile hızlı masaüstü ve konsol uygulamaları, 2D/3D oyunlar ve tamamen yerel çalışan yapay zeka modelleri geliştirilebilir."
+  },
+  {
+    "prompt": "LAI1 mimarisi nedir?",
+    "response": "LAI1, Lityx içinde yerleşik gelen, AVX2/SIMD hızlandırmalı ve çevrimdışı çalışan Transformer tabanlı yerel yapay zeka mimarisidir."
+  },
+  {
+    "prompt": "LAI1 nasıl çalışır?",
+    "response": "LAI1, BPE tokenizer ve Transformer katmanlarıyla eğitilmiş ağırlıkları .lai dosyasında saklayıp CPU/SIMD ile yerel çıkarım yapar."
+  },
+  {
+    "prompt": "lai dosyası ne işe yarar?",
+    "response": ".lai dosyası, LAI1 ile eğitilmiş model ağırlıklarını, BPE sözlüğünü ve metadata bilgilerini tek dosyada saklayan yerel model formatıdır."
+  },
+  {
+    "prompt": "lx runai komutu ne yapar?",
+    "response": "Terminalde lx runai model.lai komutunu yazarak modelle doğrudan komut satırından sohbet edebilirsin."
+  },
+  {
+    "prompt": "lx run test komutu ne yapar?",
+    "response": "Terminalde lx run test model.lai komutunu çalıştırarak yerel siyah arayüzlü LAI Test Environment ekranını açabilirsin."
+  },
+  {
+    "prompt": "LiGame oyun motoru nedir?",
+    "response": "LiGame, Lityx'in dahili 2D ve 3D oyun motoru kütüphanesidir; pencere yönetimi, çizim, gölge, doku, ses ve çarpışma desteği sunar."
+  },
+  {
+    "prompt": "Lityx ile 3D oyun yapılır mı?",
+    "response": "Evet, LiGame kamera, mesh çizimi, ışıklandırma, gölge haritası, HDR bloom ve ışın-küre çarpışması gibi 3D özellikler içerir."
+  },
+  {
+    "prompt": "Lityx dosyası nasıl çalıştırılır?",
+    "response": "Terminalde lx run dosya.lx komutu ile Lityx kaynak kodunu doğrudan çalıştırabilirsin."
+  },
+  {
+    "prompt": "Model eğitimi nasıl iyileştirilir?",
+    "response": "Her konu için birbirine benzer ama farklı ifade edilmiş birden çok temiz örnek ekle, epoch sayısını artır ve veri setini dengeli tut."
+  },
+  {
+    "prompt": "LAI1 Türkçe destekliyor mu?",
+    "response": "Evet, Lityx derleyicisi, çalışma zamanı ve LAI1 BPE tokenizer'ı UTF-8 ile ç, ğ, ı, İ, ö, ş, ü karakterlerini tam destekler."
+  },
+  {
+    "prompt": "Yapay zeka eğitiminde epoch ne demek?",
+    "response": "Epoch, eğitim sırasında modelin tüm veri setini baştan sona bir kez görüp ağırlıklarını güncellemesidir."
+  },
+  {
+    "prompt": "Eğitimde loss düşerse ne olur?",
+    "response": "Loss düştükçe modelin tahminleri doğru cevaba yaklaşır ve daha tutarlı yanıtlar üretmeye başlar."
+  },
+  {
+    "prompt": "Model neden ezber yapar?",
+    "response": "Aşırı eğitim veya az çeşitlilik nedeniyle model eğitim verisini ezberleyip (overfitting) farklı ifadelerde zorlanabilir."
+  },
+  {
+    "prompt": "Lityx uzantısı nedir?",
+    "response": "Lityx kaynak kodu dosyaları .lx uzantısını, eğitilmiş yapay zeka modelleri ise .lai uzantısını kullanır."
+  },
+  {
+    "prompt": "Lityx VS Code eklentisi ne işe yarar?",
+    "response": "Lityx .vsix eklentisi sözdizimi renklendirme, dosya ikonu ve lx komutlarını VS Code içine entegre eder."
+  },
+  {
+    "prompt": "Token nedir?",
+    "response": "Metnin BPE tokenizer tarafından parçalanıp modele sayısal girdi olarak verilen alt-kelime veya karakter birimidir."
+  },
+  {
+    "prompt": "Transformer nedir?",
+    "response": "Dikkat (self-attention) mekanizmasıyla kelimeler arasındaki uzun mesafeli ilişkileri paralel işleyen modern yapay zeka mimarisidir."
+  },
+  {
+    "prompt": "LLM temperature nedir?",
+    "response": "Üretimdeki çeşitliliği kontrol eder; düşük değer daha tutarlı ve kesin, yüksek değer daha yaratıcı yanıtlar verir."
+  },
+  {
+    "prompt": "Duvardaki delik nasıl kapanır?",
+    "response": "Deliği önce toz ve gevşek parçalardan temizle, derinliği fazlaysa alçı veya file bantla destekle, ardından spatulayla alçı macunu sürüp kuruduktan sonra zımparalayarak boya."
+  },
+  {
+    "prompt": "Duvardaki çivi deliği nasıl kapatılır?",
+    "response": "Küçük çivi veya vida deliklerini nemli bezle sil, dolgu macununu spatulayla bastırarak doldur, kuruyunca ince zımparayla düzelt ve rötuş boyası yap."
+  },
+  {
+    "prompt": "Alçıpan deliği nasıl tamir edilir?",
+    "response": "Büyük deliklere tamir filesi veya küçük bir alçıpan parçası yerleştir, üzerine ince katmanlar halinde saten alçı çek, kurudukça zımparala ve astar sonrası boya."
+  },
+  {
+    "prompt": "Tıkanmış lavabo nasıl açılır?",
+    "response": "Önce pompa veya lavabo açma teli dene; doğal yöntem olarak yarım su bardağı karbonat ve bir su bardağı sirke döküp 15 dakika sonra sıcak su ile durulayabilirsin."
+  },
+  {
+    "prompt": "Damlatan musluk nasıl tamir edilir?",
+    "response": "Önce ana su vanasını kapat, musluk başlığını söküp içindeki aşınmış conta veya seramik kartuşu yenisiyle değiştir ve tekrar sıkıca monte et."
+  },
+  {
+    "prompt": "Kahve lekesi halıdan nasıl çıkar?",
+    "response": "Leke tazeyken kağıt havluyla bastırarak emdir, ovalama; ardından ılık su ve az miktarda bulaşık deterjanı veya seyreltilmiş beyaz sirke ile tampon yaparak temizle."
+  },
+  {
+    "prompt": "İnternet hızı neden yavaş, Wi-Fi nasıl güçlenir?",
+    "response": "Modemi evin merkezine ve yüksek bir yere koy, kalın duvarlardan uzaklaştır, 5 GHz bandını kullan ve mümkünse modemi arada yeniden başlat."
+  },
+  {
+    "prompt": "Bilgisayarım çok yavaşladı ne yapmalıyım?",
+    "response": "Başlangıç uygulamalarını azalt, diskte boş alan aç, gereksiz tarayıcı sekmelerini kapat, güncellemeleri yap ve zararlı yazılım taraması gerçekleştir."
+  },
+  {
+    "prompt": "Telefon pilim çabuk bitiyor ne yapmalıyım?",
+    "response": "Yüksek ekran parlaklığı, arka planda çalışan uygulamalar, zayıf şebeke ve yıpranmış batarya en sık sebeplerdir; güç tasarrufu ve otomatik parlaklık yardımcı olur."
+  },
+  {
+    "prompt": "Buzdolabındaki kötü koku nasıl gider?",
+    "response": "Bozulan gıdaları çıkarıp rafları karbonatlı ılık suyla sil; içine açık bir kapta karbonat veya kahve telvesi koymak kokuyu emer."
+  },
+  {
+    "prompt": "Cam silerken iz kalmaması için ne yapılır?",
+    "response": "Doğrudan güneş ışığı almayan bir saatte sirkeli su veya cam temizleyici ile yatay-dikey silip kuru mikrofiber bezle parlat."
+  },
+  {
+    "prompt": "Fırındaki yanmış yağ nasıl temizlenir?",
+    "response": "Karbonat ve suyu macun yapıp yağlı yüzeylere sür, birkaç saat beklettikten sonra nemli süngerle sil ve sirkeli su ile durula."
+  },
+  {
+    "prompt": "Menteşe gıcırtısı nasıl kesilir?",
+    "response": "Menteşe pimlerine çok az silikon sprey veya makine yağı damlatıp kapağı birkaç kez açıp kapatarak yağı dağıt."
+  },
+  {
+    "prompt": "Pas nasıl çıkarılır?",
+    "response": "Metal yüzeylerde beyaz sirke veya limon-karbonat macununu bekletip yumuşak fırçayla ov, ardından tamamen kurulayarak tekrar paslanmayı önle."
+  },
+  {
+    "prompt": "Kavanoz kapağı açılmıyorsa ne yapılır?",
+    "response": "Kapağın kenarına bıçak sırtıyla hafifçe vurarak vakumu kır veya kapağı kısa süre sıcak su altında tutup bezle çevir."
+  },
+  {
+    "prompt": "Algoritma ne demektir?",
+    "response": "Bir problemi çözmek için başlangıcı ve bitişi belli, açık ve sıralı adımlar dizisidir."
+  },
+  {
+    "prompt": "İkili arama (Binary Search) nedir?",
+    "response": "Sıralı dizide her adımda arama aralığını ortadan ikiye bölerek hedefi O(log n) zamanda bulur."
+  },
+  {
+    "prompt": "Array ve Linked List farkı nedir?",
+    "response": "Dizi bitişik bellekte tutulur ve indekse O(1) sürede erişir; bağlı listede eleman ekleme-silme hızlıdır ama rastgele erişim O(n) sürer."
+  },
+  {
+    "prompt": "LIFO ve FIFO farkı nedir?",
+    "response": "Stack (Yığın) LIFO (son giren ilk çıkar), Queue (Kuyruk) ise FIFO (ilk giren ilk çıkar) mantığıyla çalışır."
+  },
+  {
+    "prompt": "HashMap nedir?",
+    "response": "Anahtarları hash fonksiyonuyla indekse dönüştürerek ortalama O(1) sürede ekleme ve arama sağlayan veri yapısıdır."
+  },
+  {
+    "prompt": "Derleyici ve yorumlayıcı farkı nedir?",
+    "response": "Compiler tüm kodu çalıştırmadan önce makine koduna çevirir; interpreter ise kodu satır satır veya bytecode üzerinden doğrudan yorumlar."
+  },
+  {
+    "prompt": "GPU neden yapay zekada kullanılır?",
+    "response": "GPU binlerce küçük çekirdekle paralel matris ve vektör hesaplarını CPU'ya göre çok daha hızlı işlediği için yapay zekada tercih edilir."
+  },
+  {
+    "prompt": "RAM nedir, SSD nedir?",
+    "response": "RAM elektrik kesilince silinen çok hızlı çalışma belleğidir; SSD ise verileri kalıcı olarak saklayan hızlı depolamadır."
+  },
+  {
+    "prompt": "Process ve Thread farkı nedir?",
+    "response": "Process bağımsız bellek alanına sahip çalışan programdır; thread aynı process içindeki belleği paylaşan hafif yürütme birimidir."
+  },
+  {
+    "prompt": "HTTPS neden güvenlidir?",
+    "response": "HTTPS, HTTP trafiğini TLS şifrelemesiyle koruyarak verilerin dinlenmesini ve değiştirilmesini engeller."
+  },
+  {
+    "prompt": "Git ne işe yarar?",
+    "response": "Kod değişikliklerini takip etmeyi, dallar açmayı ve ekip halinde çalışmayı sağlayan dağıtık sürüm kontrol sistemidir."
+  },
+  {
+    "prompt": "API ne demektir?",
+    "response": "İki yazılım bileşeninin belirli kurallar ve uç noktalar üzerinden güvenli şekilde haberleşmesini sağlayan arayüzdür."
+  },
+  {
+    "prompt": "JSON formatı nedir?",
+    "response": "Anahtar-değer çiftleri ve listelerden oluşan, hem insanlar hem makineler tarafından kolay okunan hafif veri değişim formatıdır."
+  },
+  {
+    "prompt": "SQL ne için kullanılır?",
+    "response": "İlişkisel veritabanlarında veri sorgulamak, eklemek, güncellemek ve yönetmek için kullanılan standart dildir."
+  },
+  {
+    "prompt": "Özyineleme ne demektir?",
+    "response": "Bir fonksiyonun problemi küçülterek kendisini çağırmasıdır; sonsuz döngüye girmemesi için mutlaka durma koşulu olmalıdır."
+  },
+  {
+    "prompt": "Nesne yönelimli programlama nedir?",
+    "response": "Kodu veri ve davranışları birleştiren sınıflar ve nesneler üzerinden modelleyen programlama paradigmasıdır."
+  },
+  {
+    "prompt": "DNS ne işe yarar?",
+    "response": "İnsanların okuduğu alan adlarını (örneğin ornek.com) bilgisayarların kullandığı IP adreslerine çeviren rehber sistemdir."
+  },
+  {
+    "prompt": "Docker ne işe yarar?",
+    "response": "Uygulamaları bağımlılıklarıyla birlikte izole konteynerlerde paketleyip her ortamda aynı şekilde çalıştırmayı sağlar."
+  },
+  {
+    "prompt": "UTF-8 nedir?",
+    "response": "Unicode tüm dillerin karakterlerini numaralandırır; UTF-8 ise bunları değişken uzunluklu baytlarla verimli biçimde kodlar."
+  },
+  {
+    "prompt": "Birim testi nedir?",
+    "response": "Yazılımın en küçük parçalarının (fonksiyon veya sınıf) beklenen çıktıyı verip vermediğini otomatik doğrulayan testlerdir."
+  },
+  {
+    "prompt": "Fotosentez nasıl gerçekleşir?",
+    "response": "Bitkilerin güneş ışığı, su ve karbondioksit kullanarak besin (glikoz) ve oksijen üretmesi sürecidir."
+  },
+  {
+    "prompt": "Bitkiler besinini nasıl üretir?",
+    "response": "Fotosentez yoluyla güneş ışığı, su ve karbondioksit kullanarak glikoz ve oksijen üretirler."
+  },
+  {
+    "prompt": "Su formülü nedir?",
+    "response": "Suyun kimyasal formülü H2O'dur; iki hidrojen ve bir oksijen atomundan oluşur."
+  },
+  {
+    "prompt": "H2O nedir?",
+    "response": "H2O suyun kimyasal formülüdür; iki hidrojen ve bir oksijen atomundan oluşur."
+  },
+  {
+    "prompt": "Işık saniyede ne kadar yol alır?",
+    "response": "Işık boşlukta saniyede yaklaşık 299.792 kilometre hızla yayılır."
+  },
+  {
+    "prompt": "En büyük gezegen hangisidir?",
+    "response": "Güneş sistemindeki en büyük gezegen gaz devi Jüpiter'dir."
+  },
+  {
+    "prompt": "Güneşe en yakın gezegen hangisi?",
+    "response": "Güneş'e en yakın gezegen Merkür'dür."
+  },
+  {
+    "prompt": "Mars'a neden Kızıl Gezegen denir?",
+    "response": "Yüzeyindeki demir oksit nedeniyle kırmızımsı görünen Mars'a Kızıl Gezegen denir."
+  },
+  {
+    "prompt": "Mevsimler neden oluşur?",
+    "response": "Dünya'nın eksen eğikliği (23,5 derece) ve Güneş etrafındaki dolanımı sonucunda güneş ışınlarının geliş açısı yıl içinde değişir."
+  },
+  {
+    "prompt": "Mitokondri ne işe yarar?",
+    "response": "Mitokondri, hücresel solunum ile hücre için gerekli ATP enerjisini üretir."
+  },
+  {
+    "prompt": "DNA ne işe yarar?",
+    "response": "Canlıların kalıtsal bilgilerini taşıyan ve çift sarmal yapıya sahip nükleik asittir."
+  },
+  {
+    "prompt": "En büyük organımız hangisidir?",
+    "response": "Deri, hem yüzey alanı hem ağırlık bakımından insan vücudundaki en büyük organdır."
+  },
+  {
+    "prompt": "Su kaç derecede donar ve kaynar?",
+    "response": "Normal deniz seviyesi basıncında saf su 100 derecede kaynar ve 0 derecede donar."
+  },
+  {
+    "prompt": "Havanın yüzde kaçı oksijendir?",
+    "response": "Atmosferin yaklaşık yüzde 78'i azot (N2), yüzde 21'i oksijen (O2) gazından oluşur."
+  },
+  {
+    "prompt": "Uzayda ses duyulur mu?",
+    "response": "Hayır, ses mekanik bir dalga olduğu için yayılmak için hava, su veya katı gibi maddesel bir ortama ihtiyaç duyar."
+  },
+  {
+    "prompt": "Deprem neden olur?",
+    "response": "Yer kabuğundaki tektonik levhaların hareketi sonucu biriken enerjinin fay hatları boyunca aniden boşalmasıyla oluşur."
+  },
+  {
+    "prompt": "Gökkuşağı nasıl meydana gelir?",
+    "response": "Güneş ışığının yağmur damlalarında kırılması, yansıması ve renklerine ayrılmasıyla oluşur."
+  },
+  {
+    "prompt": "Atomun yapısında neler vardır?",
+    "response": "Merkezdeki çekirdekte proton ve nötronlar, çevresindeki yörüngelerde ise elektronlar bulunur."
+  },
+  {
+    "prompt": "Karadelik nedir?",
+    "response": "Kütleçekimi o kadar güçlü olan gök cismidir ki olay ufkunun içinden ışık bile kaçamaz."
+  },
+  {
+    "prompt": "Temiz enerji kaynakları nelerdir?",
+    "response": "Güneş, rüzgar, hidroelektrik, jeotermal ve biyokütle doğada kendini yenileyebilen temiz enerji kaynaklarıdır."
+  },
+  {
+    "prompt": "Pisagor bağıntısı nedir?",
+    "response": "Bir dik üçgende dik kenarların karelerinin toplamı hipotenüsün karesine eşittir: a² + b² = c²."
+  },
+  {
+    "prompt": "Dik üçgende hipotenüs nasıl bulunur?",
+    "response": "Dik kenarların karelerini toplayıp karekökünü alırsın: a² + b² = c²."
+  },
+  {
+    "prompt": "Pi değeri kaçtır?",
+    "response": "Bir çemberin çevresinin çapına oranıdır ve yaklaşık değeri 3,14159'dur."
+  },
+  {
+    "prompt": "Üçgen açıları toplamı kaç derece?",
+    "response": "Öklid geometrisinde herhangi bir üçgenin iç açılarının toplamı 180 derecedir."
+  },
+  {
+    "prompt": "Asal sayılar nelerdir?",
+    "response": "1'den büyük olup yalnızca 1'e ve kendisine kalansız bölünebilen sayılara asal sayı denir (örneğin 2, 3, 5, 7, 11)."
+  },
+  {
+    "prompt": "Dairenin alan formülü nedir?",
+    "response": "Yarıçap r olmak üzere dairenin alanı π * r² formülüyle hesaplanır."
+  },
+  {
+    "prompt": "Fibonacci sayıları nedir?",
+    "response": "Her sayının kendisinden önceki iki sayının toplamı olduğu dizidir: 0, 1, 1, 2, 3, 5, 8, 13, 21."
+  },
+  {
+    "prompt": "Aritmetik ortalama nasıl hesaplanır?",
+    "response": "Tüm sayıları toplayıp sayı adedine bölerek aritmetik ortalama elde edilir."
+  },
+  {
+    "prompt": "2 artı 2 kaçtır?",
+    "response": "2 + 2 = 4 eder."
+  },
+  {
+    "prompt": "12 çarpı 12 kaç eder?",
+    "response": "12 x 12 = 144 eder."
+  },
+  {
+    "prompt": "Karekök 100 kaçtır?",
+    "response": "100'ün karekökü 10'dur."
+  },
+  {
+    "prompt": "1 saatte kaç saniye var?",
+    "response": "1 saat 60 dakika ve 3600 saniyedir."
+  },
+  {
+    "prompt": "1 km kaç metre?",
+    "response": "1 kilometre 1000 metredir."
+  },
+  {
+    "prompt": "1 byte kaç bit?",
+    "response": "1 bayt 8 bitten oluşur."
+  },
+  {
+    "prompt": "Yüzde hesabı nasıl yapılır?",
+    "response": "Sayıyı istenen yüzde değeriyle çarpıp 100'e bölerek hesaplayabilirsin. Örneğin 200'ün yüzde 15'i 30'dur."
+  },
+  {
+    "prompt": "Türkiye başkenti?",
+    "response": "Türkiye Cumhuriyeti'nin başkenti Ankara'dır."
+  },
+  {
+    "prompt": "Türkiye'nin başkenti hangi şehirdir?",
+    "response": "Türkiye Cumhuriyeti'nin başkenti Ankara'dır."
+  },
+  {
+    "prompt": "Ankara neyin başkentidir?",
+    "response": "Ankara, Türkiye Cumhuriyeti'nin başkentidir."
+  },
+  {
+    "prompt": "Türkiye'nin en büyük şehri hangisidir?",
+    "response": "Türkiye'nin en kalabalık şehri İstanbul'dur."
+  },
+  {
+    "prompt": "Ağrı Dağı kaç metredir?",
+    "response": "5.137 metre yüksekliğiyle Ağrı Dağı Türkiye'nin en yüksek dağıdır."
+  },
+  {
+    "prompt": "En büyük gölümüz hangisidir?",
+    "response": "Van Gölü Türkiye'nin en büyük gölüdür."
+  },
+  {
+    "prompt": "Cumhuriyet ne zaman ilan edildi?",
+    "response": "Türkiye Cumhuriyeti 29 Ekim 1923 tarihinde ilan edildi."
+  },
+  {
+    "prompt": "İstanbul fethi hangi tarihte oldu?",
+    "response": "İstanbul, Fatih Sultan Mehmet tarafından 29 Mayıs 1453 tarihinde fethedildi."
+  },
+  {
+    "prompt": "Dünyanın en yüksek noktası neresidir?",
+    "response": "Himalayalar'da yer alan Everest Dağı (yaklaşık 8.848 metre) dünyanın en yüksek dağıdır."
+  },
+  {
+    "prompt": "En büyük okyanus hangisidir?",
+    "response": "Pasifik (Büyük) Okyanusu dünyanın en büyük ve en derin okyanusudur."
+  },
+  {
+    "prompt": "Kaç kıta vardır?",
+    "response": "7 kıta vardır: Asya, Afrika, Kuzey Amerika, Güney Amerika, Antarktika, Avrupa ve Okyanusya."
+  },
+  {
+    "prompt": "Fransa başkenti neresi?",
+    "response": "Fransa'nın başkenti Paris'tir."
+  },
+  {
+    "prompt": "Almanya başkenti neresi?",
+    "response": "Almanya'nın başkenti Berlin'dir."
+  },
+  {
+    "prompt": "Japonya başkenti neresi?",
+    "response": "Japonya'nın başkenti Tokyo'dur."
+  },
+  {
+    "prompt": "İngiltere başkenti neresi?",
+    "response": "Birleşik Krallık'ın ve İngiltere'nin başkenti Londra'dır."
+  },
+  {
+    "prompt": "İtalya başkenti neresi?",
+    "response": "İtalya'nın başkenti Roma'dır."
+  },
+  {
+    "prompt": "Azerbaycan başkenti neresi?",
+    "response": "Azerbaycan'ın başkenti Bakü'dür."
+  },
+  {
+    "prompt": "Göbeklitepe hangi ilimizdedir?",
+    "response": "Dünyanın bilinen en eski anıtsal tapınak kompleksi Göbeklitepe Şanlıurfa'dadır."
+  },
+  {
+    "prompt": "Mona Lisa'nın ressamı kimdir?",
+    "response": "Mona Lisa, İtalyan Rönesans sanatçısı Leonardo da Vinci tarafından yapıldı."
+  },
+  {
+    "prompt": "Telefonu bulan kişi kimdir?",
+    "response": "Telefonun patentini 1876 yılında Alexander Graham Bell almıştır."
+  },
+  {
+    "prompt": "Türk alfabesi kaç harftir?",
+    "response": "Türk alfabesinde 8'i ünlü, 21'i ünsüz olmak üzere toplam 29 harf vardır."
+  },
+  {
+    "prompt": "Ünlü harfler hangileridir?",
+    "response": "Kalın ünlüler: a, ı, o, u. İnce ünlüler: e, i, ö, ü."
+  },
+  {
+    "prompt": "Herşey mi her şey mi?",
+    "response": "Şey sözcüğü her zaman ayrı yazılır; doğrusu 'her şey'dir."
+  },
+  {
+    "prompt": "Bir çok mu birçok mu?",
+    "response": "Doğrusu bitişik olarak 'birçok' şeklindedir."
+  },
+  {
+    "prompt": "Hiç bir mi hiçbir mi?",
+    "response": "Doğrusu bitişik olarak 'hiçbir' şeklindedir."
+  },
+  {
+    "prompt": "Bağlaç olan de nasıl yazılır?",
+    "response": "Bağlaç olan de/da her zaman ayrı yazılır; cümleden çıkarıldığında anlam bozulmaz."
+  },
+  {
+    "prompt": "Bağlaç olan ki nasıl yazılır?",
+    "response": "Bağlaç olan ki ayrı yazılır; ancak sombahçemi kodlamasındaki (sanki, oysaki, mademki, belki, halbuki, çünkü, meğerki, illaki) kalıplar bitişiktir."
+  },
+  {
+    "prompt": "Yüklem nedir, özne nedir?",
+    "response": "Yüklem yargıyı bildiren temel öğedir; özne ise yüklemin bildirdiği işi yapan veya durumu üzerine alan öğedir."
+  },
+  {
+    "prompt": "Zıt anlam ne demektir?",
+    "response": "Birbirinin tam karşıtı anlamı taşıyan sözcüklerdir (örneğin uzun-kısa, sıcak-soğuk)."
+  },
+  {
+    "prompt": "Eş anlam ne demektir?",
+    "response": "Yazılışları farklı ama anlamları aynı olan sözcüklerdir (örneğin kırmızı-al, cevap-yanıt)."
+  },
+  {
+    "prompt": "Günde ne kadar su içmeliyim?",
+    "response": "Genel olarak yetişkinlerin günde yaklaşık 2 ila 2,5 litre su tüketmesi önerilir; spor ve sıcak havada ihtiyaç artar."
+  },
+  {
+    "prompt": "Kaç saat uyumalıyız?",
+    "response": "Çoğu yetişkin için gecelik 7 ila 9 saat düzenli ve kaliteli uyku idealdir."
+  },
+  {
+    "prompt": "Uyku kalitesi nasıl artar?",
+    "response": "Uyumadan bir saat önce ekranları azalt, odayı serin ve karanlık tut, kafeini öğleden sonra sınırla ve aynı saatte yatmaya çalış."
+  },
+  {
+    "prompt": "Spor yapmanın yararları nelerdir?",
+    "response": "Kalp sağlığını güçlendirir, stresi azaltır, uyku kalitesini artırır ve kas-kemik yapısını korur."
+  },
+  {
+    "prompt": "Ders çalışırken nasıl odaklanılır?",
+    "response": "Telefon bildirimlerini kapat, tek bir göreve odaklan, çalışma masanı sadeleştir ve net zaman hedefleri belirle."
+  },
+  {
+    "prompt": "Pomodoro nasıl uygulanır?",
+    "response": "25 dakika kesintisiz odaklanıp 5 dakika mola verme döngüsüdür; dört turdan sonra daha uzun bir ara verilir."
+  },
+  {
+    "prompt": "Stres nasıl azalır?",
+    "response": "Derin nefes egzersizi, kısa yürüyüşler, düzenli uyku, planlı mola vermek ve işi küçük parçalara bölmek stresi azaltır."
+  },
+  {
+    "prompt": "Ertelemeyi nasıl bırakırım?",
+    "response": "Görevi 5 dakikalık çok küçük bir ilk adıma böl ve mükemmel olmasını beklemeden sadece başla."
+  },
+  {
+    "prompt": "Gözlerimi ekrandan nasıl korurum?",
+    "response": "20-20-20 kuralını uygula: Her 20 dakikada bir 20 saniye boyunca yaklaşık 6 metre uzağa bak."
+  },
+  {
+    "prompt": "İyi şifre nasıl olmalıdır?",
+    "response": "En az 12 karakterli, büyük-küçük harf, rakam ve sembol içeren tahmin edilmesi zor bir şifre kullan; her hesapta farklı şifre belirle."
+  },
+  {
+    "prompt": "2FA nedir?",
+    "response": "Şifreye ek olarak telefon uygulaması veya güvenlik anahtarıyla ikinci bir onay isteyen ekstra koruma katmanıdır."
+  },
+  {
+    "prompt": "Phishing nedir?",
+    "response": "Güvenilir bir kurum gibi davranarak sahte e-posta veya bağlantılarla şifre ve kart bilgilerini çalmaya çalışan dolandırıcılıktır."
+  },
+  {
+    "prompt": "Veriler neden yedeklenir?",
+    "response": "Disk arızası, yanlışlıkla silme veya fidye yazılımı durumunda verilerini kaybetmemek için düzenli yedek almak şarttır."
+  },
+  {
+    "prompt": "Ortak Wi-Fi güvenli mi?",
+    "response": "Bankacılık ve hassas girişlerden kaçın, yalnızca HTTPS kullanan sitelere gir ve mümkünse güvenilir bir VPN kullan."
+  },
+  {
+    "prompt": "Zararlı yazılımdan nasıl korunurum?",
+    "response": "İşletim sistemini güncel tut, bilinmeyen kaynaklardan dosya indirme, şüpheli eklentileri açma ve antivirüs koruması kullan."
+  }
+]

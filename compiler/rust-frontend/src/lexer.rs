@@ -100,16 +100,87 @@ impl Lexer {
                     Some('n') => out.push('\n'),
                     Some('r') => out.push('\r'),
                     Some('t') => out.push('\t'),
+                    Some('b') => out.push('\x08'),
+                    Some('f') => out.push('\x0C'),
                     Some('\\') => out.push('\\'),
                     Some('"') => out.push('"'),
+                    Some('\'') => out.push('\''),
                     Some('0') => out.push('\0'),
+                    Some('x') => {
+                        let h1 = self.advance();
+                        let h2 = self.advance();
+                        match (h1, h2) {
+                            (Some(a), Some(b)) => {
+                                let pair = format!("{}{}", a, b);
+                                let byte = u8::from_str_radix(&pair, 16).map_err(|_| {
+                                    LxError::new(
+                                        "SyntaxError",
+                                        format!("invalid hex escape '\\x{}'", pair),
+                                        Span::new(self.line, self.col.saturating_sub(3)),
+                                        4,
+                                        "Use two hex digits after '\\x', e.g. '\\x41'.",
+                                    )
+                                })?;
+                                out.push(byte as char);
+                            }
+                            _ => {
+                                return Err(LxError::new(
+                                    "SyntaxError",
+                                    "unterminated '\\x' escape sequence",
+                                    span,
+                                    2,
+                                    "Provide two hex digits after '\\x'.",
+                                ));
+                            }
+                        }
+                    }
+                    Some('u') => {
+                        if self.peek() != Some('{') {
+                            return Err(LxError::new(
+                                "SyntaxError",
+                                "expected '{' after '\\u' escape",
+                                Span::new(self.line, self.col),
+                                2,
+                                "Use '\\u{0131}' syntax for Unicode escapes.",
+                            ));
+                        }
+                        self.advance();
+                        let mut hex = String::new();
+                        let mut closed = false;
+                        while let Some(c) = self.advance() {
+                            if c == '}' {
+                                closed = true;
+                                break;
+                            }
+                            hex.push(c);
+                        }
+                        if !closed || hex.is_empty() {
+                            return Err(LxError::new(
+                                "SyntaxError",
+                                "invalid or unterminated '\\u{...}' escape",
+                                span,
+                                3,
+                                "Example: '\\u{0131}' for 'ı'.",
+                            ));
+                        }
+                        let code = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).ok_or_else(|| {
+                            LxError::new(
+                                "SyntaxError",
+                                format!("invalid Unicode scalar '\\u{{{}}}'", hex),
+                                span,
+                                hex.len() + 4,
+                                "Provide a valid hexadecimal Unicode code point.",
+                            )
+                        })?;
+                        out.push(code);
+                    }
                     Some(other) => {
                         return Err(LxError::new(
                             "SyntaxError",
                             format!("unknown escape sequence '\\{}'", other),
                             Span::new(self.line, self.col.saturating_sub(1)),
                             2,
-                            "Supported escapes are \\n, \\r, \\t, \\\\, \\\", and \\0.",
+                            "Supported escapes are \\n, \\r, \\t, \\b, \\f, \\\\, \\\", \\', \\0, \\xHH, and \\u{...}.",
                         ));
                     }
                     None => {
@@ -155,6 +226,8 @@ impl Lexer {
                 if ch.is_ascii_hexdigit() {
                     hex.push(ch);
                     self.advance();
+                } else if ch == '_' {
+                    self.advance();
                 } else {
                     break;
                 }
@@ -183,9 +256,87 @@ impl Lexer {
             });
         }
 
+        if self.peek() == Some('0') && matches!(self.peek_next(), Some('b') | Some('B')) {
+            self.advance();
+            self.advance();
+            let mut bin = String::new();
+            while let Some(ch) = self.peek() {
+                if ch == '0' || ch == '1' {
+                    bin.push(ch);
+                    self.advance();
+                } else if ch == '_' {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if bin.is_empty() {
+                return Err(LxError::new(
+                    "SyntaxError",
+                    "invalid binary literal",
+                    span,
+                    2,
+                    "Provide binary digits (0/1) after '0b', e.g. 0b1010.",
+                ));
+            }
+            let val = i64::from_str_radix(&bin, 2).map_err(|_| {
+                LxError::new(
+                    "SyntaxError",
+                    "binary literal overflow",
+                    span,
+                    bin.len() + 2,
+                    "Value must fit in a 64-bit signed integer.",
+                )
+            })?;
+            return Ok(Token {
+                kind: TokenKind::IntLit(val),
+                span,
+            });
+        }
+
+        if self.peek() == Some('0') && matches!(self.peek_next(), Some('o') | Some('O')) {
+            self.advance();
+            self.advance();
+            let mut oct = String::new();
+            while let Some(ch) = self.peek() {
+                if ('0'..='7').contains(&ch) {
+                    oct.push(ch);
+                    self.advance();
+                } else if ch == '_' {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if oct.is_empty() {
+                return Err(LxError::new(
+                    "SyntaxError",
+                    "invalid octal literal",
+                    span,
+                    2,
+                    "Provide octal digits (0-7) after '0o', e.g. 0o755.",
+                ));
+            }
+            let val = i64::from_str_radix(&oct, 8).map_err(|_| {
+                LxError::new(
+                    "SyntaxError",
+                    "octal literal overflow",
+                    span,
+                    oct.len() + 2,
+                    "Value must fit in a 64-bit signed integer.",
+                )
+            })?;
+            return Ok(Token {
+                kind: TokenKind::IntLit(val),
+                span,
+            });
+        }
+
         while let Some(ch) = self.peek() {
             if ch.is_ascii_digit() {
                 raw.push(ch);
+                self.advance();
+            } else if ch == '_' {
                 self.advance();
             } else if ch == '.' && !is_float && self.peek_next().is_some_and(|n| n.is_ascii_digit())
             {

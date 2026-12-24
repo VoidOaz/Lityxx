@@ -1,0 +1,63 @@
+package LityxTest.oop_inventory;
+
+enum Rarity {
+    COMMON,
+    RARE,
+    EPIC,
+    LEGENDARY
+}
+
+class Item {
+    str name;
+    int rarity;
+    int power;
+
+    fn init(str n, int r, int p) {
+        this.name = n;
+        this.rarity = r;
+        this.power = p;
+    }
+
+    fn rarity_label() -> str {
+        match (this.rarity) {
+            case 0: { return "Sıradan"; }
+            case 1: { return "Nadir"; }
+            case 2: { return "Destansı"; }
+            case 3: { return "Efsanevi"; }
+            default: { return "Bilinmeyen"; }
+        }
+    }
+
+    fn describe() -> str {
+        return this.name + " [" + this.rarity_label() + ", Güç: " + to_str(this.power) + "]";
+    }
+}
+
+class Hero {
+    str name;
+    int hp;
+    int total_power;
+
+    fn init(str n, int health) {
+        this.name = n;
+        this.hp = health;
+        this.total_power = 0;
+    }
+
+    fn equip(Item item) {
+        this.total_power += item.power;
+        print(this.name + " kuşandı -> " + item.describe());
+    }
+}
+
+print("=== OOP, Enum & Match Testi ===");
+var kilic = new Item("Alev Kılıcı", Rarity.LEGENDARY, 95);
+var kalkan = new Item("Gümüş Kalkan", Rarity.RARE, 40);
+var yuzuk = new Item("Buz Yüzüğü", Rarity.EPIC, 62);
+var kahraman = new Hero("Kuzey", 150);
+kahraman.equip(kilic);
+kahraman.equip(kalkan);
+kahraman.equip(yuzuk);
+print("Toplam Güç: " + to_str(kahraman.total_power));
+assert(kahraman.total_power == 197, "power sum mismatch");
+print("OOP INVENTORY OK");

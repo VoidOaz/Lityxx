@@ -69,7 +69,7 @@ function ensureFastTerminal() {
 function isLiGame3DFile(targetPath) {
   try {
     const source = fs.readFileSync(targetPath, 'utf8');
-    return /\bligame\s*\.\s*(?:begin_3d|end_3d|set_camera3d|set_camera3d_roll|look_at3d|cube3d|box3d|plane3d|floor_checker3d|sphere3d|cylinder3d|cone3d|pyramid3d|torus3d|terrain3d|grid3d|line3d|triangle3d|quad3d|cube_wire3d|axes3d|billboard3d|particle3d|mesh_new|tex_procedural|tex_load_bmp|draw_sky)\s*\(/i.test(source);
+    return /\bligame\s*\.\s*(?:begin_3d|end_3d|set_camera3d|set_camera3d_roll|look_at3d|cube3d|box3d|plane3d|floor_checker3d|sphere3d|cylinder3d|cone3d|pyramid3d|torus3d|terrain3d|grid3d|line3d|triangle3d|quad3d|cube_wire3d|axes3d|billboard3d|particle3d|mesh_new|tex_procedural|tex_load_bmp|draw_sky)\s*\(|\bffi\s*\.\s*load\s*\(/i.test(source);
   } catch {
     return false;
   }
@@ -112,8 +112,9 @@ function ensureNativeFastVmInBackground(extensionPath) {
   const binDir = path.join(lxHome, 'bin');
   const exeName = process.platform === 'win32' ? 'lx-fast.exe' : 'lx-fast';
   const outBin = path.join(binDir, exeName);
-  const revFile = path.join(lxHome, '.toolchain_rev');
-  const targetRev = '1.2.0-ligame3d-ultra';
+  const cppRuntimeInc = path.join(extensionPath, 'compiler', 'cpp-runtime', 'include');
+  const revFile = path.join(lxHome, '.fast_rev');
+  const targetRev = '20.2.10-lai1';
   try {
     if (fs.existsSync(outBin) && fs.existsSync(revFile) && fs.readFileSync(revFile, 'utf8').trim() === targetRev) {
       return;
@@ -135,11 +136,13 @@ function ensureNativeFastVmInBackground(extensionPath) {
       } catch {
         return;
       }
-      const winFlags = process.platform === 'win32' ? ['-DNOMINMAX', '-lgdi32', '-luser32', '-lws2_32'] : [];
+      const platFlags = process.platform === 'win32'
+        ? ['-DNOMINMAX', '-D_CRT_SECURE_NO_WARNINGS', '-lgdi32', '-luser32', '-lws2_32', '-lshell32', '-ladvapi32']
+        : ['-lpthread', '-ldl'];
       execFile(
         cc,
-        ['-std=c++17', '-O3', cppVmSrc, '-o', outBin, ...winFlags],
-        { windowsHide: true, timeout: 45000 },
+        ['-std=c++17', '-O3', '-funroll-loops', '-I', cppRuntimeInc, cppVmSrc, '-o', outBin, ...platFlags],
+        { windowsHide: true, timeout: 180000 },
         (err) => {
           if (!err) {
             try {
@@ -222,29 +225,12 @@ function activate(context) {
 
   ensureNativeFastVmInBackground(context.extensionPath);
 
-  const workbenchCfg = vscode.workspace.getConfiguration('workbench');
-  const currentIconTheme = workbenchCfg.get('iconTheme');
-  const prompted = context.globalState.get('lityx.iconPromptShown');
-  if (currentIconTheme !== 'lityx-icons' && !prompted) {
-    context.globalState.update('lityx.iconPromptShown', true);
-    vscode.window
-      .showInformationMessage(
-        'Enable "Lityx File Icons" so .lx files show the Lityx logo in Explorer?',
-        'Enable'
-      )
-      .then((choice) => {
-        if (choice === 'Enable') {
-          workbenchCfg.update('iconTheme', 'lityx-icons', vscode.ConfigurationTarget.Global);
-        }
-      });
-  }
-
   context.subscriptions.push(
     vscode.commands.registerCommand('lityx.enableIcons', async () => {
       await vscode.workspace
         .getConfiguration('workbench')
         .update('iconTheme', 'lityx-icons', vscode.ConfigurationTarget.Global);
-      vscode.window.showInformationMessage('Lityx File Icons enabled.');
+      vscode.window.showInformationMessage('Lityx .lx file icon enabled (other files/folders are not overridden).');
     })
   );
 
@@ -369,7 +355,7 @@ function activate(context) {
           }
 
           if (linePrefix.endsWith('gc.')) {
-            return ['collect', 'stats', 'live_count', 'bytes'].map((fn) => {
+            return ['collect', 'stats', 'report', 'live_count', 'bytes', 'peak_bytes', 'total_freed', 'collections', 'pause', 'resume', 'is_paused', 'set_threshold'].map((fn) => {
               const item = new vscode.CompletionItem(fn, vscode.CompletionItemKind.Method);
               item.detail = `gc.${fn}() (Lityx Mark-and-Sweep GC)`;
               return item;
@@ -385,6 +371,7 @@ function activate(context) {
           }
 
           const moduleCompletions = {
+            'lai.': { label: 'Lityx LAI Neural AI Engine', items: ['train', 'train_auto', 'devices', 'inspect', 'ask', 'ask_deep', 'test_ui'] },
             'random.': { label: 'Lityx random', items: ['seed', 'int', 'float', 'range', 'bool', 'chance', 'uuid', 'choice', 'shuffle'] },
             'time.': { label: 'Lityx time', items: ['now', 'unix', 'mono_ns', 'mono_ms', 'sleep', 'iso', 'format'] },
             'os.': { label: 'Lityx OS & filesystem', items: ['name', 'arch', 'cpu_count', 'memory_mb', 'hostname', 'user', 'cwd', 'env', 'set_env', 'pid', 'read_file', 'write_file', 'append_file', 'exists', 'is_dir', 'is_file', 'file_size', 'mkdir', 'remove', 'list_dir', 'exec', 'exec_code'] },
@@ -419,6 +406,10 @@ function activate(context) {
             },
             'crypto.': { label: 'Lityx crypto', items: ['sha256', 'b64_encode', 'b64_decode', 'hex_encode'] },
             'path.': { label: 'Lityx path', items: ['join', 'basename', 'dirname', 'ext'] },
+            'tr.': { label: 'Lityx Turkish UTF-8 locale', items: ['upper', 'lower', 'title', 'fold', 'slug', 'compare', 'is_vowel', 'count_vowels', 'word_count', 'number_to_words'] },
+            'vec.': { label: 'Lityx 2D/3D vector math', items: ['len3', 'dist3', 'dot3', 'lerp', 'clamp', 'smoothstep', 'remap', 'deg', 'rad', 'angle2d'] },
+            'color.': { label: 'Lityx RGB/HSL/Hex color', items: ['rgb_hex', 'hex_r', 'hex_g', 'hex_b', 'lerp_r', 'lerp_g', 'lerp_b', 'hsl_r', 'hsl_g', 'hsl_b', 'luma'] },
+            'timer.': { label: 'Lityx precision timer', items: ['now_ms', 'now_us', 'since_ms', 'format_ms', 'fps_from_ms'] },
             'ffi.': {
               label: 'Lityx C ABI FFI',
               items: [
@@ -440,12 +431,13 @@ function activate(context) {
           }
 
           const keywords = [
-            'package', 'import', 'fn', 'class', 'enum', 'match', 'case', 'default',
+            'package', 'import', 'export', 'fn', 'class', 'enum', 'match', 'case', 'default',
             'try', 'catch', 'throw', 'return', 'if', 'else', 'while', 'for', 'in',
             'break', 'continue', 'new', 'this', 'int', 'float', 'str', 'bool', 'void',
-            'var', 'dyn', 'map', 'const', 'print', 'println', 'input', 'to_str', 'to_int',
+            'var', 'dyn', 'map', 'const', 'print', 'println', 'input', 'len', 'to_str', 'to_int',
             'to_float', 'assert', 'math', 'io', 'gc', 'sys', 'random', 'time', 'os',
-            'json', 'http', 'ligame', 'crypto', 'path'
+            'json', 'http', 'ligame', 'crypto', 'path', 'ffi', 'tr', 'vec', 'color', 'timer',
+            'char_len', 'byte_len', 'is_empty', 'title', 'capitalize', 'reverse', 'slugify', 'pad_left', 'pad_right'
           ];
           return keywords.map(
             (kw) => new vscode.CompletionItem(kw, vscode.CompletionItemKind.Keyword)

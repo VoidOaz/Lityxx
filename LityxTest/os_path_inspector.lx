@@ -1,0 +1,24 @@
+package LityxTest.os_path_inspector;
+
+import os;
+import path;
+import time;
+
+print("=== Sistem, Dosya Yolu & Zaman Bilgileri ===");
+print("İşletim sistemi: " + os.name());
+print("Mimari: " + os.arch());
+print("CPU çekirdeği: " + to_str(os.cpu_count()));
+print("PID: " + to_str(os.pid()));
+print("Çalışma dizini: " + os.cwd());
+
+str tam_yol = path.join("projeler/oyunlar", "uzay_macerasi.lx");
+print("path.join: " + tam_yol);
+print("basename: " + path.basename(tam_yol));
+print("dirname: " + path.dirname(tam_yol));
+print("ext: " + path.ext(tam_yol));
+
+print("Unix zaman: " + to_str(time.unix()));
+print("ISO 8601: " + time.iso());
+assert(path.ext(tam_yol) == ".lx", "ext mismatch");
+assert(path.basename(tam_yol) == "uzay_macerasi.lx", "basename mismatch");
+print("OS PATH INSPECTOR OK");

@@ -1,0 +1,47 @@
+package LityxTest.error_handling_gc;
+
+import gc;
+
+fn guvenli_bol(int a, int b) -> int {
+    if (b == 0) {
+        throw "Sıfıra bölme hatası!";
+    }
+    return a / b;
+}
+
+print("=== Hata Yönetimi, Scope & Mark-and-Sweep GC ===");
+const int SABIT_DEGER = 42;
+int sonuc = 0;
+
+try {
+    sonuc = guvenli_bol(100, 4);
+    print("100 / 4 = " + to_str(sonuc));
+    guvenli_bol(10, 0);
+} catch (err) {
+    print("Yakalanan hata: " + to_str(err));
+}
+
+gc.set_threshold(131072);
+gc.pause();
+assert(gc.is_paused() == true, "gc should be paused");
+
+var gecici = [];
+for (i in 0..200) {
+    gecici.push("öğe_" + to_str(i));
+}
+print("GC öncesi canlı nesne: " + to_str(gc.live_count()));
+gc.resume();
+assert(gc.is_paused() == false, "gc should be resumed");
+gc.collect();
+print("GC sonrası canlı nesne: " + to_str(gc.live_count()));
+print("Zirve bellek (bytes): " + to_str(gc.peak_bytes()));
+print("Toplam serbest: " + to_str(gc.total_freed()));
+print("Toplam döngü: " + to_str(gc.collections()));
+print(gc.report());
+gc.stats();
+
+assert(gc.collections() >= 1, "gc collections mismatch");
+assert(gc.peak_bytes() >= gc.bytes(), "peak_bytes should be >= bytes");
+assert(SABIT_DEGER == 42, "const mismatch");
+assert(sonuc == 25, "division mismatch");
+print("ERROR GC OK");

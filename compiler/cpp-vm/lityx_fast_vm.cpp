@@ -2,6 +2,12 @@
 // Implements Lityx's own Lexer, Parser, Package Validator, Python-style Diagnostics,
 // Mark-and-Sweep GC tracking, and Direct AST Evaluator.
 
+#ifdef _WIN32
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#endif
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -39,7 +45,26 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winioctl.h>
+#include <shellapi.h>
+#include <io.h>
 #include <process.h>
+#else
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
+#ifndef LITYX_SEPARATE_LAI
+#include "../cpp-runtime/src/lityx_lai.cpp"
+#else
+#include "../cpp-runtime/include/lityx_lai.hpp"
+#endif
+
+#ifdef _WIN32
 #ifdef IN
 #undef IN
 #endif
@@ -64,18 +89,463 @@
 #ifdef FAR
 #undef FAR
 #endif
-#else
-#include <arpa/inet.h>
-#include <dlfcn.h>
-#include <netdb.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
 
 namespace lx {
+
+namespace utf8 {
+
+inline void enable_utf8_console() {
+#ifdef _WIN32
+  SetConsoleOutputCP(CP_UTF8);
+  SetConsoleCP(CP_UTF8);
+  auto enable_vt = [](DWORD std_handle) {
+    HANDLE h = GetStdHandle(std_handle);
+    if (h != INVALID_HANDLE_VALUE && h != nullptr) {
+      DWORD mode = 0;
+      if (GetConsoleMode(h, &mode)) {
+        SetConsoleMode(h, mode | 0x0004);
+      }
+    }
+  };
+  enable_vt(STD_OUTPUT_HANDLE);
+  enable_vt(STD_ERROR_HANDLE);
+#endif
+}
+
+inline uint32_t decode_next(const char* s, size_t len, size_t& pos) {
+  if (!s || pos >= len) return 0;
+  uint8_t b0 = static_cast<uint8_t>(s[pos]);
+  if (b0 < 0x80) { pos += 1; return b0; }
+  if ((b0 & 0xE0) == 0xC0 && pos + 1 < len) {
+    uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
+    if ((b1 & 0xC0) == 0x80) { pos += 2; return ((static_cast<uint32_t>(b0 & 0x1F) << 6) | (b1 & 0x3F)); }
+  }
+  if ((b0 & 0xF0) == 0xE0 && pos + 2 < len) {
+    uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
+    uint8_t b2 = static_cast<uint8_t>(s[pos + 2]);
+    if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+      pos += 3;
+      return ((static_cast<uint32_t>(b0 & 0x0F) << 12) | (static_cast<uint32_t>(b1 & 0x3F) << 6) | (b2 & 0x3F));
+    }
+  }
+  if ((b0 & 0xF8) == 0xF0 && pos + 3 < len) {
+    uint8_t b1 = static_cast<uint8_t>(s[pos + 1]);
+    uint8_t b2 = static_cast<uint8_t>(s[pos + 2]);
+    uint8_t b3 = static_cast<uint8_t>(s[pos + 3]);
+    if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+      pos += 4;
+      return ((static_cast<uint32_t>(b0 & 0x07) << 18) | (static_cast<uint32_t>(b1 & 0x3F) << 12) |
+              (static_cast<uint32_t>(b2 & 0x3F) << 6) | (b3 & 0x3F));
+    }
+  }
+  pos += 1;
+  return b0;
+}
+
+inline void append_cp(std::string& out, uint32_t cp) {
+  if (cp <= 0x7F) out.push_back(static_cast<char>(cp));
+  else if (cp <= 0x7FF) {
+    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp <= 0xFFFF) {
+    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp <= 0x10FFFF) {
+    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+}
+
+inline int64_t char_count(const std::string& s) {
+  int64_t count = 0;
+  size_t pos = 0;
+  while (pos < s.size()) { decode_next(s.data(), s.size(), pos); count++; }
+  return count;
+}
+
+inline std::vector<uint32_t> to_cps(const std::string& s) {
+  std::vector<uint32_t> cps;
+  size_t pos = 0;
+  while (pos < s.size()) cps.push_back(decode_next(s.data(), s.size(), pos));
+  return cps;
+}
+
+inline uint32_t cp_to_upper_tr(uint32_t cp) {
+  if (cp == 'i') return 0x0130;
+  if (cp == 0x0131) return 'I';
+  if (cp == 0x00E7) return 0x00C7;
+  if (cp == 0x011F) return 0x011E;
+  if (cp == 0x00F6) return 0x00D6;
+  if (cp == 0x015F) return 0x015E;
+  if (cp == 0x00FC) return 0x00DC;
+  if (cp == 0x00E2) return 0x00C2;
+  if (cp == 0x00EE) return 0x00CE;
+  if (cp == 0x00FB) return 0x00DB;
+  if (cp >= 'a' && cp <= 'z') return cp - 32;
+  if (cp >= 0x00E0 && cp <= 0x00FE && cp != 0x00F7) return cp - 32;
+  return cp;
+}
+
+inline uint32_t cp_to_lower_tr(uint32_t cp) {
+  if (cp == 'I') return 0x0131;
+  if (cp == 0x0130) return 'i';
+  if (cp == 0x00C7) return 0x00E7;
+  if (cp == 0x011E) return 0x011F;
+  if (cp == 0x00D6) return 0x00F6;
+  if (cp == 0x015E) return 0x015F;
+  if (cp == 0x00DC) return 0x00FC;
+  if (cp == 0x00C2) return 0x00E2;
+  if (cp == 0x00CE) return 0x00EE;
+  if (cp == 0x00DB) return 0x00FB;
+  if (cp >= 'A' && cp <= 'Z') return cp + 32;
+  if (cp >= 0x00C0 && cp <= 0x00DE && cp != 0x00D7) return cp + 32;
+  return cp;
+}
+
+inline bool cp_is_space(uint32_t cp) {
+  return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' || cp == 0x00A0;
+}
+
+inline bool cp_is_alnum_tr(uint32_t cp) {
+  if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9')) return true;
+  switch (cp) {
+    case 0x00C7: case 0x00E7: case 0x011E: case 0x011F:
+    case 0x0130: case 0x0131: case 0x00D6: case 0x00F6:
+    case 0x015E: case 0x015F: case 0x00DC: case 0x00FC:
+    case 0x00C2: case 0x00E2: case 0x00CE: case 0x00EE:
+    case 0x00DB: case 0x00FB: return true;
+    default: return cp >= 0x00C0 && cp <= 0x024F;
+  }
+}
+
+inline std::string upper_tr(const std::string& s) {
+  std::string out; out.reserve(s.size() + 8);
+  size_t pos = 0;
+  while (pos < s.size()) append_cp(out, cp_to_upper_tr(decode_next(s.data(), s.size(), pos)));
+  return out;
+}
+
+inline std::string lower_tr(const std::string& s) {
+  std::string out; out.reserve(s.size() + 8);
+  size_t pos = 0;
+  while (pos < s.size()) append_cp(out, cp_to_lower_tr(decode_next(s.data(), s.size(), pos)));
+  return out;
+}
+
+inline std::string title_tr(const std::string& s) {
+  std::string out; out.reserve(s.size() + 8);
+  bool new_word = true;
+  size_t pos = 0;
+  while (pos < s.size()) {
+    uint32_t cp = decode_next(s.data(), s.size(), pos);
+    if (cp_is_alnum_tr(cp)) {
+      append_cp(out, new_word ? cp_to_upper_tr(cp) : cp_to_lower_tr(cp));
+      new_word = false;
+    } else {
+      append_cp(out, cp);
+      new_word = true;
+    }
+  }
+  return out;
+}
+
+inline std::string capitalize_tr(const std::string& s) {
+  std::string out; out.reserve(s.size() + 8);
+  bool first = true;
+  size_t pos = 0;
+  while (pos < s.size()) {
+    uint32_t cp = decode_next(s.data(), s.size(), pos);
+    if (first && cp_is_alnum_tr(cp)) {
+      append_cp(out, cp_to_upper_tr(cp));
+      first = false;
+    } else {
+      append_cp(out, first ? cp : cp_to_lower_tr(cp));
+      if (cp_is_alnum_tr(cp)) first = false;
+    }
+  }
+  return out;
+}
+
+inline std::string fold_ascii_tr(const std::string& s) {
+  std::string out; out.reserve(s.size());
+  size_t pos = 0;
+  while (pos < s.size()) {
+    uint32_t cp = decode_next(s.data(), s.size(), pos);
+    switch (cp) {
+      case 0x00C7: case 0x00E7: out.push_back('c'); break;
+      case 0x011E: case 0x011F: out.push_back('g'); break;
+      case 0x0130: case 0x0131: case 'I': case 'i': out.push_back('i'); break;
+      case 0x00D6: case 0x00F6: out.push_back('o'); break;
+      case 0x015E: case 0x015F: out.push_back('s'); break;
+      case 0x00DC: case 0x00FC: out.push_back('u'); break;
+      case 0x00C2: case 0x00E2: out.push_back('a'); break;
+      case 0x00CE: case 0x00EE: out.push_back('i'); break;
+      case 0x00DB: case 0x00FB: out.push_back('u'); break;
+      default:
+        if (cp >= 'A' && cp <= 'Z') out.push_back(static_cast<char>(cp + 32));
+        else append_cp(out, cp);
+        break;
+    }
+  }
+  return out;
+}
+
+inline std::string slug_tr(const std::string& s) {
+  std::string folded = fold_ascii_tr(s);
+  std::string out;
+  bool dash = true;
+  for (char c : folded) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    if ((uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9')) {
+      out.push_back(static_cast<char>(uc));
+      dash = false;
+    } else if (!dash) {
+      out.push_back('-');
+      dash = true;
+    }
+  }
+  while (!out.empty() && out.back() == '-') out.pop_back();
+  return out;
+}
+
+inline std::string reverse_utf8(const std::string& s) {
+  auto cps = to_cps(s);
+  std::string out; out.reserve(s.size());
+  for (auto it = cps.rbegin(); it != cps.rend(); ++it) append_cp(out, *it);
+  return out;
+}
+
+inline std::string char_at_utf8(const std::string& s, int64_t idx) {
+  if (idx < 0) return "";
+  size_t pos = 0; int64_t cur = 0;
+  while (pos < s.size()) {
+    size_t start = pos;
+    decode_next(s.data(), s.size(), pos);
+    if (cur == idx) return s.substr(start, pos - start);
+    cur++;
+  }
+  return "";
+}
+
+inline std::string substr_utf8(const std::string& s, int64_t start_cp, int64_t count_cp) {
+  if (start_cp < 0 || count_cp <= 0) return "";
+  size_t pos = 0; int64_t cur = 0;
+  size_t byte_start = s.size(), byte_end = s.size();
+  while (pos < s.size()) {
+    if (cur == start_cp) byte_start = pos;
+    if (cur == start_cp + count_cp) { byte_end = pos; break; }
+    decode_next(s.data(), s.size(), pos);
+    cur++;
+  }
+  if (byte_start >= s.size()) return "";
+  return s.substr(byte_start, byte_end - byte_start);
+}
+
+inline std::string pad_left_utf8(const std::string& s, int64_t width, const std::string& fill) {
+  int64_t len = char_count(s);
+  if (len >= width) return s;
+  std::string unit = fill.empty() ? " " : char_at_utf8(fill, 0);
+  std::string out;
+  for (int64_t i = 0; i < width - len; ++i) out += unit;
+  out += s;
+  return out;
+}
+
+inline std::string pad_right_utf8(const std::string& s, int64_t width, const std::string& fill) {
+  int64_t len = char_count(s);
+  if (len >= width) return s;
+  std::string unit = fill.empty() ? " " : char_at_utf8(fill, 0);
+  std::string out = s;
+  for (int64_t i = 0; i < width - len; ++i) out += unit;
+  return out;
+}
+
+inline int tr_collation_rank(uint32_t cp) {
+  uint32_t lc = cp_to_lower_tr(cp);
+  switch (lc) {
+    case 'a': return 10; case 0x00E2: return 11;
+    case 'b': return 20;
+    case 'c': return 30; case 0x00E7: return 31;
+    case 'd': return 40;
+    case 'e': return 50;
+    case 'f': return 60;
+    case 'g': return 70; case 0x011F: return 71;
+    case 'h': return 80;
+    case 0x0131: return 90; case 'i': return 91; case 0x00EE: return 92;
+    case 'j': return 100;
+    case 'k': return 110;
+    case 'l': return 120;
+    case 'm': return 130;
+    case 'n': return 140;
+    case 'o': return 150; case 0x00F6: return 151;
+    case 'p': return 160;
+    case 'q': return 165;
+    case 'r': return 170;
+    case 's': return 180; case 0x015F: return 181;
+    case 't': return 190;
+    case 'u': return 200; case 0x00FC: return 201; case 0x00FB: return 202;
+    case 'v': return 210;
+    case 'w': return 215;
+    case 'x': return 220;
+    case 'y': return 230;
+    case 'z': return 240;
+    default: return 1000 + static_cast<int>(lc & 0xFFFF);
+  }
+}
+
+inline int64_t tr_compare(const std::string& a, const std::string& b) {
+  size_t pa = 0, pb = 0;
+  while (pa < a.size() && pb < b.size()) {
+    int ra = tr_collation_rank(decode_next(a.data(), a.size(), pa));
+    int rb = tr_collation_rank(decode_next(b.data(), b.size(), pb));
+    if (ra != rb) return ra < rb ? -1 : 1;
+  }
+  if (pa < a.size()) return 1;
+  if (pb < b.size()) return -1;
+  return 0;
+}
+
+inline bool tr_is_vowel_cp(uint32_t cp) {
+  switch (cp_to_lower_tr(cp)) {
+    case 'a': case 'e': case 0x0131: case 'i':
+    case 'o': case 0x00F6: case 'u': case 0x00FC: return true;
+    default: return false;
+  }
+}
+
+inline int64_t tr_count_vowels(const std::string& s) {
+  int64_t n = 0; size_t pos = 0;
+  while (pos < s.size()) if (tr_is_vowel_cp(decode_next(s.data(), s.size(), pos))) n++;
+  return n;
+}
+
+inline int64_t tr_word_count(const std::string& s) {
+  int64_t n = 0; bool in_word = false; size_t pos = 0;
+  while (pos < s.size()) {
+    uint32_t cp = decode_next(s.data(), s.size(), pos);
+    if (!cp_is_space(cp)) { if (!in_word) { n++; in_word = true; } }
+    else in_word = false;
+  }
+  return n;
+}
+
+inline std::string tr_number_to_words(int64_t n) {
+  if (n == 0) return "sıfır";
+  static const char* ones[10] = {"", "bir", "iki", "üç", "dört", "beş", "altı", "yedi", "sekiz", "dokuz"};
+  static const char* tens[10] = {"", "on", "yirmi", "otuz", "kırk", "elli", "altmış", "yetmiş", "seksen", "doksan"};
+  static const char* scales[6] = {"", "bin", "milyon", "milyar", "trilyon", "katrilyon"};
+  std::string sign; uint64_t val = 0;
+  if (n < 0) { sign = "eksi "; val = static_cast<uint64_t>(-(n + 1)) + 1ULL; }
+  else val = static_cast<uint64_t>(n);
+  std::vector<std::string> parts;
+  int scale_idx = 0;
+  while (val > 0 && scale_idx < 6) {
+    int group = static_cast<int>(val % 1000ULL);
+    val /= 1000ULL;
+    if (group > 0) {
+      std::vector<std::string> gp;
+      int h = group / 100, t = (group / 10) % 10, o = group % 10;
+      if (h == 1) gp.push_back("yüz");
+      else if (h > 1) { gp.push_back(ones[h]); gp.push_back("yüz"); }
+      if (t > 0) gp.push_back(tens[t]);
+      if (o > 0 && !(scale_idx == 1 && group == 1)) gp.push_back(ones[o]);
+      if (scale_idx > 0) gp.push_back(scales[scale_idx]);
+      for (auto it = gp.rbegin(); it != gp.rend(); ++it) parts.push_back(*it);
+    }
+    scale_idx++;
+  }
+  std::string out = sign;
+  for (size_t i = parts.size(); i > 0; --i) {
+    if (i < parts.size()) out.push_back(' ');
+    out += parts[i - 1];
+  }
+  return out;
+}
+
+inline const uint8_t* glyph_5x7_cp(uint32_t cp) {
+  static const uint8_t empty[5] = {0, 0, 0, 0, 0};
+  static const uint8_t digits[10][5] = {
+      {0x3E, 0x51, 0x49, 0x45, 0x3E}, {0x00, 0x42, 0x7F, 0x40, 0x00},
+      {0x42, 0x61, 0x51, 0x49, 0x46}, {0x21, 0x41, 0x45, 0x4B, 0x31},
+      {0x18, 0x14, 0x12, 0x7F, 0x10}, {0x27, 0x45, 0x45, 0x45, 0x39},
+      {0x3C, 0x4A, 0x49, 0x49, 0x30}, {0x01, 0x71, 0x09, 0x05, 0x03},
+      {0x36, 0x49, 0x49, 0x49, 0x36}, {0x06, 0x49, 0x49, 0x29, 0x1E}};
+  static const uint8_t upper[26][5] = {
+      {0x7E, 0x11, 0x11, 0x11, 0x7E}, {0x7F, 0x49, 0x49, 0x49, 0x36},
+      {0x3E, 0x41, 0x41, 0x41, 0x22}, {0x7F, 0x41, 0x41, 0x22, 0x1C},
+      {0x7F, 0x49, 0x49, 0x49, 0x41}, {0x7F, 0x09, 0x09, 0x09, 0x01},
+      {0x3E, 0x41, 0x49, 0x49, 0x7A}, {0x7F, 0x08, 0x08, 0x08, 0x7F},
+      {0x00, 0x41, 0x7F, 0x41, 0x00}, {0x20, 0x40, 0x41, 0x3F, 0x01},
+      {0x7F, 0x08, 0x14, 0x22, 0x41}, {0x7F, 0x40, 0x40, 0x40, 0x40},
+      {0x7F, 0x02, 0x0C, 0x02, 0x7F}, {0x7F, 0x04, 0x08, 0x10, 0x7F},
+      {0x3E, 0x41, 0x41, 0x41, 0x3E}, {0x7F, 0x09, 0x09, 0x09, 0x06},
+      {0x3E, 0x41, 0x51, 0x21, 0x5E}, {0x7F, 0x09, 0x19, 0x29, 0x46},
+      {0x46, 0x49, 0x49, 0x49, 0x31}, {0x01, 0x01, 0x7F, 0x01, 0x01},
+      {0x3F, 0x40, 0x40, 0x40, 0x3F}, {0x1F, 0x20, 0x40, 0x20, 0x1F},
+      {0x3F, 0x40, 0x38, 0x40, 0x3F}, {0x63, 0x14, 0x08, 0x14, 0x63},
+      {0x07, 0x08, 0x70, 0x08, 0x07}, {0x61, 0x51, 0x49, 0x45, 0x43}};
+  switch (cp) {
+    case 0x00C7: case 0x00E7: { static const uint8_t g[5] = {0x1C, 0x22, 0x62, 0x22, 0x14}; return g; }
+    case 0x011E: case 0x011F: { static const uint8_t g[5] = {0x38, 0x45, 0x56, 0x55, 0x78}; return g; }
+    case 0x0130: { static const uint8_t g[5] = {0x00, 0x44, 0x7D, 0x44, 0x00}; return g; }
+    case 0x0131: { static const uint8_t g[5] = {0x00, 0x44, 0x7C, 0x40, 0x00}; return g; }
+    case 0x00D6: case 0x00F6: { static const uint8_t g[5] = {0x38, 0x45, 0x44, 0x45, 0x38}; return g; }
+    case 0x015E: case 0x015F: { static const uint8_t g[5] = {0x24, 0x6A, 0x2A, 0x2A, 0x12}; return g; }
+    case 0x00DC: case 0x00FC: { static const uint8_t g[5] = {0x3C, 0x41, 0x40, 0x41, 0x3C}; return g; }
+    case 0x00B0: { static const uint8_t g[5] = {0x00, 0x06, 0x09, 0x06, 0x00}; return g; }
+    case 0x2022: { static const uint8_t g[5] = {0x00, 0x1C, 0x1C, 0x1C, 0x00}; return g; }
+    case 0x2192: { static const uint8_t g[5] = {0x08, 0x08, 0x2A, 0x1C, 0x08}; return g; }
+    case 0x2190: { static const uint8_t g[5] = {0x08, 0x1C, 0x2A, 0x08, 0x08}; return g; }
+    case 0x2191: { static const uint8_t g[5] = {0x04, 0x02, 0x7F, 0x02, 0x04}; return g; }
+    case 0x2193: { static const uint8_t g[5] = {0x10, 0x20, 0x7F, 0x20, 0x10}; return g; }
+    default: break;
+  }
+  if (cp >= '0' && cp <= '9') return digits[cp - '0'];
+  uint32_t u = (cp >= 'a' && cp <= 'z') ? (cp - 32) : cp;
+  if (u >= 'A' && u <= 'Z') return upper[u - 'A'];
+  switch (cp) {
+    case ':': { static const uint8_t c[5] = {0x00, 0x36, 0x36, 0x00, 0x00}; return c; }
+    case ';': { static const uint8_t c[5] = {0x00, 0x56, 0x36, 0x00, 0x00}; return c; }
+    case '-': { static const uint8_t c[5] = {0x08, 0x08, 0x08, 0x08, 0x08}; return c; }
+    case '+': { static const uint8_t c[5] = {0x08, 0x08, 0x3E, 0x08, 0x08}; return c; }
+    case '=': { static const uint8_t c[5] = {0x14, 0x14, 0x14, 0x14, 0x14}; return c; }
+    case '!': { static const uint8_t c[5] = {0x00, 0x00, 0x5F, 0x00, 0x00}; return c; }
+    case '.': { static const uint8_t c[5] = {0x00, 0x60, 0x60, 0x00, 0x00}; return c; }
+    case ',': { static const uint8_t c[5] = {0x00, 0x50, 0x30, 0x00, 0x00}; return c; }
+    case '/': { static const uint8_t c[5] = {0x20, 0x10, 0x08, 0x04, 0x02}; return c; }
+    case '\\': { static const uint8_t c[5] = {0x02, 0x04, 0x08, 0x10, 0x20}; return c; }
+    case '|': { static const uint8_t c[5] = {0x00, 0x00, 0x7F, 0x00, 0x00}; return c; }
+    case '[': { static const uint8_t c[5] = {0x00, 0x7F, 0x41, 0x41, 0x00}; return c; }
+    case ']': { static const uint8_t c[5] = {0x00, 0x41, 0x41, 0x7F, 0x00}; return c; }
+    case '(': { static const uint8_t c[5] = {0x00, 0x1C, 0x22, 0x41, 0x00}; return c; }
+    case ')': { static const uint8_t c[5] = {0x00, 0x41, 0x22, 0x1C, 0x00}; return c; }
+    case '{': { static const uint8_t c[5] = {0x00, 0x08, 0x36, 0x41, 0x00}; return c; }
+    case '}': { static const uint8_t c[5] = {0x00, 0x41, 0x36, 0x08, 0x00}; return c; }
+    case '<': { static const uint8_t c[5] = {0x08, 0x14, 0x22, 0x41, 0x00}; return c; }
+    case '>': { static const uint8_t c[5] = {0x00, 0x41, 0x22, 0x14, 0x08}; return c; }
+    case '%': { static const uint8_t c[5] = {0x23, 0x13, 0x08, 0x64, 0x62}; return c; }
+    case '?': { static const uint8_t c[5] = {0x02, 0x01, 0x51, 0x09, 0x06}; return c; }
+    case '_': { static const uint8_t c[5] = {0x40, 0x40, 0x40, 0x40, 0x40}; return c; }
+    case '*': { static const uint8_t c[5] = {0x14, 0x08, 0x3E, 0x08, 0x14}; return c; }
+    case '#': { static const uint8_t c[5] = {0x14, 0x7F, 0x14, 0x7F, 0x14}; return c; }
+    case '$': { static const uint8_t c[5] = {0x24, 0x2A, 0x7F, 0x2A, 0x12}; return c; }
+    case '&': { static const uint8_t c[5] = {0x36, 0x49, 0x55, 0x22, 0x50}; return c; }
+    case '@': { static const uint8_t c[5] = {0x32, 0x49, 0x79, 0x41, 0x3E}; return c; }
+    case '"': { static const uint8_t c[5] = {0x00, 0x07, 0x00, 0x07, 0x00}; return c; }
+    case '\'': { static const uint8_t c[5] = {0x00, 0x00, 0x07, 0x00, 0x00}; return c; }
+    case '~': { static const uint8_t c[5] = {0x08, 0x04, 0x08, 0x10, 0x08}; return c; }
+    case '^': { static const uint8_t c[5] = {0x04, 0x02, 0x01, 0x02, 0x04}; return c; }
+    default: return empty;
+  }
+}
+
+} // namespace utf8
 
 struct LxDiagnostic : public std::runtime_error {
   std::string kind;
@@ -414,6 +884,7 @@ struct LxfShadowFrame {
   float sample_pcf(const std::vector<float>& smap, LxfVec3 wp, double ndl) const {
     if (!active || smap.empty()) return 1.0f;
     double sx, sy, sz; project(wp, sx, sy, sz);
+    if (sz < 0.0 || sz > 1.0) return 1.0f;
     int ix = int(std::floor(sx)), iy = int(std::floor(sy));
     if (ix < 1 || iy < 1 || ix >= res - 1 || iy >= res - 1) return 1.0f;
     float bias = float(0.0045 + 0.009 * (1.0 - std::clamp(ndl, 0.0, 1.0)));
@@ -503,7 +974,7 @@ static inline void lxf_raster_tri_hdr(FastGameFB& g, const LxfClipVert& v0, cons
       double w2 = 1.0 - w0 - w1;
       if (w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6) {
         float iz = float(w0 * iz0 + w1 * iz1 + w2 * iz2);
-        if (iz >= min_iz) {
+        if (iz > 1e-6f && iz >= min_iz) {
           size_t idx = ro + x;
           if (iz > g.inv_depth[idx]) {
             g.inv_depth[idx] = iz;
@@ -599,7 +1070,13 @@ static inline void lxf_apply_bloom(FastGameFB& g) {
       float sr = 0, sg = 0, sb = 0;
       for (int sy = sy0; sy < sy1; sy += 2) {
         size_t ro = size_t(sy) * rw * 3;
-        for (int sx = sx0; sx < sx1; sx += 2) { size_t ci = ro + sx * 3; sr += g.hdr_rgb[ci]; sg += g.hdr_rgb[ci + 1]; sb += g.hdr_rgb[ci + 2]; cnt++; }
+        for (int sx = sx0; sx < sx1; sx += 2) {
+          size_t ci = ro + sx * 3;
+          float rr = g.hdr_rgb[ci], gg = g.hdr_rgb[ci + 1], bb = g.hdr_rgb[ci + 2];
+          if (std::isfinite(rr) && std::isfinite(gg) && std::isfinite(bb)) {
+            sr += std::max(0.0f, rr); sg += std::max(0.0f, gg); sb += std::max(0.0f, bb); cnt++;
+          }
+        }
       }
       if (cnt > 0) { float iv = 1.0f / cnt; sr *= iv; sg *= iv; sb *= iv; }
       float lum = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb, wt = 0.0f;
@@ -706,7 +1183,9 @@ static inline void lxf_flush_3d(FastGameFB& g) {
     LxfVec3 sc = lxf_world_to_cam(g, {g.camera_x + ldir.x * 120, g.camera_y + ldir.y * 120, g.camera_z + ldir.z * 120});
     LxfScreenPt sp{};
     if (sc.z > 1.0 && lxf_proj_dim(g, sc, g.render_w, g.render_h, sp)) {
-      float rad = float(g.render_h) * 0.16f, ir2 = 1.0f / (rad * rad);
+      float rad = float(g.render_h) * 0.16f;
+      if (rad >= 1.0f) {
+      float ir2 = 1.0f / (rad * rad);
       for (int y = std::max(0, int(sp.y - rad)); y <= std::min(g.render_h - 1, int(sp.y + rad)); ++y)
         for (int x = std::max(0, int(sp.x - rad)); x <= std::min(g.render_w - 1, int(sp.x + rad)); ++x) {
           float dx = float(x - sp.x), dy = float(y - sp.y), d2 = (dx * dx + dy * dy) * ir2;
@@ -715,6 +1194,7 @@ static inline void lxf_flush_3d(FastGameFB& g) {
           size_t di = (size_t(y) * g.render_w + x) * 3;
           g.hdr_rgb[di] += add * float(g.light_r); g.hdr_rgb[di + 1] += add * float(g.light_g); g.hdr_rgb[di + 2] += add * float(g.light_b);
         }
+      }
     }
   }
   g.sky_drawn_in_pass = false;
@@ -783,6 +1263,9 @@ static inline void lxf_flush_3d(FastGameFB& g) {
         lg = (g.hdr_rgb[r0 + 1] + g.hdr_rgb[r0 + 4] + g.hdr_rgb[r1 + 1] + g.hdr_rgb[r1 + 4]) * 0.25f;
         lb = (g.hdr_rgb[r0 + 2] + g.hdr_rgb[r0 + 5] + g.hdr_rgb[r1 + 2] + g.hdr_rgb[r1 + 5]) * 0.25f;
       }
+      if (!std::isfinite(lr)) lr = 0.0f;
+      if (!std::isfinite(lg)) lg = 0.0f;
+      if (!std::isfinite(lb)) lb = 0.0f;
       if (g.tonemap_enabled) {
         float vx = (x + 0.5f) * iw * 2.0f - 1.0f;
         float vig = 1.0f - 0.13f * std::clamp(vx * vx + vy * vy, 0.0f, 1.5f);
@@ -1011,7 +1494,7 @@ static LRESULT CALLBACK lx_fast_win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 
 // ---- Lexer ----
 enum class Tok {
-  K_PACKAGE, K_IMPORT, K_FN, K_CLASS, K_ENUM, K_MATCH, K_CASE, K_DEFAULT,
+  K_PACKAGE, K_IMPORT, K_EXPORT, K_FN, K_CLASS, K_ENUM, K_MATCH, K_CASE, K_DEFAULT,
   K_TRY, K_CATCH, K_THROW, K_RETURN, K_IF, K_ELSE, K_WHILE, K_FOR, K_IN, K_BREAK, K_CONTINUE,
   K_NEW, K_THIS, K_TRUE, K_FALSE, K_NULL_KW, K_VAR, K_CONST,
   K_TY_INT, K_TY_FLOAT, K_TY_STR, K_TY_BOOL, K_TY_VOID,
@@ -1077,10 +1560,34 @@ static std::vector<Token> tokenize(const std::string& src, const std::string& fi
           if (esc == 'n') s.push_back('\n');
           else if (esc == 'r') s.push_back('\r');
           else if (esc == 't') s.push_back('\t');
+          else if (esc == 'b') s.push_back('\b');
+          else if (esc == 'f') s.push_back('\f');
           else if (esc == '\\') s.push_back('\\');
           else if (esc == '"') s.push_back('"');
+          else if (esc == '\'') s.push_back('\'');
           else if (esc == '0') s.push_back('\0');
-          else throw LxDiagnostic("SyntaxError", std::string("unknown escape sequence '\\") + esc + "'", file, line, col - 1, 2);
+          else if (esc == 'x') {
+            std::string hx;
+            for (int k = 0; k < 2 && i < src.size() && std::isxdigit(static_cast<unsigned char>(peek())); ++k) hx.push_back(adv());
+            if (hx.size() != 2) throw LxDiagnostic("SyntaxError", "invalid \\xHH hex escape", file, line, col - 1, 2);
+            s.push_back(static_cast<char>(std::stoul(hx, nullptr, 16)));
+          } else if (esc == 'u') {
+            if (peek() != '{') throw LxDiagnostic("SyntaxError", "expected '{' after \\u", file, line, col - 1, 2);
+            adv();
+            std::string hx;
+            while (i < src.size() && peek() != '}') {
+              char hc = adv();
+              if (!std::isxdigit(static_cast<unsigned char>(hc)))
+                throw LxDiagnostic("SyntaxError", "invalid digit in \\u{...} escape", file, line, col - 1, 1);
+              hx.push_back(hc);
+            }
+            if (peek() != '}') throw LxDiagnostic("SyntaxError", "unterminated \\u{...} escape", file, line, col - 1, 1);
+            adv();
+            if (hx.empty() || hx.size() > 6) throw LxDiagnostic("SyntaxError", "invalid \\u{...} codepoint", file, line, col - 1, 2);
+            uint32_t cp = static_cast<uint32_t>(std::stoul(hx, nullptr, 16));
+            if (cp > 0x10FFFF) throw LxDiagnostic("SyntaxError", "Unicode codepoint out of range", file, line, col - 1, 2);
+            utf8::append_cp(s, cp);
+          } else throw LxDiagnostic("SyntaxError", std::string("unknown escape sequence '\\") + esc + "'", file, line, col - 1, 2);
         } else if (ch == '\n') {
           throw LxDiagnostic("SyntaxError", "unterminated string literal", file, sl, sc, 1, "You might have forgotten a closing '\"' quote.");
         } else {
@@ -1096,15 +1603,41 @@ static std::vector<Token> tokenize(const std::string& src, const std::string& fi
       if (c == '0' && (peek(1) == 'x' || peek(1) == 'X')) {
         adv(); adv();
         std::string hx;
-        while (std::isxdigit(static_cast<unsigned char>(peek()))) hx.push_back(adv());
+        while (std::isxdigit(static_cast<unsigned char>(peek())) || peek() == '_') {
+          char nc = adv();
+          if (nc != '_') hx.push_back(nc);
+        }
         if (hx.empty()) throw LxDiagnostic("SyntaxError", "invalid hex literal", file, sl, sc, 2);
         out.push_back(Token{Tok::K_INT, "0x" + hx, std::stoll(hx, nullptr, 16), 0.0, sl, sc});
+        continue;
+      }
+      if (c == '0' && (peek(1) == 'b' || peek(1) == 'B')) {
+        adv(); adv();
+        std::string bn;
+        while (peek() == '0' || peek() == '1' || peek() == '_') {
+          char nc = adv();
+          if (nc != '_') bn.push_back(nc);
+        }
+        if (bn.empty()) throw LxDiagnostic("SyntaxError", "invalid binary literal", file, sl, sc, 2);
+        out.push_back(Token{Tok::K_INT, "0b" + bn, std::stoll(bn, nullptr, 2), 0.0, sl, sc});
+        continue;
+      }
+      if (c == '0' && (peek(1) == 'o' || peek(1) == 'O')) {
+        adv(); adv();
+        std::string oc;
+        while ((peek() >= '0' && peek() <= '7') || peek() == '_') {
+          char nc = adv();
+          if (nc != '_') oc.push_back(nc);
+        }
+        if (oc.empty()) throw LxDiagnostic("SyntaxError", "invalid octal literal", file, sl, sc, 2);
+        out.push_back(Token{Tok::K_INT, "0o" + oc, std::stoll(oc, nullptr, 8), 0.0, sl, sc});
         continue;
       }
       std::string num;
       bool is_f = false;
       while (i < src.size()) {
         if (std::isdigit(static_cast<unsigned char>(peek()))) num.push_back(adv());
+        else if (peek() == '_') adv();
         else if (peek() == '.' && !is_f && std::isdigit(static_cast<unsigned char>(peek(1)))) {
           is_f = true;
           num.push_back(adv());
@@ -1114,12 +1647,13 @@ static std::vector<Token> tokenize(const std::string& src, const std::string& fi
       else out.push_back(Token{Tok::K_INT, num, std::stoll(num), 0.0, sl, sc});
       continue;
     }
-    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_' || static_cast<unsigned char>(c) >= 0xC2) {
       std::string w;
-      while (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_') w.push_back(adv());
+      while (i < src.size() && (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_' || static_cast<unsigned char>(peek()) >= 0x80)) w.push_back(adv());
       Tok k = Tok::K_IDENT;
       if (w == "package") k = Tok::K_PACKAGE;
       else if (w == "import") k = Tok::K_IMPORT;
+      else if (w == "export") k = Tok::K_EXPORT;
       else if (w == "fn") k = Tok::K_FN;
       else if (w == "class") k = Tok::K_CLASS;
       else if (w == "enum") k = Tok::K_ENUM;
@@ -1291,7 +1825,7 @@ class Parser {
   std::string expect_member_name() {
     const Token& t = adv();
     if (t.type == Tok::K_IDENT) return t.text;
-    if (!t.text.empty() && (std::isalpha(static_cast<unsigned char>(t.text[0])) || t.text[0] == '_')) {
+    if (!t.text.empty() && (std::isalpha(static_cast<unsigned char>(t.text[0])) || t.text[0] == '_' || static_cast<unsigned char>(t.text[0]) >= 0xC2)) {
       return t.text;
     }
     throw LxDiagnostic("SyntaxError", "expected member name, found '" + t.text + "'",
@@ -1350,7 +1884,8 @@ public:
       expect(Tok::K_SEMI, "';' after import");
     }
     while (!check(Tok::K_END)) {
-      if (check(Tok::K_ENUM)) p.enums.push_back(parse_enum());
+      if (check(Tok::K_EXPORT)) { adv(); p.functions.push_back(parse_fn()); }
+      else if (check(Tok::K_ENUM)) p.enums.push_back(parse_enum());
       else if (check(Tok::K_FN)) p.functions.push_back(parse_fn());
       else if (check(Tok::K_CLASS)) p.classes.push_back(parse_class());
       else p.top_stmts.push_back(parse_stmt());
@@ -1804,6 +2339,7 @@ struct ThrowSig { std::string msg; };
 
 struct Env : public std::enable_shared_from_this<Env> {
   std::map<std::string, Value> vars;
+  std::set<std::string> consts;
   std::shared_ptr<Env> parent;
   explicit Env(std::shared_ptr<Env> p = nullptr) : parent(std::move(p)) {}
   std::shared_ptr<Env> find(const std::string& name) {
@@ -1841,7 +2377,13 @@ class VM {
   std::vector<std::weak_ptr<LxMap>> tracked_maps;
   std::vector<std::weak_ptr<LxInstance>> tracked_insts;
   size_t gc_runs = 0;
+  size_t gc_freed = 0;
+  size_t gc_peak_bytes = 0;
+  size_t gc_threshold = 4u * 1024u * 1024u;
+  bool gc_paused = false;
+  uint64_t gc_last_pause_us = 0;
   std::string current_file;
+  std::map<std::string, Value> stdlib_registry;
 
   static std::mt19937_64& rng() {
     static std::mt19937_64 gen(static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -1850,16 +2392,43 @@ class VM {
 
   size_t live_count() {
     size_t c = 0;
+    size_t pruned = 0;
     for (auto it = tracked_arrays.begin(); it != tracked_arrays.end();) {
-      if (it->expired()) it = tracked_arrays.erase(it); else { ++c; ++it; }
+      if (it->expired()) { it = tracked_arrays.erase(it); ++pruned; } else { ++c; ++it; }
     }
     for (auto it = tracked_maps.begin(); it != tracked_maps.end();) {
-      if (it->expired()) it = tracked_maps.erase(it); else { ++c; ++it; }
+      if (it->expired()) { it = tracked_maps.erase(it); ++pruned; } else { ++c; ++it; }
     }
     for (auto it = tracked_insts.begin(); it != tracked_insts.end();) {
-      if (it->expired()) it = tracked_insts.erase(it); else { ++c; ++it; }
+      if (it->expired()) { it = tracked_insts.erase(it); ++pruned; } else { ++c; ++it; }
     }
+    gc_freed += pruned;
+    size_t est_bytes = c * 64;
+    if (est_bytes > gc_peak_bytes) gc_peak_bytes = est_bytes;
     return c;
+  }
+
+  size_t gc_collect_now() {
+    auto t0 = std::chrono::steady_clock::now();
+    size_t live = live_count();
+    gc_runs++;
+    auto t1 = std::chrono::steady_clock::now();
+    gc_last_pause_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+    return live;
+  }
+
+  std::string gc_report() {
+    size_t live = live_count();
+    size_t bytes = live * 64;
+    return "[Lityx GC] live=" + std::to_string(live) +
+           " bytes=" + std::to_string(bytes) +
+           " peak=" + std::to_string(gc_peak_bytes) +
+           " threshold=" + std::to_string(gc_threshold) +
+           " collections=" + std::to_string(gc_runs) +
+           " freed=" + std::to_string(gc_freed) +
+           " pause_us=" + std::to_string(gc_last_pause_us) +
+           " paused=" + (gc_paused ? "true" : "false");
   }
 
   void validate_package(const Program& prog, const std::string& fpath) {
@@ -2109,7 +2678,7 @@ class VM {
     });
     root->vars["len"] = fn_val([](const std::vector<Value>& a) -> Value {
       if (a.empty()) return int64_t(0);
-      if (a[0].is_str()) return int64_t(std::get<std::string>(a[0].v).size());
+      if (a[0].is_str()) return utf8::char_count(std::get<std::string>(a[0].v));
       if (std::holds_alternative<std::shared_ptr<LxArray>>(a[0].v))
         return int64_t(std::get<std::shared_ptr<LxArray>>(a[0].v)->items.size());
       if (std::holds_alternative<std::shared_ptr<LxMap>>(a[0].v))
@@ -2194,13 +2763,30 @@ class VM {
     root->vars["input"] = io_mod->entries["input"];
 
     auto gc_mod = make_module();
-    gc_mod->entries["collect"] = fn_val([this](const auto&) -> Value { gc_runs++; live_count(); return Value(); });
+    gc_mod->entries["collect"] = fn_val([this](const auto&) -> Value { gc_collect_now(); return Value(); });
     gc_mod->entries["stats"] = fn_val([this](const auto&) -> Value {
-      std::cout << "[Lityx GC] live=" << live_count() << " collections=" << gc_runs << "\n";
+      std::cout << gc_report() << "\n";
       return Value();
     });
+    gc_mod->entries["report"] = fn_val([this](const auto&) -> Value { return gc_report(); });
     gc_mod->entries["live_count"] = fn_val([this](const auto&) -> Value { return static_cast<int64_t>(live_count()); });
     gc_mod->entries["bytes"] = fn_val([this](const auto&) -> Value { return static_cast<int64_t>(live_count() * 64); });
+    gc_mod->entries["peak_bytes"] = fn_val([this](const auto&) -> Value { live_count(); return static_cast<int64_t>(gc_peak_bytes); });
+    gc_mod->entries["total_freed"] = fn_val([this](const auto&) -> Value { live_count(); return static_cast<int64_t>(gc_freed); });
+    gc_mod->entries["collections"] = fn_val([this](const auto&) -> Value { return static_cast<int64_t>(gc_runs); });
+    gc_mod->entries["pause"] = fn_val([this](const auto&) -> Value { gc_paused = true; return Value(); });
+    gc_mod->entries["resume"] = fn_val([this](const auto&) -> Value {
+      gc_paused = false;
+      if (live_count() * 64 >= gc_threshold) gc_collect_now();
+      return Value();
+    });
+    gc_mod->entries["is_paused"] = fn_val([this](const auto&) -> Value { return gc_paused; });
+    gc_mod->entries["set_threshold"] = fn_val([this](const auto& a) -> Value {
+      int64_t v = a.empty() ? 0 : a[0].as_int();
+      constexpr size_t min_t = 64u * 1024u;
+      gc_threshold = (v > 0 && static_cast<size_t>(v) > min_t) ? static_cast<size_t>(v) : min_t;
+      return Value();
+    });
     root->vars["gc"] = gc_mod;
 
     auto sys_mod = make_module();
@@ -2802,49 +3388,6 @@ class VM {
       g->rgb[idx + 1] = static_cast<uint8_t>(std::clamp<int64_t>(gr, 0, 255));
       g->rgb[idx + 2] = static_cast<uint8_t>(std::clamp<int64_t>(b, 0, 255));
     };
-    auto glyph = [](char ch) -> const uint8_t* {
-      static const uint8_t empty[5] = {0, 0, 0, 0, 0};
-      static const uint8_t digits[10][5] = {
-          {0x3E, 0x51, 0x49, 0x45, 0x3E}, {0x00, 0x42, 0x7F, 0x40, 0x00},
-          {0x42, 0x61, 0x51, 0x49, 0x46}, {0x21, 0x41, 0x45, 0x4B, 0x31},
-          {0x18, 0x14, 0x12, 0x7F, 0x10}, {0x27, 0x45, 0x45, 0x45, 0x39},
-          {0x3C, 0x4A, 0x49, 0x49, 0x30}, {0x01, 0x71, 0x09, 0x05, 0x03},
-          {0x36, 0x49, 0x49, 0x49, 0x36}, {0x06, 0x49, 0x49, 0x29, 0x1E}};
-      static const uint8_t upper[26][5] = {
-          {0x7E, 0x11, 0x11, 0x11, 0x7E}, {0x7F, 0x49, 0x49, 0x49, 0x36},
-          {0x3E, 0x41, 0x41, 0x41, 0x22}, {0x7F, 0x41, 0x41, 0x22, 0x1C},
-          {0x7F, 0x49, 0x49, 0x49, 0x41}, {0x7F, 0x09, 0x09, 0x09, 0x01},
-          {0x3E, 0x41, 0x49, 0x49, 0x7A}, {0x7F, 0x08, 0x08, 0x08, 0x7F},
-          {0x00, 0x41, 0x7F, 0x41, 0x00}, {0x20, 0x40, 0x41, 0x3F, 0x01},
-          {0x7F, 0x08, 0x14, 0x22, 0x41}, {0x7F, 0x40, 0x40, 0x40, 0x40},
-          {0x7F, 0x02, 0x0C, 0x02, 0x7F}, {0x7F, 0x04, 0x08, 0x10, 0x7F},
-          {0x3E, 0x41, 0x41, 0x41, 0x3E}, {0x7F, 0x09, 0x09, 0x09, 0x06},
-          {0x3E, 0x41, 0x51, 0x21, 0x5E}, {0x7F, 0x09, 0x19, 0x29, 0x46},
-          {0x46, 0x49, 0x49, 0x49, 0x31}, {0x01, 0x01, 0x7F, 0x01, 0x01},
-          {0x3F, 0x40, 0x40, 0x40, 0x3F}, {0x1F, 0x20, 0x40, 0x20, 0x1F},
-          {0x3F, 0x40, 0x38, 0x40, 0x3F}, {0x63, 0x14, 0x08, 0x14, 0x63},
-          {0x07, 0x08, 0x70, 0x08, 0x07}, {0x61, 0x51, 0x49, 0x45, 0x43}};
-      if (ch >= '0' && ch <= '9') return digits[ch - '0'];
-      char u = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-      if (u >= 'A' && u <= 'Z') return upper[u - 'A'];
-      if (ch == ':') { static const uint8_t c[5] = {0x00, 0x36, 0x36, 0x00, 0x00}; return c; }
-      if (ch == '-') { static const uint8_t c[5] = {0x08, 0x08, 0x08, 0x08, 0x08}; return c; }
-      if (ch == '+') { static const uint8_t c[5] = {0x08, 0x08, 0x3E, 0x08, 0x08}; return c; }
-      if (ch == '!') { static const uint8_t c[5] = {0x00, 0x00, 0x5F, 0x00, 0x00}; return c; }
-      if (ch == '.') { static const uint8_t c[5] = {0x00, 0x60, 0x60, 0x00, 0x00}; return c; }
-      if (ch == ',') { static const uint8_t c[5] = {0x00, 0x50, 0x30, 0x00, 0x00}; return c; }
-      if (ch == '/') { static const uint8_t c[5] = {0x20, 0x10, 0x08, 0x04, 0x02}; return c; }
-      if (ch == '|') { static const uint8_t c[5] = {0x00, 0x00, 0x7F, 0x00, 0x00}; return c; }
-      if (ch == '[') { static const uint8_t c[5] = {0x00, 0x7F, 0x41, 0x41, 0x00}; return c; }
-      if (ch == ']') { static const uint8_t c[5] = {0x00, 0x41, 0x41, 0x7F, 0x00}; return c; }
-      if (ch == '(') { static const uint8_t c[5] = {0x00, 0x1C, 0x22, 0x41, 0x00}; return c; }
-      if (ch == ')') { static const uint8_t c[5] = {0x00, 0x41, 0x22, 0x1C, 0x00}; return c; }
-      if (ch == '%') { static const uint8_t c[5] = {0x23, 0x13, 0x08, 0x64, 0x62}; return c; }
-      if (ch == '?') { static const uint8_t c[5] = {0x02, 0x01, 0x51, 0x09, 0x06}; return c; }
-      if (ch == '_') { static const uint8_t c[5] = {0x40, 0x40, 0x40, 0x40, 0x40}; return c; }
-      if (ch == '*') { static const uint8_t c[5] = {0x14, 0x08, 0x3E, 0x08, 0x14}; return c; }
-      return empty;
-    };
 
     auto ligame_mod = make_module();
     auto upper_str = [](std::string k) {
@@ -3127,14 +3670,38 @@ class VM {
       }
       return Value();
     });
-    ligame_mod->entries["line"] = fn_val([put_px](const auto& a) -> Value {
-      if (a.size() < 7) return Value();
-      int64_t x1 = a[0].as_int(), y1 = a[1].as_int(), x2 = a[2].as_int(), y2 = a[3].as_int();
+    auto clip_seg_2d = [](double& x1, double& y1, double& x2, double& y2,
+                          double minx, double miny, double maxx, double maxy) -> bool {
+      double dx = x2 - x1, dy = y2 - y1;
+      double t0 = 0.0, t1 = 1.0;
+      auto ce = [&](double p, double q) -> bool {
+        if (std::fabs(p) < 1e-12) return q >= 0.0;
+        double r = q / p;
+        if (p < 0.0) { if (r > t1) return false; if (r > t0) t0 = r; }
+        else         { if (r < t0) return false; if (r < t1) t1 = r; }
+        return true;
+      };
+      if (!ce(-dx, x1 - minx) || !ce(dx, maxx - x1) || !ce(-dy, y1 - miny) || !ce(dy, maxy - y1))
+        return false;
+      double nx1 = x1 + t0 * dx, ny1 = y1 + t0 * dy;
+      double nx2 = x1 + t1 * dx, ny2 = y1 + t1 * dy;
+      x1 = nx1; y1 = ny1; x2 = nx2; y2 = ny2;
+      return true;
+    };
+    ligame_mod->entries["line"] = fn_val([g, put_px, clip_seg_2d](const auto& a) -> Value {
+      if (!g->initialized || g->width <= 0 || g->height <= 0 || a.size() < 7) return Value();
+      double fx1 = static_cast<double>(a[0].as_int()), fy1 = static_cast<double>(a[1].as_int());
+      double fx2 = static_cast<double>(a[2].as_int()), fy2 = static_cast<double>(a[3].as_int());
+      if (!clip_seg_2d(fx1, fy1, fx2, fy2, 0.0, 0.0,
+                       static_cast<double>(g->width - 1), static_cast<double>(g->height - 1)))
+        return Value();
+      int64_t x1 = static_cast<int64_t>(std::llround(fx1)), y1 = static_cast<int64_t>(std::llround(fy1));
+      int64_t x2 = static_cast<int64_t>(std::llround(fx2)), y2 = static_cast<int64_t>(std::llround(fy2));
       int64_t r = a[4].as_int(), gr = a[5].as_int(), b = a[6].as_int();
       int64_t dx = std::llabs(x2 - x1), sx = x1 < x2 ? 1 : -1;
       int64_t dy = -std::llabs(y2 - y1), sy = y1 < y2 ? 1 : -1;
-      int64_t err = dx + dy;
-      for (;;) {
+      int64_t err = dx + dy, max_steps = dx - dy + 2;
+      for (int64_t steps = 0; steps < max_steps; ++steps) {
         put_px(x1, y1, r, gr, b);
         if (x1 == x2 && y1 == y2) break;
         int64_t e2 = 2 * err;
@@ -3143,18 +3710,38 @@ class VM {
       }
       return Value();
     });
-    ligame_mod->entries["line_thick"] = fn_val([put_px](const auto& a) -> Value {
-      if (a.size() < 8) return Value();
-      int64_t x1 = a[0].as_int(), y1 = a[1].as_int(), x2 = a[2].as_int(), y2 = a[3].as_int();
-      int64_t rad = std::max<int64_t>(0, (a[4].as_int() - 1) / 2);
+    ligame_mod->entries["line_thick"] = fn_val([g, put_px, clip_seg_2d](const auto& a) -> Value {
+      if (!g->initialized || g->width <= 0 || g->height <= 0 || a.size() < 8) return Value();
+      int64_t max_rad = std::min<int64_t>(256, std::max<int64_t>(g->width, g->height));
+      int64_t rad = std::clamp<int64_t>((a[4].as_int() - 1) / 2, 0, max_rad);
+      double fx1 = static_cast<double>(a[0].as_int()), fy1 = static_cast<double>(a[1].as_int());
+      double fx2 = static_cast<double>(a[2].as_int()), fy2 = static_cast<double>(a[3].as_int());
+      if (!clip_seg_2d(fx1, fy1, fx2, fy2, static_cast<double>(-rad), static_cast<double>(-rad),
+                       static_cast<double>(g->width - 1 + rad), static_cast<double>(g->height - 1 + rad)))
+        return Value();
+      int64_t x1 = static_cast<int64_t>(std::llround(fx1)), y1 = static_cast<int64_t>(std::llround(fy1));
+      int64_t x2 = static_cast<int64_t>(std::llround(fx2)), y2 = static_cast<int64_t>(std::llround(fy2));
       int64_t r = a[5].as_int(), gr = a[6].as_int(), b = a[7].as_int();
       int64_t dx = std::llabs(x2 - x1), sx = x1 < x2 ? 1 : -1;
       int64_t dy = -std::llabs(y2 - y1), sy = y1 < y2 ? 1 : -1;
-      int64_t err = dx + dy, r2 = rad * rad;
-      for (;;) {
-        for (int64_t oy = -rad; oy <= rad; ++oy)
-          for (int64_t ox = -rad; ox <= rad; ++ox)
-            if (ox * ox + oy * oy <= r2) put_px(x1 + ox, y1 + oy, r, gr, b);
+      int64_t err = dx + dy, r2 = rad * rad, max_steps = dx - dy + 2;
+      auto stamp = [&](int64_t cx, int64_t cy) {
+        int64_t oy0 = std::max<int64_t>(-rad, -cy), oy1 = std::min<int64_t>(rad, g->height - 1 - cy);
+        int64_t ox0 = std::max<int64_t>(-rad, -cx), ox1 = std::min<int64_t>(rad, g->width - 1 - cx);
+        for (int64_t oy = oy0; oy <= oy1; ++oy)
+          for (int64_t ox = ox0; ox <= ox1; ++ox)
+            if (ox * ox + oy * oy <= r2) put_px(cx + ox, cy + oy, r, gr, b);
+      };
+      const int64_t stride = rad > 16 ? std::max<int64_t>(1, rad / 6) : 1;
+      int64_t last_sx = x1, last_sy = y1;
+      stamp(x1, y1);
+      for (int64_t steps = 0; steps < max_steps; ++steps) {
+        if ((x1 == x2 && y1 == y2) ||
+            std::llabs(x1 - last_sx) >= stride || std::llabs(y1 - last_sy) >= stride) {
+          stamp(x1, y1);
+          last_sx = x1;
+          last_sy = y1;
+        }
         if (x1 == x2 && y1 == y2) break;
         int64_t e2 = 2 * err;
         if (e2 >= dy) { err += dy; x1 += sx; }
@@ -3166,7 +3753,8 @@ class VM {
       if (a.size() < 11) return Value();
       int64_t x = a[0].as_int(), y = a[1].as_int(), w = a[2].as_int(), h = a[3].as_int();
       if (w <= 0 || h <= 0) return Value();
-      double t = std::clamp(a[4].as_double(), 0.0, 1.0);
+      double raw_t = a[4].as_double();
+      double t = std::isfinite(raw_t) ? std::clamp(raw_t, 0.0, 1.0) : 0.0;
       int64_t fgr = a[5].as_int(), fgg = a[6].as_int(), fgb = a[7].as_int();
       int64_t bgr = a[8].as_int(), bgg = a[9].as_int(), bgb = a[10].as_int();
       for (int64_t py = y; py < y + h; ++py)
@@ -3193,13 +3781,15 @@ class VM {
       for (int64_t py = y; py < y + h; ++py) { put_px(x, py, br, bg, bb); put_px(x + w - 1, py, br, bg, bb); }
       return Value();
     });
-    ligame_mod->entries["text"] = fn_val([put_px, glyph](const auto& a) -> Value {
+    ligame_mod->entries["text"] = fn_val([put_px](const auto& a) -> Value {
       if (a.size() < 6) return Value();
       int64_t cx = a[0].as_int(), y = a[1].as_int();
       std::string msg = a[2].to_str();
       int64_t r = a[3].as_int(), gr = a[4].as_int(), b = a[5].as_int();
-      for (char ch : msg) {
-        const uint8_t* cols = glyph(ch);
+      size_t pos = 0;
+      while (pos < msg.size()) {
+        uint32_t cp = utf8::decode_next(msg.data(), msg.size(), pos);
+        const uint8_t* cols = utf8::glyph_5x7_cp(cp);
         for (int c = 0; c < 5; ++c)
           for (int row = 0; row < 7; ++row)
             if ((cols[c] >> row) & 1) put_px(cx + c, y + row, r, gr, b);
@@ -3207,14 +3797,16 @@ class VM {
       }
       return Value();
     });
-    ligame_mod->entries["text_scaled"] = fn_val([put_px, glyph](const auto& a) -> Value {
+    ligame_mod->entries["text_scaled"] = fn_val([put_px](const auto& a) -> Value {
       if (a.size() < 7) return Value();
       int64_t cx = a[0].as_int(), y = a[1].as_int();
       std::string msg = a[2].to_str();
       int64_t sc = std::max<int64_t>(1, std::min<int64_t>(a[3].as_int(), 12));
       int64_t r = a[4].as_int(), gr = a[5].as_int(), b = a[6].as_int();
-      for (char ch : msg) {
-        const uint8_t* cols = glyph(ch);
+      size_t pos = 0;
+      while (pos < msg.size()) {
+        uint32_t cp = utf8::decode_next(msg.data(), msg.size(), pos);
+        const uint8_t* cols = utf8::glyph_5x7_cp(cp);
         for (int c = 0; c < 5; ++c)
           for (int row = 0; row < 7; ++row)
             if ((cols[c] >> row) & 1)
@@ -3225,15 +3817,17 @@ class VM {
       }
       return Value();
     });
-    ligame_mod->entries["text_center"] = fn_val([put_px, glyph](const auto& a) -> Value {
+    ligame_mod->entries["text_center"] = fn_val([put_px](const auto& a) -> Value {
       if (a.size() < 7) return Value();
       std::string msg = a[2].to_str();
       int64_t sc = std::max<int64_t>(1, std::min<int64_t>(a[3].as_int(), 12));
-      int64_t total_w = static_cast<int64_t>(msg.size()) * 6 * sc - sc;
+      int64_t total_w = utf8::char_count(msg) * 6 * sc - sc;
       int64_t cx = a[0].as_int() - total_w / 2, y = a[1].as_int();
       int64_t r = a[4].as_int(), gr = a[5].as_int(), b = a[6].as_int();
-      for (char ch : msg) {
-        const uint8_t* cols = glyph(ch);
+      size_t pos = 0;
+      while (pos < msg.size()) {
+        uint32_t cp = utf8::decode_next(msg.data(), msg.size(), pos);
+        const uint8_t* cols = utf8::glyph_5x7_cp(cp);
         for (int c = 0; c < 5; ++c)
           for (int row = 0; row < 7; ++row)
             if ((cols[c] >> row) & 1)
@@ -3278,6 +3872,7 @@ class VM {
         double dx = a[0].as_double() - g->camera_x;
         double dy = a[1].as_double() - g->camera_y;
         double dz = a[2].as_double() - g->camera_z;
+        if (dx * dx + dy * dy + dz * dz < 1e-12) return Value();
         double horiz = std::sqrt(dx * dx + dz * dz);
         g->camera_yaw = std::atan2(dx, -dz) * LXF_RAD2DEG;
         g->camera_pitch = std::clamp(std::atan2(dy, horiz) * LXF_RAD2DEG, -89.0, 89.0);
@@ -3750,9 +4345,12 @@ class VM {
           LxfVec3 pb = lxf_rot({t.x2 * sx, t.y2 * sy, t.z2 * sz}, rx, ry, rz);
           LxfVec3 pc = lxf_rot({t.x3 * sx, t.y3 * sy, t.z3 * sz}, rx, ry, rz);
           pa.x += tx; pa.y += ty; pa.z += tz; pb.x += tx; pb.y += ty; pb.z += tz; pc.x += tx; pc.y += ty; pc.z += tz;
-          LxfVec3 na = t.has_normals ? lxf_norm(lxf_rot(t.n1, rx, ry, rz)) : lxf_norm(lxf_cross(lxf_sub(pb, pa), lxf_sub(pc, pa)));
-          LxfVec3 nb = t.has_normals ? lxf_norm(lxf_rot(t.n2, rx, ry, rz)) : na;
-          LxfVec3 nc = t.has_normals ? lxf_norm(lxf_rot(t.n3, rx, ry, rz)) : na;
+          double isx = std::abs(sx) > 1e-8 ? 1.0 / sx : 0.0;
+          double isy = std::abs(sy) > 1e-8 ? 1.0 / sy : 0.0;
+          double isz = std::abs(sz) > 1e-8 ? 1.0 / sz : 0.0;
+          LxfVec3 na = t.has_normals ? lxf_norm(lxf_rot({t.n1.x * isx, t.n1.y * isy, t.n1.z * isz}, rx, ry, rz)) : lxf_norm(lxf_cross(lxf_sub(pb, pa), lxf_sub(pc, pa)));
+          LxfVec3 nb = t.has_normals ? lxf_norm(lxf_rot({t.n2.x * isx, t.n2.y * isy, t.n2.z * isz}, rx, ry, rz)) : na;
+          LxfVec3 nc = t.has_normals ? lxf_norm(lxf_rot({t.n3.x * isx, t.n3.y * isy, t.n3.z * isz}, rx, ry, rz)) : na;
           lxf_submit_tri_full(*g, pa, pb, pc, na, nb, nc, t.u1, t.v1, t.u2, t.v2, t.u3, t.v3, t.r, t.g, t.b, false, false, true);
         }
       }
@@ -3834,8 +4432,8 @@ class VM {
       std::memcpy(&off, hdr + 10, 4); std::memcpy(&dib, hdr + 14, 4);
       std::memcpy(&w, hdr + 18, 4); std::memcpy(&h, hdr + 22, 4);
       std::memcpy(&bpp, hdr + 28, 2); std::memcpy(&comp, hdr + 30, 4);
-      if (dib < 40 || w <= 0 || w > 2048 || h == 0 || std::abs(h) > 2048 || (bpp != 24 && bpp != 32) || comp != 0) return int64_t(0);
-      int ah = std::abs(h); bool td = h < 0;
+      if (dib < 40 || w <= 0 || w > 2048 || h == 0 || h < -2048 || h > 2048 || (bpp != 24 && bpp != 32) || comp != 0 || off < 54) return int64_t(0);
+      bool td = h < 0; int ah = td ? -h : h;
       if (g->textures.empty()) g->textures.emplace_back();
       LxfTexture tex; tex.width = w; tex.height = ah; tex.rgba.assign(size_t(w) * ah * 4, 255); tex.alive = true;
       uint32_t bp = bpp / 8, rb = ((uint32_t(w) * bp) + 3u) & ~3u;
@@ -3924,21 +4522,32 @@ class VM {
     });
     ligame_mod->entries["collide_aabb3d"] = fn_val([](const auto& a) -> Value {
       if (a.size() < 12) return false;
-      return (std::abs(a[0].as_double() - a[6].as_double()) * 2.0 < (a[3].as_double() + a[9].as_double()) &&
-              std::abs(a[1].as_double() - a[7].as_double()) * 2.0 < (a[4].as_double() + a[10].as_double()) &&
-              std::abs(a[2].as_double() - a[8].as_double()) * 2.0 < (a[5].as_double() + a[11].as_double()));
+      double w1 = a[3].as_double(), h1 = a[4].as_double(), d1 = a[5].as_double();
+      double w2 = a[9].as_double(), h2 = a[10].as_double(), d2 = a[11].as_double();
+      if (w1 <= 0.0 || h1 <= 0.0 || d1 <= 0.0 || w2 <= 0.0 || h2 <= 0.0 || d2 <= 0.0) return false;
+      return (std::abs(a[0].as_double() - a[6].as_double()) * 2.0 < (w1 + w2) &&
+              std::abs(a[1].as_double() - a[7].as_double()) * 2.0 < (h1 + h2) &&
+              std::abs(a[2].as_double() - a[8].as_double()) * 2.0 < (d1 + d2));
     });
     ligame_mod->entries["collide_sphere3d"] = fn_val([](const auto& a) -> Value {
       if (a.size() < 8) return false;
+      double r1 = a[3].as_double(), r2 = a[7].as_double();
+      if (r1 < 0.0 || r2 < 0.0) return false;
       double dx = a[0].as_double() - a[4].as_double(), dy = a[1].as_double() - a[5].as_double(), dz = a[2].as_double() - a[6].as_double();
-      double rr = a[3].as_double() + a[7].as_double();
+      double rr = r1 + r2;
       return (dx * dx + dy * dy + dz * dz) <= rr * rr;
     });
     ligame_mod->entries["ray_sphere_hit"] = fn_val([](const auto& a) -> Value {
       if (a.size() < 10) return -1.0;
-      LxfVec3 dir = lxf_norm({a[3].as_double(), a[4].as_double(), a[5].as_double()});
+      double r = a[9].as_double();
+      if (r < 0.0) return -1.0;
+      double rx = a[3].as_double(), ry = a[4].as_double(), rz = a[5].as_double();
+      double len2 = rx * rx + ry * ry + rz * rz;
+      if (!std::isfinite(len2) || len2 < 1e-18) return -1.0;
+      double inv_len = 1.0 / std::sqrt(len2);
+      LxfVec3 dir{rx * inv_len, ry * inv_len, rz * inv_len};
       LxfVec3 oc{a[0].as_double() - a[6].as_double(), a[1].as_double() - a[7].as_double(), a[2].as_double() - a[8].as_double()};
-      double r = a[9].as_double(), b = lxf_dot(oc, dir), c = lxf_dot(oc, oc) - r * r;
+      double b = lxf_dot(oc, dir), c = lxf_dot(oc, oc) - r * r;
       double disc = b * b - c;
       if (disc < 0.0) return -1.0;
       double s = std::sqrt(disc), t0 = -b - s;
@@ -4063,10 +4672,14 @@ class VM {
       ofs.write(reinterpret_cast<const char*>(g->rgb.data()), static_cast<std::streamsize>(g->rgb.size()));
       return ofs.good();
     });
-    ligame_mod->entries["key_down"] = fn_val([g, upper_str](const auto& a) -> Value {
+    auto mock_down = [](const std::map<std::string, bool>& m, const std::string& k) -> bool {
+      auto it = m.find(k);
+      return it != m.end() && it->second;
+    };
+    ligame_mod->entries["key_down"] = fn_val([g, upper_str, mock_down](const auto& a) -> Value {
       if (a.empty()) return false;
       std::string k = upper_str(a[0].to_str());
-      if (g->mock_keys[k]) return true;
+      if (mock_down(g->mock_keys, k)) return true;
       int vk = lxf_key_to_vk(k);
       if (vk > 0 && vk < 256 && g->key_state[vk]) return true;
 #ifdef _WIN32
@@ -4076,17 +4689,17 @@ class VM {
 #endif
       return false;
     });
-    ligame_mod->entries["key_pressed"] = fn_val([g, upper_str](const auto& a) -> Value {
+    ligame_mod->entries["key_pressed"] = fn_val([g, upper_str, mock_down](const auto& a) -> Value {
       if (a.empty()) return false;
       std::string k = upper_str(a[0].to_str());
-      if (g->mock_keys[k] && !g->prev_mock_keys[k]) return true;
+      if (mock_down(g->mock_keys, k) && !mock_down(g->prev_mock_keys, k)) return true;
       int vk = lxf_key_to_vk(k);
       return (vk > 0 && vk < 256 && g->key_state[vk] && !g->prev_key_state[vk]);
     });
-    ligame_mod->entries["key_released"] = fn_val([g, upper_str](const auto& a) -> Value {
+    ligame_mod->entries["key_released"] = fn_val([g, upper_str, mock_down](const auto& a) -> Value {
       if (a.empty()) return false;
       std::string k = upper_str(a[0].to_str());
-      if (!g->mock_keys[k] && g->prev_mock_keys[k]) return true;
+      if (!mock_down(g->mock_keys, k) && mock_down(g->prev_mock_keys, k)) return true;
       int vk = lxf_key_to_vk(k);
       return (vk > 0 && vk < 256 && !g->key_state[vk] && g->prev_key_state[vk]);
     });
@@ -4109,18 +4722,22 @@ class VM {
       if (a.size() < 8) return false;
       int64_t x1 = a[0].as_int(), y1 = a[1].as_int(), w1 = a[2].as_int(), h1 = a[3].as_int();
       int64_t x2 = a[4].as_int(), y2 = a[5].as_int(), w2 = a[6].as_int(), h2 = a[7].as_int();
+      if (w1 <= 0 || h1 <= 0 || w2 <= 0 || h2 <= 0) return false;
       return (x1 < x2 + w2 && x1 + w1 > x2 && y1 < y2 + h2 && y1 + h1 > y2);
     });
     ligame_mod->entries["collide_point_rect"] = fn_val([](const auto& a) -> Value {
       if (a.size() < 6) return false;
       int64_t px = a[0].as_int(), py = a[1].as_int();
       int64_t x = a[2].as_int(), y = a[3].as_int(), w = a[4].as_int(), h = a[5].as_int();
+      if (w <= 0 || h <= 0) return false;
       return (px >= x && px < x + w && py >= y && py < y + h);
     });
     ligame_mod->entries["collide_circle"] = fn_val([](const auto& a) -> Value {
       if (a.size() < 6) return false;
+      double r1 = a[2].as_double(), r2 = a[5].as_double();
+      if (r1 < 0.0 || r2 < 0.0) return false;
       double dx = a[0].as_double() - a[3].as_double(), dy = a[1].as_double() - a[4].as_double();
-      double sr = a[2].as_double() + a[5].as_double();
+      double sr = r1 + r2;
       return (dx * dx + dy * dy) <= sr * sr;
     });
     ligame_mod->entries["fps"] = fn_val([g](const auto&) -> Value { return g->current_fps; });
@@ -4337,6 +4954,246 @@ class VM {
       return a.empty() ? std::string("") : fs::path(a[0].to_str()).extension().string();
     });
     root->vars["path"] = path_mod;
+
+    // ---- tr (Turkish UTF-8 locale module) ----
+    auto tr_mod = make_module();
+    tr_mod->entries["upper"] = fn_val([](const auto& a) -> Value { return a.empty() ? std::string("") : utf8::upper_tr(a[0].to_str()); });
+    tr_mod->entries["lower"] = fn_val([](const auto& a) -> Value { return a.empty() ? std::string("") : utf8::lower_tr(a[0].to_str()); });
+    tr_mod->entries["title"] = fn_val([](const auto& a) -> Value { return a.empty() ? std::string("") : utf8::title_tr(a[0].to_str()); });
+    tr_mod->entries["fold"] = fn_val([](const auto& a) -> Value { return a.empty() ? std::string("") : utf8::fold_ascii_tr(a[0].to_str()); });
+    tr_mod->entries["slug"] = fn_val([](const auto& a) -> Value { return a.empty() ? std::string("") : utf8::slug_tr(a[0].to_str()); });
+    tr_mod->entries["compare"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 2) return int64_t(0);
+      return utf8::tr_compare(a[0].to_str(), a[1].to_str());
+    });
+    tr_mod->entries["is_vowel"] = fn_val([](const auto& a) -> Value {
+      if (a.empty()) return false;
+      std::string s = a[0].to_str();
+      if (s.empty()) return false;
+      size_t pos = 0;
+      return utf8::tr_is_vowel_cp(utf8::decode_next(s.data(), s.size(), pos));
+    });
+    tr_mod->entries["count_vowels"] = fn_val([](const auto& a) -> Value { return a.empty() ? int64_t(0) : utf8::tr_count_vowels(a[0].to_str()); });
+    tr_mod->entries["word_count"] = fn_val([](const auto& a) -> Value { return a.empty() ? int64_t(0) : utf8::tr_word_count(a[0].to_str()); });
+    tr_mod->entries["number_to_words"] = fn_val([](const auto& a) -> Value { return a.empty() ? std::string("sıfır") : utf8::tr_number_to_words(a[0].as_int()); });
+    root->vars["tr"] = tr_mod;
+
+    // ---- vec (2D/3D vector & game math utilities) ----
+    auto vec_mod = make_module();
+    vec_mod->entries["len3"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 3) return 0.0;
+      double x = a[0].as_double(), y = a[1].as_double(), z = a[2].as_double();
+      return std::sqrt(x * x + y * y + z * z);
+    });
+    vec_mod->entries["dist3"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 6) return 0.0;
+      double dx = a[3].as_double() - a[0].as_double(), dy = a[4].as_double() - a[1].as_double(), dz = a[5].as_double() - a[2].as_double();
+      return std::sqrt(dx * dx + dy * dy + dz * dz);
+    });
+    vec_mod->entries["dot3"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 6) return 0.0;
+      return a[0].as_double() * a[3].as_double() + a[1].as_double() * a[4].as_double() + a[2].as_double() * a[5].as_double();
+    });
+    vec_mod->entries["lerp"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 3) return 0.0;
+      return a[0].as_double() + (a[1].as_double() - a[0].as_double()) * a[2].as_double();
+    });
+    vec_mod->entries["clamp"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 3) return 0.0;
+      return std::max(a[1].as_double(), std::min(a[2].as_double(), a[0].as_double()));
+    });
+    vec_mod->entries["smoothstep"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 3) return 0.0;
+      double e0 = a[0].as_double(), e1 = a[1].as_double(), x = a[2].as_double();
+      double d = e1 - e0;
+      double t = std::abs(d) > 1e-12 ? std::max(0.0, std::min(1.0, (x - e0) / d)) : 0.0;
+      return t * t * (3.0 - 2.0 * t);
+    });
+    vec_mod->entries["remap"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 5) return 0.0;
+      double v = a[0].as_double(), lo1 = a[1].as_double(), hi1 = a[2].as_double(), lo2 = a[3].as_double(), hi2 = a[4].as_double();
+      double d = hi1 - lo1;
+      double t = std::abs(d) > 1e-12 ? (v - lo1) / d : 0.0;
+      return lo2 + (hi2 - lo2) * t;
+    });
+    vec_mod->entries["deg"] = fn_val([](const auto& a) -> Value { return a.empty() ? 0.0 : a[0].as_double() * (180.0 / 3.14159265358979323846); });
+    vec_mod->entries["rad"] = fn_val([](const auto& a) -> Value { return a.empty() ? 0.0 : a[0].as_double() * (3.14159265358979323846 / 180.0); });
+    vec_mod->entries["angle2d"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 4) return 0.0;
+      return std::atan2(a[3].as_double() - a[1].as_double(), a[2].as_double() - a[0].as_double()) * (180.0 / 3.14159265358979323846);
+    });
+    root->vars["vec"] = vec_mod;
+
+    // ---- color (Hex/RGB/HSL/Luminance utilities) ----
+    auto parse_hex_rgb = [](std::string s) -> int64_t {
+      if (!s.empty() && s[0] == '#') s = s.substr(1);
+      if (s.size() == 3) s = std::string() + s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+      if (s.size() < 6) return 0;
+      return std::strtoll(s.substr(0, 6).c_str(), nullptr, 16);
+    };
+    auto hsl_to_rgb = [](double h, double s, double l, int64_t& r, int64_t& g, int64_t& b) {
+      h = std::fmod(h, 360.0); if (h < 0.0) h += 360.0;
+      s = std::max(0.0, std::min(1.0, s)); l = std::max(0.0, std::min(1.0, l));
+      double c = (1.0 - std::abs(2.0 * l - 1.0)) * s;
+      double x = c * (1.0 - std::abs(std::fmod(h / 60.0, 2.0) - 1.0));
+      double m = l - c * 0.5, rf = 0, gf = 0, bf = 0;
+      if (h < 60) { rf = c; gf = x; }
+      else if (h < 120) { rf = x; gf = c; }
+      else if (h < 180) { gf = c; bf = x; }
+      else if (h < 240) { gf = x; bf = c; }
+      else if (h < 300) { rf = x; bf = c; }
+      else { rf = c; bf = x; }
+      r = std::clamp<int64_t>(std::llround((rf + m) * 255.0), 0, 255);
+      g = std::clamp<int64_t>(std::llround((gf + m) * 255.0), 0, 255);
+      b = std::clamp<int64_t>(std::llround((bf + m) * 255.0), 0, 255);
+    };
+    auto color_mod = make_module();
+    color_mod->entries["rgb_hex"] = fn_val([](const auto& a) -> Value {
+      int64_t r = a.size() > 0 ? std::clamp<int64_t>(a[0].as_int(), 0, 255) : 0;
+      int64_t g = a.size() > 1 ? std::clamp<int64_t>(a[1].as_int(), 0, 255) : 0;
+      int64_t b = a.size() > 2 ? std::clamp<int64_t>(a[2].as_int(), 0, 255) : 0;
+      char buf[16];
+      std::snprintf(buf, sizeof(buf), "#%02X%02X%02X", static_cast<unsigned>(r), static_cast<unsigned>(g), static_cast<unsigned>(b));
+      return std::string(buf);
+    });
+    color_mod->entries["hex_r"] = fn_val([parse_hex_rgb](const auto& a) -> Value { return a.empty() ? int64_t(0) : ((parse_hex_rgb(a[0].to_str()) >> 16) & 0xFF); });
+    color_mod->entries["hex_g"] = fn_val([parse_hex_rgb](const auto& a) -> Value { return a.empty() ? int64_t(0) : ((parse_hex_rgb(a[0].to_str()) >> 8) & 0xFF); });
+    color_mod->entries["hex_b"] = fn_val([parse_hex_rgb](const auto& a) -> Value { return a.empty() ? int64_t(0) : (parse_hex_rgb(a[0].to_str()) & 0xFF); });
+    color_mod->entries["lerp_r"] = fn_val([](const auto& a) -> Value { return a.size() < 3 ? int64_t(0) : std::clamp<int64_t>(std::llround(a[0].as_int() + (a[1].as_int() - a[0].as_int()) * a[2].as_double()), 0, 255); });
+    color_mod->entries["lerp_g"] = fn_val([](const auto& a) -> Value { return a.size() < 3 ? int64_t(0) : std::clamp<int64_t>(std::llround(a[0].as_int() + (a[1].as_int() - a[0].as_int()) * a[2].as_double()), 0, 255); });
+    color_mod->entries["lerp_b"] = fn_val([](const auto& a) -> Value { return a.size() < 3 ? int64_t(0) : std::clamp<int64_t>(std::llround(a[0].as_int() + (a[1].as_int() - a[0].as_int()) * a[2].as_double()), 0, 255); });
+    color_mod->entries["hsl_r"] = fn_val([hsl_to_rgb](const auto& a) -> Value { int64_t r=0,g=0,b=0; if (a.size()>=3) hsl_to_rgb(a[0].as_double(),a[1].as_double(),a[2].as_double(),r,g,b); return r; });
+    color_mod->entries["hsl_g"] = fn_val([hsl_to_rgb](const auto& a) -> Value { int64_t r=0,g=0,b=0; if (a.size()>=3) hsl_to_rgb(a[0].as_double(),a[1].as_double(),a[2].as_double(),r,g,b); return g; });
+    color_mod->entries["hsl_b"] = fn_val([hsl_to_rgb](const auto& a) -> Value { int64_t r=0,g=0,b=0; if (a.size()>=3) hsl_to_rgb(a[0].as_double(),a[1].as_double(),a[2].as_double(),r,g,b); return b; });
+    color_mod->entries["luma"] = fn_val([](const auto& a) -> Value { return a.size() < 3 ? 0.0 : (0.2126 * a[0].as_int() + 0.7152 * a[1].as_int() + 0.0722 * a[2].as_int()); });
+    root->vars["color"] = color_mod;
+
+    // ---- timer (high-resolution profiling & Turkish duration formatting) ----
+    auto timer_mod = make_module();
+    timer_mod->entries["now_ms"] = fn_val([](const auto&) -> Value {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    });
+    timer_mod->entries["now_us"] = fn_val([](const auto&) -> Value {
+      return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    });
+    timer_mod->entries["since_ms"] = fn_val([](const auto& a) -> Value {
+      int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      return a.empty() ? int64_t(0) : (now - a[0].as_int());
+    });
+    timer_mod->entries["format_ms"] = fn_val([](const auto& a) -> Value {
+      int64_t ms = a.empty() ? 0 : std::max<int64_t>(0, a[0].as_int());
+      char buf[64];
+      if (ms < 1000) std::snprintf(buf, sizeof(buf), "%lld ms", static_cast<long long>(ms));
+      else if (ms < 60000) std::snprintf(buf, sizeof(buf), "%.2f sn", static_cast<double>(ms) / 1000.0);
+      else std::snprintf(buf, sizeof(buf), "%lld dk %.2f sn", static_cast<long long>(ms / 60000), static_cast<double>(ms % 60000) / 1000.0);
+      return std::string(buf);
+    });
+    timer_mod->entries["fps_from_ms"] = fn_val([](const auto& a) -> Value {
+      double fms = a.empty() ? 0.0 : a[0].as_double();
+      return fms > 1e-6 ? 1000.0 / fms : 0.0;
+    });
+    root->vars["timer"] = timer_mod;
+
+    auto lai_mod = make_module();
+    lai_mod->entries["devices"] = fn_val([](const auto&) -> Value {
+      return lityx_lai::devices_report_json();
+    });
+    lai_mod->entries["hw"] = fn_val([](const auto&) -> Value {
+      return lityx_lai::hardware_report_json();
+    });
+    lai_mod->entries["packs"] = fn_val([](const auto&) -> Value {
+      return lityx_lai::list_packs_json();
+    });
+    lai_mod->entries["train"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 2) throw ThrowSig{"lai.train(data_path, out_lai_path) requires 2 arguments"};
+      std::string dp = a[0].to_str();
+      std::string op = a[1].to_str();
+      auto r = lityx_lai::train_and_save(dp, op, true);
+      if (!r.ok) throw ThrowSig{"LAI training failed: " + r.error};
+      return lityx_lai::train_result_json(r);
+    });
+    lai_mod->entries["train_auto"] = fn_val([](const auto& a) -> Value {
+      if (a.empty()) throw ThrowSig{"lai.train_auto(data_path) requires a dataset path"};
+      auto r = lityx_lai::train_and_save(a[0].to_str(), "model.lai", true);
+      if (!r.ok) throw ThrowSig{"LAI training failed: " + r.error};
+      return lityx_lai::train_result_json(r);
+    });
+    // lai.train_pro(data_path, out_path, preset="auto", precision="f32", epochs=0, system_prompt="", std_packs="", deep_packs="")
+    lai_mod->entries["train_pro"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 2) throw ThrowSig{"lai.train_pro(data_path, out_lai_path, [preset, precision, epochs, system_prompt, std_packs, deep_packs]) requires at least 2 arguments"};
+      lityx_lai::TrainOptions opts;
+      std::string dp = a[0].to_str();
+      std::string op = a[1].to_str();
+      if (a.size() >= 3 && !a[2].to_str().empty()) opts.preset = a[2].to_str();
+      if (a.size() >= 4 && !a[3].to_str().empty()) opts.precision = a[3].to_str();
+      if (a.size() >= 5) opts.epochs = static_cast<int64_t>(a[4].as_int());
+      if (a.size() >= 6) opts.system_prompt = a[5].to_str();
+      if (a.size() >= 7 && !a[6].to_str().empty()) opts.std_packs.push_back(a[6].to_str());
+      if (a.size() >= 8 && !a[7].to_str().empty()) opts.deep_packs.push_back(a[7].to_str());
+      opts.verbose = true;
+      auto r = lityx_lai::train_with_options(dp, op, opts);
+      if (!r.ok) throw ThrowSig{"LAI training failed: " + r.error};
+      return lityx_lai::train_result_json(r);
+    });
+    // lai.train_pack(packs_csv, out_path="model.lai", deep=false, precision="f32", preset="auto")
+    lai_mod->entries["train_pack"] = fn_val([](const auto& a) -> Value {
+      if (a.empty()) throw ThrowSig{"lai.train_pack(packs_csv, [out_path, deep, precision, preset]) requires packs_csv"};
+      lityx_lai::TrainOptions opts;
+      std::string packs_csv = a[0].to_str();
+      std::string op = a.size() >= 2 && !a[1].to_str().empty() ? a[1].to_str() : "model.lai";
+      bool deep = a.size() >= 3 ? a[2].truthy() : false;
+      if (a.size() >= 4 && !a[3].to_str().empty()) opts.precision = a[3].to_str();
+      if (a.size() >= 5 && !a[4].to_str().empty()) opts.preset = a[4].to_str();
+      if (deep) opts.deep_packs.push_back(packs_csv);
+      else opts.std_packs.push_back(packs_csv);
+      opts.verbose = true;
+      auto r = lityx_lai::train_with_options("", op, opts);
+      if (!r.ok) throw ThrowSig{"LAI pack training failed: " + r.error};
+      return lityx_lai::train_result_json(r);
+    });
+    lai_mod->entries["inspect"] = fn_val([](const auto& a) -> Value {
+      if (a.empty()) return std::string("{\"ok\":false,\"error\":\"missing path\"}");
+      return lityx_lai::inspect_model_json(a[0].to_str());
+    });
+    lai_mod->entries["ask"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 2) throw ThrowSig{"lai.ask(model_path, prompt) requires 2 arguments"};
+      auto r = lityx_lai::ask_model(a[0].to_str(), a[1].to_str(), 0);
+      return r.thinking_summary.empty()
+          ? r.answer
+          : ("[Thinking]\n" + r.thinking_summary + "\n\n[Response]\n" + r.answer);
+    });
+    lai_mod->entries["ask_deep"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 3) throw ThrowSig{"lai.ask_deep(model_path, prompt, steps) requires 3 arguments"};
+      auto r = lityx_lai::ask_model(a[0].to_str(), a[1].to_str(), static_cast<int>(a[2].as_int()));
+      return r.thinking_summary.empty()
+          ? r.answer
+          : ("[Thinking]\n" + r.thinking_summary + "\n\n[Response]\n" + r.answer);
+    });
+    lai_mod->entries["test_ui"] = fn_val([](const auto& a) -> Value {
+      std::string mp = a.empty() ? "model.lai" : a[0].to_str();
+      lityx_lai::run_test_server(mp, 18420, true);
+      return Value();
+    });
+    lai_mod->entries["runai"] = fn_val([](const auto& a) -> Value {
+      std::string mp = a.empty() ? "model.lai" : a[0].to_str();
+      lityx_lai::run_interactive_chat(mp);
+      return Value();
+    });
+    root->vars["lai"] = lai_mod;
+
+    // Move stdlib modules into registry so explicit `import <module>;` is mandatory.
+    static const char* kStdMods[] = {
+        "math", "io", "gc", "str", "sys", "random", "time", "os", "json", "http",
+        "ligame", "crypto", "path", "ffi", "tr", "vec", "color", "timer", "lai"
+    };
+    stdlib_registry.clear();
+    for (const char* mname : kStdMods) {
+      auto it = root->vars.find(mname);
+      if (it != root->vars.end()) {
+        stdlib_registry[mname] = it->second;
+        root->vars.erase(it);
+      }
+    }
   }
 
   Program load_file(const std::string& fpath, const std::shared_ptr<Env>& root, std::string& out_src) {
@@ -4356,9 +5213,11 @@ class VM {
     for (const auto& imp : prog.imports) {
       std::string joined;
       for (size_t i = 0; i < imp.size(); ++i) { if (i) joined += "."; joined += imp[i]; }
-      if (joined == "math" || joined == "io" || joined == "gc" || joined == "str" || joined == "sys" ||
-          joined == "random" || joined == "time" || joined == "os" || joined == "json" ||
-          joined == "http" || joined == "ligame" || joined == "crypto" || joined == "path") continue;
+      auto std_it = stdlib_registry.find(joined);
+      if (std_it != stdlib_registry.end()) {
+        root->vars[joined] = std_it->second;
+        continue;
+      }
       std::string rel;
       for (size_t i = 0; i < imp.size(); ++i) { if (i) rel += "/"; rel += imp[i]; }
       rel += ".lx";
@@ -4393,6 +5252,8 @@ class VM {
     switch (s->kind) {
       case Stmt::VAR_DECL: {
         env->vars[s->name] = s->expr ? eval(s->expr, env) : Value();
+        if (s->is_const) env->consts.insert(s->name);
+        else env->consts.erase(s->name);
         break;
       }
       case Stmt::ASSIGN: {
@@ -4414,6 +5275,8 @@ class VM {
         if (s->expr->kind == Expr::IDENT) {
           auto owner = env->find(s->expr->sval);
           if (!owner) throw LxDiagnostic("NameError", "name '" + s->expr->sval + "' is not defined", current_file, s->line, s->col, static_cast<int>(s->expr->sval.size()));
+          if (owner->consts.count(s->expr->sval))
+            throw LxDiagnostic("ConstError", "cannot reassign constant '" + s->expr->sval + "'", current_file, s->line, s->col, static_cast<int>(s->expr->sval.size()));
           owner->vars[s->expr->sval] = apply(owner->vars[s->expr->sval]);
         } else if (s->expr->kind == Expr::MEMBER) {
           Value obj = eval(s->expr->a, env);
@@ -4565,6 +5428,12 @@ class VM {
           FnDecl fn = functions[e->sval];
           return fn_val([this, fn, r](const std::vector<Value>& args) { return call_fn(fn, args, r, nullptr); });
         }
+        if (stdlib_registry.count(e->sval)) {
+          throw LxDiagnostic("ImportError",
+                             "module '" + e->sval + "' is used without 'import " + e->sval + ";'",
+                             current_file, e->line, e->col, static_cast<int>(e->sval.size()),
+                             "Add 'import " + e->sval + ";' at the top of this file.");
+        }
         std::string best;
         int best_d = 3;
         for (const auto& cand : env->all_names()) {
@@ -4602,9 +5471,7 @@ class VM {
         }
         if (c.is_str()) {
           const std::string& s = std::get<std::string>(c.v);
-          int64_t idx = k.as_int();
-          if (idx < 0 || idx >= static_cast<int64_t>(s.size())) return std::string("");
-          return std::string(1, s[static_cast<size_t>(idx)]);
+          return utf8::char_at_utf8(s, k.as_int());
         }
         throw LxDiagnostic("TypeError", "object is not indexable", current_file, e->line, e->col);
       }
@@ -4612,9 +5479,26 @@ class VM {
         Value obj = eval(e->a, env);
         if (obj.is_str()) {
           std::string s = std::get<std::string>(obj.v);
-          if (e->sval == "len") return fn_val([s](const auto&) -> Value { return static_cast<int64_t>(s.size()); });
-          if (e->sval == "upper") return fn_val([s](const auto&) -> Value { std::string r = s; for (char& ch : r) ch = std::toupper(static_cast<unsigned char>(ch)); return r; });
-          if (e->sval == "lower") return fn_val([s](const auto&) -> Value { std::string r = s; for (char& ch : r) ch = std::tolower(static_cast<unsigned char>(ch)); return r; });
+          if (e->sval == "len") return fn_val([s](const auto&) -> Value { return utf8::char_count(s); });
+          if (e->sval == "char_len") return fn_val([s](const auto&) -> Value { return utf8::char_count(s); });
+          if (e->sval == "byte_len") return fn_val([s](const auto&) -> Value { return static_cast<int64_t>(s.size()); });
+          if (e->sval == "is_empty") return fn_val([s](const auto&) -> Value { return s.empty(); });
+          if (e->sval == "upper") return fn_val([s](const auto&) -> Value { return utf8::upper_tr(s); });
+          if (e->sval == "lower") return fn_val([s](const auto&) -> Value { return utf8::lower_tr(s); });
+          if (e->sval == "title") return fn_val([s](const auto&) -> Value { return utf8::title_tr(s); });
+          if (e->sval == "capitalize") return fn_val([s](const auto&) -> Value { return utf8::capitalize_tr(s); });
+          if (e->sval == "reverse") return fn_val([s](const auto&) -> Value { return utf8::reverse_utf8(s); });
+          if (e->sval == "slugify") return fn_val([s](const auto&) -> Value { return utf8::slug_tr(s); });
+          if (e->sval == "pad_left") return fn_val([s](const auto& args) -> Value {
+            int64_t w = args.empty() ? 0 : args[0].as_int();
+            std::string fill = args.size() > 1 ? args[1].to_str() : " ";
+            return utf8::pad_left_utf8(s, w, fill);
+          });
+          if (e->sval == "pad_right") return fn_val([s](const auto& args) -> Value {
+            int64_t w = args.empty() ? 0 : args[0].as_int();
+            std::string fill = args.size() > 1 ? args[1].to_str() : " ";
+            return utf8::pad_right_utf8(s, w, fill);
+          });
           if (e->sval == "trim") return fn_val([s](const auto&) -> Value {
             size_t a = 0, b = s.size();
             while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) a++;
@@ -4637,9 +5521,8 @@ class VM {
             return res;
           });
           if (e->sval == "substr") return fn_val([s](const auto& args) -> Value {
-            int64_t st = args[0].as_int(), ln = args[1].as_int();
-            if (st < 0 || ln <= 0 || st >= static_cast<int64_t>(s.size())) return std::string("");
-            return s.substr(st, ln);
+            if (args.size() < 2) return std::string("");
+            return utf8::substr_utf8(s, args[0].as_int(), args[1].as_int());
           });
           if (e->sval == "index_of") return fn_val([s](const auto& args) -> Value {
             size_t p = s.find(args.empty() ? "" : args[0].to_str());
@@ -4652,15 +5535,19 @@ class VM {
             return r;
           });
           if (e->sval == "char_at") return fn_val([s](const auto& args) -> Value {
-            int64_t i = args.empty() ? 0 : args[0].as_int();
-            if (i < 0 || i >= static_cast<int64_t>(s.size())) return std::string("");
-            return std::string(1, s[static_cast<size_t>(i)]);
+            return utf8::char_at_utf8(s, args.empty() ? 0 : args[0].as_int());
           });
           if (e->sval == "split") return fn_val([this, s](const auto& args) -> Value {
             std::string sep = args[0].to_str();
             auto arr = std::make_shared<LxArray>();
-            if (sep.empty()) { for (char c : s) arr->items.push_back(std::string(1, c)); }
-            else {
+            if (sep.empty()) {
+              size_t pos = 0;
+              while (pos < s.size()) {
+                size_t start = pos;
+                utf8::decode_next(s.data(), s.size(), pos);
+                arr->items.push_back(s.substr(start, pos - start));
+              }
+            } else {
               size_t start = 0, pos;
               while ((pos = s.find(sep, start)) != std::string::npos) {
                 arr->items.push_back(s.substr(start, pos - start));
@@ -4841,15 +5728,91 @@ public:
 
 } // namespace lx
 
+static bool lxf_needs_opengl_native(const std::string& fpath) {
+  std::ifstream ifs(fpath, std::ios::binary);
+  if (!ifs) return false;
+  std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  if (buf.find("ffi.load") != std::string::npos) return true;
+  if (buf.find("ligame.") == std::string::npos) return false;
+  static const char* kTriggers[] = {
+      "ligame.begin_3d", "ligame.end_3d", "ligame.set_camera3d", "ligame.look_at3d",
+      "ligame.cube3d", "ligame.box3d", "ligame.plane3d", "ligame.floor_checker3d",
+      "ligame.sphere3d", "ligame.cylinder3d", "ligame.cone3d", "ligame.pyramid3d",
+      "ligame.torus3d", "ligame.terrain3d", "ligame.grid3d", "ligame.mesh_new",
+      "ligame.mesh_draw", "ligame.tex_procedural", "ligame.tex_load_bmp", "ligame.draw_sky"
+  };
+  for (const char* t : kTriggers) {
+    if (buf.find(t) != std::string::npos) return true;
+  }
+  return false;
+}
+
+#ifdef _WIN32
+static int lxf_try_handoff_native_win32(const char* self_exe, const std::string& fpath) {
+  const char* force_vm = std::getenv("LITYX_FORCE_VM");
+  if (force_vm && force_vm[0] == '1') return -1;
+
+  std::vector<std::string> candidates;
+  if (self_exe && self_exe[0]) {
+    std::string dir(self_exe);
+    size_t slash = dir.find_last_of("\\/");
+    if (slash != std::string::npos) {
+      candidates.push_back(dir.substr(0, slash + 1) + "lx-native.exe");
+    }
+  }
+  if (const char* ext = std::getenv("LITYX_EXT_ROOT")) {
+    candidates.push_back(std::string(ext) + "\\bin\\lx-native.exe");
+  }
+  if (const char* home = std::getenv("USERPROFILE")) {
+    candidates.push_back(std::string(home) + "\\.lityx\\bin\\lx-native.exe");
+  }
+
+  std::string native_bin;
+  for (const auto& c : candidates) {
+    DWORD attr = GetFileAttributesA(c.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+      native_bin = c;
+      break;
+    }
+  }
+  if (native_bin.empty()) return -1;
+
+  std::string cmdline = "\"" + native_bin + "\" run \"" + fpath + "\"";
+  std::vector<char> mut_cmd(cmdline.begin(), cmdline.end());
+  mut_cmd.push_back('\0');
+  STARTUPINFOA si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessA(native_bin.c_str(), mut_cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+    return -1;
+  }
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD code = 1;
+  GetExitCodeProcess(pi.hProcess, &code);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return static_cast<int>(code);
+}
+#endif
+
 int main(int argc, char** argv) {
+  lx::utf8::enable_utf8_console();
   if (argc < 2) {
     std::cerr << "Usage: lx-fast run <class.lx>\n";
     return 1;
   }
   std::string cmd = argv[1];
   if (cmd == "version" || cmd == "--version" || cmd == "-v") {
-    std::cout << "lityx (lx-fast) 1.0.0\n";
+    std::cout << "lityx (lx-fast) 20.0.0\n";
     return 0;
+  }
+  if (cmd == "run" && argc >= 3 && std::string(argv[2]) == "test") {
+    std::string model_path = (argc >= 4) ? argv[3] : "model.lai";
+    return lityx_lai::run_test_server(model_path, 18420, true);
+  }
+  if (cmd == "runai") {
+    std::string model_path = (argc >= 3) ? argv[2] : "model.lai";
+    return lityx_lai::run_interactive_chat(model_path);
   }
   if ((cmd == "run" || cmd == "check") && argc >= 3) {
     std::string fpath = argv[2];
@@ -4877,6 +5840,14 @@ int main(int argc, char** argv) {
         return 1;
       }
     }
+#ifdef _WIN32
+    if (lxf_needs_opengl_native(fpath)) {
+      int rc = lxf_try_handoff_native_win32(argv[0], fpath);
+      if (rc >= 0) return rc;
+    }
+#else
+    (void)lxf_needs_opengl_native;
+#endif
     lx::VM vm;
     return vm.run(fpath);
   }

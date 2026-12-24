@@ -11,20 +11,33 @@ if [[ ! -d "$COMPILER_DIR" && -d "$EXT_ROOT/../compiler" ]]; then
 fi
 
 LX_HOME="${HOME}/.lityx"
+LX_REV="20.2.10-lai1"
+
+build_fast_quiet() {
+  local cxx=""
+  if command -v clang++ >/dev/null 2>&1; then cxx="clang++"
+  elif command -v g++ >/dev/null 2>&1; then cxx="g++"
+  else return 1; fi
+  mkdir -p "$LX_HOME/bin"
+  "$cxx" -std=c++17 -O3 -funroll-loops -I"$COMPILER_DIR/cpp-runtime/include" "$COMPILER_DIR/cpp-vm/lityx_fast_vm.cpp" -o "$LX_HOME/bin/lx-fast" -lpthread -ldl >"$LX_HOME/setup.log" 2>&1 || return 1
+  echo "$LX_REV" >"$LX_HOME/.fast_rev"
+}
 
 run_fast_or_vm() {
-  if [[ -x "$BIN_DIR/lx-fast" ]]; then
-    exec "$BIN_DIR/lx-fast" "$@"
-  elif [[ -x "$LX_HOME/bin/lx-fast" ]]; then
+  local fast_rev=""
+  [[ -f "$LX_HOME/.fast_rev" ]] && fast_rev="$(cat "$LX_HOME/.fast_rev" | tr -d '[:space:]')"
+  if [[ "$fast_rev" == "$LX_REV" && -x "$LX_HOME/bin/lx-fast" ]]; then
     exec "$LX_HOME/bin/lx-fast" "$@"
-  elif [[ -x "$COMPILER_DIR/cpp-vm/build/lx-fast" ]]; then
-    exec "$COMPILER_DIR/cpp-vm/build/lx-fast" "$@"
-  elif [[ -n "${LITYX_NODE_BIN:-}" && -x "${LITYX_NODE_BIN}" ]]; then
-    ELECTRON_RUN_AS_NODE=1 exec "$LITYX_NODE_BIN" "$BIN_DIR/lx-vm.js" "$@"
+  elif [[ -x "$BIN_DIR/lx-fast" ]]; then
+    exec "$BIN_DIR/lx-fast" "$@"
+  elif build_fast_quiet && [[ -x "$LX_HOME/bin/lx-fast" ]]; then
+    exec "$LX_HOME/bin/lx-fast" "$@"
   elif command -v node >/dev/null 2>&1; then
     exec node "$BIN_DIR/lx-vm.js" "$@"
+  elif [[ -n "${LITYX_NODE_BIN:-}" && -x "${LITYX_NODE_BIN}" ]]; then
+    ELECTRON_RUN_AS_NODE=1 exec "$LITYX_NODE_BIN" "$BIN_DIR/lx-vm.js" "$@"
   else
-    echo "[Lityx] Node runtime not found in PATH." >&2
+    echo "[Lityx] Neither native lx-fast nor Node runtime found in PATH." >&2
     exit 1
   fi
 }
@@ -45,9 +58,10 @@ build_toolchain() {
   local log_file="$LX_HOME/setup.log"
 
   if [[ "$verbose" == "1" ]]; then
-    echo "[Lityx] Compiling sub-10ms native C++ Fast-VM..."
+    echo "[Lityx] Compiling sub-5ms native C++ Fast-VM..."
   fi
-  "$cxx" -std=c++17 -O3 "$COMPILER_DIR/cpp-vm/lityx_fast_vm.cpp" -o "$LX_HOME/bin/lx-fast" -ldl >"$log_file" 2>&1
+  "$cxx" -std=c++17 -O3 -funroll-loops -I"$COMPILER_DIR/cpp-runtime/include" "$COMPILER_DIR/cpp-vm/lityx_fast_vm.cpp" -o "$LX_HOME/bin/lx-fast" -lpthread -ldl >"$log_file" 2>&1
+  echo "$LX_REV" >"$LX_HOME/.fast_rev"
 
   if ! command -v cargo >/dev/null 2>&1; then
     echo "[Lityx] Rust (cargo/rustc) is required for 'lx build' native LLVM compilation." >&2
@@ -58,15 +72,19 @@ build_toolchain() {
     echo "[Lityx] Building C++ GC runtime, C ABI, and Rust LLVM compiler..."
   fi
 
-  "$cxx" -std=c++17 -O2 -fPIC -DLITYX_BUILD_SHARED -c -I"$COMPILER_DIR/cpp-runtime/include" \
+  "$cxx" -std=c++17 -O3 -funroll-loops -fPIC -DLITYX_BUILD_SHARED -DLITYX_SEPARATE_GL_BACKEND -c -I"$COMPILER_DIR/cpp-runtime/include" \
     "$COMPILER_DIR/cpp-runtime/src/lityx_gc.cpp" -o "$LX_HOME/lib/lityx_gc.o" >>"$log_file" 2>&1
-  "$cxx" -std=c++17 -O2 -fPIC -DLITYX_BUILD_SHARED -c -I"$COMPILER_DIR/cpp-runtime/include" \
+  "$cxx" -std=c++17 -O3 -funroll-loops -fPIC -DLITYX_BUILD_SHARED -DLITYX_SEPARATE_GL_BACKEND -c -I"$COMPILER_DIR/cpp-runtime/include" \
     "$COMPILER_DIR/cpp-runtime/src/lityx_runtime.cpp" -o "$LX_HOME/lib/lityx_runtime.o" >>"$log_file" 2>&1
-  "$cxx" -std=c++17 -O2 -fPIC -DLITYX_BUILD_SHARED -c -I"$COMPILER_DIR/cpp-runtime/include" \
+  "$cxx" -std=c++17 -O3 -funroll-loops -fPIC -DLITYX_BUILD_SHARED -DLITYX_SEPARATE_GL_BACKEND -c -I"$COMPILER_DIR/cpp-runtime/include" \
     "$COMPILER_DIR/cpp-runtime/src/lityx_stdlib.cpp" -o "$LX_HOME/lib/lityx_stdlib.o" >>"$log_file" 2>&1
-  "$cxx" -std=c++17 -O2 -fPIC -DLITYX_BUILD_SHARED -c -I"$COMPILER_DIR/cpp-runtime/include" \
+  "$cxx" -std=c++17 -O3 -funroll-loops -fPIC -DLITYX_BUILD_SHARED -DLITYX_SEPARATE_GL_BACKEND -c -I"$COMPILER_DIR/cpp-runtime/include" \
+    "$COMPILER_DIR/cpp-runtime/src/lityx_gl_backend.cpp" -o "$LX_HOME/lib/lityx_gl_backend.o" >>"$log_file" 2>&1
+  "$cxx" -std=c++17 -O3 -funroll-loops -fPIC -DLITYX_BUILD_SHARED -DLITYX_SEPARATE_GL_BACKEND -c -I"$COMPILER_DIR/cpp-runtime/include" \
     "$COMPILER_DIR/cpp-runtime/src/lityx_c_api.cpp" -o "$LX_HOME/lib/lityx_c_api.o" >>"$log_file" 2>&1
-  echo "1.2.0-ligame3d-ultra" >"$LX_HOME/lib/.runtime_rev"
+  "$cxx" -std=c++17 -O3 -funroll-loops -fPIC -DLITYX_BUILD_SHARED -DLITYX_SEPARATE_GL_BACKEND -c -I"$COMPILER_DIR/cpp-runtime/include" \
+    "$COMPILER_DIR/cpp-runtime/src/lityx_lai.cpp" -o "$LX_HOME/lib/lityx_lai.o" >>"$log_file" 2>&1
+  echo "20.2.10-lai1" >"$LX_HOME/lib/.runtime_rev"
 
   if ! cargo build --release --quiet \
     --manifest-path "$COMPILER_DIR/rust-frontend/Cargo.toml" \
@@ -80,7 +98,7 @@ build_toolchain() {
 }
 
 case "${1:-}" in
-  run|check|version|--version|-v)
+  run|runai|check|version|--version|-v)
     run_fast_or_vm "$@"
     ;;
   setup)
@@ -98,8 +116,10 @@ case "${1:-}" in
     fi
     ;;
   *)
-    echo "Lityx CLI v1.2.0 (LiGame 3D Ultra + C ABI)" >&2
+    echo "Lityx CLI v20.0.0 (UTF-8 TR + LAI1 Transformer + LiGame 3D OpenGL 3.3 + C ABI)" >&2
     echo "  lx run <file.lx>                     Run Lityx file immediately" >&2
+    echo "  lx run test <model.lai>              Open lightweight HTML/CSS LAI1 test UI" >&2
+    echo "  lx runai <model.lai>                 Start interactive terminal chat with a .lai model" >&2
     echo "  lx build <file.lx> [-o out]          Compile via Rust + C++ + LLVM to native binary" >&2
     echo "  lx build <file.lx> --shared [-o lib] Compile C-ABI shared library (.so/.dylib) + .h" >&2
     echo "  lx build <file.lx> --emit-llvm       Emit SSA LLVM IR" >&2

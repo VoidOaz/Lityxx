@@ -1,5 +1,7 @@
 #include "lityx_runtime.hpp"
 #include "lityx_gc.hpp"
+#include "lityx_gl_backend.hpp"
+#include "lityx_utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,6 +42,10 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
+
+#ifndef LITYX_SEPARATE_GL_BACKEND
+#include "lityx_gl_backend.cpp"
 #endif
 
 namespace fs = std::filesystem;
@@ -451,6 +457,8 @@ struct LxTexture {
   int height = 0;
   std::vector<uint8_t> rgba; // RGBA8
   bool alive = false;
+  uint64_t version = 1;
+  uint64_t gpu_uploaded_ver = 0;
 };
 
 struct LxVec3 { double x, y, z; };
@@ -549,6 +557,20 @@ struct LigameState {
     int64_t r, g, b;
   };
   std::vector<std::vector<MeshTri>> meshes;
+  std::vector<uint64_t> mesh_versions;
+  std::vector<uint64_t> mesh_gpu_vers;
+  // OpenGL 3.3 GPU backend queues & dirty-band 2D HUD overlay
+  bool frame_3d_rendered = false;
+  float clear_r = 0.0f, clear_g = 0.0f, clear_b = 0.0f;
+  std::vector<lityx_gl::GpuMeshDraw> gpu_mesh_draws;
+  std::vector<lityx_gl::GpuTri> gpu_tris_scratch;
+  std::vector<lityx_gl::GpuLine> gpu_lines_scratch;
+  std::vector<lityx_gl::GpuPointLight> gpu_pts_scratch;
+  std::vector<uint8_t> hud_rgba;
+  bool hud_dirty = false;
+  bool hud_has_pixels = false;
+  int hud_dirty_y0 = 0;
+  int hud_dirty_y1 = -1;
   // Window & loop state
   bool initialized = false;
   bool open = false;
@@ -780,21 +802,50 @@ inline void lx_ensure_3d_flushed() {
   if (g_game().in_3d_pass) lx_flush_3d_pipeline();
 }
 
+inline void lx_mark_hud_dirty(int y) {
+  auto& gm = g_game();
+  gm.hud_dirty = true;
+  if (y < gm.hud_dirty_y0) gm.hud_dirty_y0 = y;
+  if (y > gm.hud_dirty_y1) gm.hud_dirty_y1 = y;
+}
+
 inline void lx_blend_pixel(int64_t x, int64_t y, int64_t r, int64_t g, int64_t b, int64_t a) {
   auto& gm = g_game();
   if (!gm.initialized || x < 0 || y < 0 || x >= gm.width || y >= gm.height) return;
   if (a <= 0) return;
-  size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(gm.width) + static_cast<size_t>(x)) * 3;
   int64_t cr = std::clamp<int64_t>(r, 0, 255);
   int64_t cg = std::clamp<int64_t>(g, 0, 255);
   int64_t cb = std::clamp<int64_t>(b, 0, 255);
-  if (a >= 255) {
+  int64_t alpha = std::clamp<int64_t>(a, 0, 255);
+  if (lityx_gl::is_active()) {
+    size_t hi = (static_cast<size_t>(y) * static_cast<size_t>(gm.width) + static_cast<size_t>(x)) * 4;
+    if (alpha >= 255 || gm.hud_rgba[hi + 3] == 0) {
+      gm.hud_rgba[hi]     = static_cast<uint8_t>(cr);
+      gm.hud_rgba[hi + 1] = static_cast<uint8_t>(cg);
+      gm.hud_rgba[hi + 2] = static_cast<uint8_t>(cb);
+      gm.hud_rgba[hi + 3] = static_cast<uint8_t>(alpha);
+    } else {
+      float sa = alpha / 255.0f;
+      float da = gm.hud_rgba[hi + 3] / 255.0f;
+      float oa = sa + da * (1.0f - sa);
+      if (oa > 1e-4f) {
+        gm.hud_rgba[hi]     = static_cast<uint8_t>(std::clamp((cr * sa + gm.hud_rgba[hi]     * da * (1.0f - sa)) / oa, 0.0f, 255.0f));
+        gm.hud_rgba[hi + 1] = static_cast<uint8_t>(std::clamp((cg * sa + gm.hud_rgba[hi + 1] * da * (1.0f - sa)) / oa, 0.0f, 255.0f));
+        gm.hud_rgba[hi + 2] = static_cast<uint8_t>(std::clamp((cb * sa + gm.hud_rgba[hi + 2] * da * (1.0f - sa)) / oa, 0.0f, 255.0f));
+        gm.hud_rgba[hi + 3] = static_cast<uint8_t>(std::clamp(oa * 255.0f, 0.0f, 255.0f));
+      }
+    }
+    gm.hud_has_pixels = true;
+    lx_mark_hud_dirty(static_cast<int>(y));
+    return;
+  }
+  size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(gm.width) + static_cast<size_t>(x)) * 3;
+  if (alpha >= 255) {
     gm.rgb[idx] = static_cast<uint8_t>(cr);
     gm.rgb[idx + 1] = static_cast<uint8_t>(cg);
     gm.rgb[idx + 2] = static_cast<uint8_t>(cb);
     return;
   }
-  int64_t alpha = std::clamp<int64_t>(a, 0, 255);
   int64_t inv = 255 - alpha;
   gm.rgb[idx] = static_cast<uint8_t>((cr * alpha + gm.rgb[idx] * inv) / 255);
   gm.rgb[idx + 1] = static_cast<uint8_t>((cg * alpha + gm.rgb[idx + 1] * inv) / 255);
@@ -901,6 +952,7 @@ struct LxShadowFrame {
     if (!active || smap.empty()) return 1.0f;
     double sx, sy, sz;
     project(wp, sx, sy, sz);
+    if (sz < 0.0 || sz > 1.0) return 1.0f;
     int ix = static_cast<int>(std::floor(sx));
     int iy = static_cast<int>(std::floor(sy));
     if (ix < 1 || iy < 1 || ix >= res - 1 || iy >= res - 1) return 1.0f;
@@ -1050,7 +1102,7 @@ inline void lx_raster_tri_hdr(const LxClipVert& v0, const LxClipVert& v1, const 
       const double w2 = 1.0 - w0 - w1;
       if (w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6) {
         const float inv_z = static_cast<float>(w0 * iz0 + w1 * iz1 + w2 * iz2);
-        if (inv_z >= min_inv_z) {
+        if (inv_z > 1e-6f && inv_z >= min_inv_z) {
           const size_t idx = row_off + static_cast<size_t>(x);
           if (inv_z > g.inv_depth[idx]) {
             g.inv_depth[idx] = inv_z;
@@ -1221,10 +1273,13 @@ inline void lx_apply_bloom_hdr() {
         size_t roff = static_cast<size_t>(sy) * rw * 3;
         for (int sx = sx0; sx < sx1; sx += 2) {
           size_t ci = roff + sx * 3;
-          sr += g.hdr_rgb[ci];
-          sg += g.hdr_rgb[ci + 1];
-          sb += g.hdr_rgb[ci + 2];
-          cnt++;
+          float rr = g.hdr_rgb[ci], gg = g.hdr_rgb[ci + 1], bb = g.hdr_rgb[ci + 2];
+          if (std::isfinite(rr) && std::isfinite(gg) && std::isfinite(bb)) {
+            sr += std::max(0.0f, rr);
+            sg += std::max(0.0f, gg);
+            sb += std::max(0.0f, bb);
+            cnt++;
+          }
         }
       }
       if (cnt > 0) { float inv = 1.0f / cnt; sr *= inv; sg *= inv; sb *= inv; }
@@ -1393,6 +1448,135 @@ void lx_flush_3d_pipeline() {
   if (!g.initialized || !g.in_3d_pass) return;
   g.in_3d_pass = false;
 
+  // ---- Fast Path: Hardware-Accelerated OpenGL 3.3 Core GPU Pipeline ----
+  if (lityx_gl::is_active()) {
+    // Sync only modified textures to GPU VRAM
+    for (size_t i = 1; i < g.textures.size(); ++i) {
+      auto& tex = g.textures[i];
+      if (tex.alive && !tex.rgba.empty() && tex.gpu_uploaded_ver != tex.version) {
+        if (lityx_gl::upload_texture(static_cast<int64_t>(i), tex.width, tex.height,
+                                     tex.rgba.data(), tex.version)) {
+          tex.gpu_uploaded_ver = tex.version;
+        }
+      }
+    }
+
+    g.gpu_tris_scratch.clear();
+    g.gpu_tris_scratch.reserve(g.frame_tris.size());
+    for (const auto& t : g.frame_tris) {
+      lityx_gl::GpuTri gt{};
+      float cr = static_cast<float>(t.r / 255.0);
+      float cg = static_cast<float>(t.g / 255.0);
+      float cb = static_cast<float>(t.b / 255.0);
+      for (int k = 0; k < 3; ++k) {
+        gt.v[k] = {
+            static_cast<float>(t.p[k].x), static_cast<float>(t.p[k].y), static_cast<float>(t.p[k].z),
+            static_cast<float>(t.n[k].x), static_cast<float>(t.n[k].y), static_cast<float>(t.n[k].z),
+            static_cast<float>(t.u[k]),   static_cast<float>(t.v[k]),
+            cr, cg, cb
+        };
+      }
+      gt.mat.tex_id = t.tex_id;
+      gt.mat.roughness = static_cast<float>(t.roughness);
+      gt.mat.metallic = static_cast<float>(t.metallic);
+      gt.mat.emissive = static_cast<float>(t.emissive);
+      gt.mat.allow_cull = t.allow_cull;
+      gt.mat.unlit = t.unlit;
+      gt.mat.cast_shadow = t.cast_shadow;
+      g.gpu_tris_scratch.push_back(gt);
+    }
+
+    g.gpu_lines_scratch.clear();
+    g.gpu_lines_scratch.reserve(g.frame_lines.size());
+    for (const auto& ln : g.frame_lines) {
+      g.gpu_lines_scratch.push_back({
+          static_cast<float>(ln.p0.x), static_cast<float>(ln.p0.y), static_cast<float>(ln.p0.z),
+          static_cast<float>(ln.p1.x), static_cast<float>(ln.p1.y), static_cast<float>(ln.p1.z),
+          static_cast<float>(ln.r / 255.0), static_cast<float>(ln.g / 255.0), static_cast<float>(ln.b / 255.0)
+      });
+    }
+
+    g.gpu_pts_scratch.clear();
+    g.gpu_pts_scratch.reserve(g.point_lights.size());
+    for (const auto& pl : g.point_lights) {
+      g.gpu_pts_scratch.push_back({
+          static_cast<float>(pl.x), static_cast<float>(pl.y), static_cast<float>(pl.z),
+          static_cast<float>(pl.radius),
+          static_cast<float>(pl.r), static_cast<float>(pl.g), static_cast<float>(pl.b),
+          static_cast<float>(pl.intensity)
+      });
+    }
+
+    lityx_gl::GpuFrameParams p{};
+    p.width = g.width;
+    p.height = g.height;
+    p.clear_r = g.clear_r; p.clear_g = g.clear_g; p.clear_b = g.clear_b;
+    p.sky_drawn = g.sky_drawn_in_pass;
+    p.sky_top_r = static_cast<float>(g.sky_top_r / 255.0);
+    p.sky_top_g = static_cast<float>(g.sky_top_g / 255.0);
+    p.sky_top_b = static_cast<float>(g.sky_top_b / 255.0);
+    p.sky_bot_r = static_cast<float>(g.sky_bot_r / 255.0);
+    p.sky_bot_g = static_cast<float>(g.sky_bot_g / 255.0);
+    p.sky_bot_b = static_cast<float>(g.sky_bot_b / 255.0);
+    p.cam_x = g.camera_x; p.cam_y = g.camera_y; p.cam_z = g.camera_z;
+    p.cam_yaw = g.camera_yaw; p.cam_pitch = g.camera_pitch; p.cam_roll = g.camera_roll;
+    p.cam_fov = g.camera_fov;
+    p.near_clip = g.near_clip; p.far_clip = g.far_clip;
+    p.backface_cull = g.backface_cull;
+    p.wireframe = g.wireframe;
+    p.aa_mode = g.aa_mode;
+    p.shadows_enabled = g.shadows_enabled;
+    p.shadow_res = g.shadow_res;
+    p.bloom_enabled = g.bloom_enabled;
+    p.bloom_threshold = static_cast<float>(g.bloom_threshold);
+    p.bloom_intensity = static_cast<float>(g.bloom_intensity);
+    p.tonemap_enabled = g.tonemap_enabled;
+    p.ambient_intensity = static_cast<float>(g.ambient_intensity);
+    p.ambient_r = static_cast<float>(g.ambient_r);
+    p.ambient_g = static_cast<float>(g.ambient_g);
+    p.ambient_b = static_cast<float>(g.ambient_b);
+    p.light_dx = static_cast<float>(g.light_dx);
+    p.light_dy = static_cast<float>(g.light_dy);
+    p.light_dz = static_cast<float>(g.light_dz);
+    p.light_r = static_cast<float>(g.light_r);
+    p.light_g = static_cast<float>(g.light_g);
+    p.light_b = static_cast<float>(g.light_b);
+    p.light_intensity = static_cast<float>(g.light_intensity);
+    p.point_lights = g.gpu_pts_scratch.empty() ? nullptr : g.gpu_pts_scratch.data();
+    p.point_light_count = static_cast<int>(g.gpu_pts_scratch.size());
+    p.fog_enabled = g.fog_enabled;
+    p.fog_start = static_cast<float>(g.fog_start);
+    p.fog_end = static_cast<float>(g.fog_end);
+    p.fog_r = static_cast<float>(g.fog_r / 255.0);
+    p.fog_g = static_cast<float>(g.fog_g / 255.0);
+    p.fog_b = static_cast<float>(g.fog_b / 255.0);
+    p.target_fps = g.target_fps;
+
+    int64_t total_tris = static_cast<int64_t>(g.gpu_tris_scratch.size());
+    for (const auto& md : g.gpu_mesh_draws) {
+      if (md.mesh_id >= 0 && static_cast<size_t>(md.mesh_id) < g.meshes.size()) {
+        total_tris += static_cast<int64_t>(g.meshes[static_cast<size_t>(md.mesh_id)].size());
+      }
+    }
+    g.tri_count = total_tris;
+
+    lityx_gl::render_3d_frame(
+        p,
+        g.gpu_tris_scratch.empty() ? nullptr : g.gpu_tris_scratch.data(),
+        g.gpu_tris_scratch.size(),
+        g.gpu_mesh_draws.empty() ? nullptr : g.gpu_mesh_draws.data(),
+        g.gpu_mesh_draws.size(),
+        g.gpu_lines_scratch.empty() ? nullptr : g.gpu_lines_scratch.data(),
+        g.gpu_lines_scratch.size());
+
+    g.frame_tris.clear();
+    g.frame_lines.clear();
+    g.gpu_mesh_draws.clear();
+    g.sky_drawn_in_pass = false;
+    g.frame_3d_rendered = true;
+    return;
+  }
+
   const int ss = (g.aa_mode == 2) ? 2 : 1;
   g.render_w = g.width * ss;
   g.render_h = g.height * ss;
@@ -1434,6 +1618,7 @@ void lx_flush_3d_pipeline() {
     LxScreenPoint sp{};
     if (sun_cam.z > 1.0 && lx_project_cam_dim(sun_cam, g.render_w, g.render_h, sp)) {
       float rad = static_cast<float>(g.render_h) * 0.16f;
+      if (rad >= 1.0f) {
       int minx = std::max(0, static_cast<int>(sp.x - rad));
       int maxx = std::min(g.render_w - 1, static_cast<int>(sp.x + rad));
       int miny = std::max(0, static_cast<int>(sp.y - rad));
@@ -1453,6 +1638,7 @@ void lx_flush_3d_pipeline() {
           g.hdr_rgb[di + 1] += add * static_cast<float>(g.light_g);
           g.hdr_rgb[di + 2] += add * static_cast<float>(g.light_b);
         }
+      }
       }
     }
   }
@@ -1578,6 +1764,9 @@ void lx_flush_3d_pipeline() {
         lb = (g.hdr_rgb[r0 + 2] + g.hdr_rgb[r0 + 5] + g.hdr_rgb[r1 + 2] + g.hdr_rgb[r1 + 5]) * 0.25f;
       }
 
+      if (!std::isfinite(lr)) lr = 0.0f;
+      if (!std::isfinite(lg)) lg = 0.0f;
+      if (!std::isfinite(lb)) lb = 0.0f;
       if (g.tonemap_enabled) {
         float vx = (x + 0.5f) * inv_w * 2.0f - 1.0f;
         float vig = 1.0f - 0.13f * std::clamp(vx * vx + vy * vy, 0.0f, 1.5f);
@@ -1772,21 +1961,26 @@ LRESULT CALLBACK lx_win_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
   auto& gm = g_game();
   switch (msg) {
     case WM_CLOSE:
+      lityx_gl::shutdown();
       gm.open = false;
       gm.hwnd = nullptr;
       DestroyWindow(hwnd);
       return 0;
     case WM_DESTROY:
+      lityx_gl::shutdown();
       gm.open = false;
       gm.hwnd = nullptr;
       PostQuitMessage(0);
+      return 0;
+    case WM_SIZE:
+      lityx_gl::on_resize(LOWORD(lParam), HIWORD(lParam));
       return 0;
     case WM_ERASEBKGND:
       return 1;
     case WM_PAINT: {
       PAINTSTRUCT ps{};
       HDC hdc = BeginPaint(hwnd, &ps);
-      if (hdc) lx_blit_bgra_to_dc(hwnd, hdc);
+      if (hdc && !lityx_gl::is_active()) lx_blit_bgra_to_dc(hwnd, hdc);
       EndPaint(hwnd, &ps);
       return 0;
     }
@@ -1830,6 +2024,7 @@ LRESULT CALLBACK lx_win_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         cw = std::max<int>(1, static_cast<int>(cr.right - cr.left));
         ch = std::max<int>(1, static_cast<int>(cr.bottom - cr.top));
       }
+      if (gm.width <= 0 || gm.height <= 0) return 0;
       int cx = static_cast<int>(static_cast<int16_t>(LOWORD(lParam)));
       int cy = static_cast<int>(static_cast<int16_t>(HIWORD(lParam)));
       int64_t nx = std::clamp<int64_t>((static_cast<int64_t>(cx) * gm.width) / cw, 0, gm.width - 1);
@@ -1879,50 +2074,7 @@ LRESULT CALLBACK lx_win_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 }
 #endif
 
-// Crisp 5x7 ASCII bitmap glyphs for basic characters
-static const uint8_t* glyph_5x7(char ch) {
-  static const uint8_t empty[5] = {0, 0, 0, 0, 0};
-  static const uint8_t digits[10][5] = {
-      {0x3E, 0x51, 0x49, 0x45, 0x3E}, {0x00, 0x42, 0x7F, 0x40, 0x00},
-      {0x42, 0x61, 0x51, 0x49, 0x46}, {0x21, 0x41, 0x45, 0x4B, 0x31},
-      {0x18, 0x14, 0x12, 0x7F, 0x10}, {0x27, 0x45, 0x45, 0x45, 0x39},
-      {0x3C, 0x4A, 0x49, 0x49, 0x30}, {0x01, 0x71, 0x09, 0x05, 0x03},
-      {0x36, 0x49, 0x49, 0x49, 0x36}, {0x06, 0x49, 0x49, 0x29, 0x1E}};
-  static const uint8_t upper[26][5] = {
-      {0x7E, 0x11, 0x11, 0x11, 0x7E}, {0x7F, 0x49, 0x49, 0x49, 0x36},
-      {0x3E, 0x41, 0x41, 0x41, 0x22}, {0x7F, 0x41, 0x41, 0x22, 0x1C},
-      {0x7F, 0x49, 0x49, 0x49, 0x41}, {0x7F, 0x09, 0x09, 0x09, 0x01},
-      {0x3E, 0x41, 0x49, 0x49, 0x7A}, {0x7F, 0x08, 0x08, 0x08, 0x7F},
-      {0x00, 0x41, 0x7F, 0x41, 0x00}, {0x20, 0x40, 0x41, 0x3F, 0x01},
-      {0x7F, 0x08, 0x14, 0x22, 0x41}, {0x7F, 0x40, 0x40, 0x40, 0x40},
-      {0x7F, 0x02, 0x0C, 0x02, 0x7F}, {0x7F, 0x04, 0x08, 0x10, 0x7F},
-      {0x3E, 0x41, 0x41, 0x41, 0x3E}, {0x7F, 0x09, 0x09, 0x09, 0x06},
-      {0x3E, 0x41, 0x51, 0x21, 0x5E}, {0x7F, 0x09, 0x19, 0x29, 0x46},
-      {0x46, 0x49, 0x49, 0x49, 0x31}, {0x01, 0x01, 0x7F, 0x01, 0x01},
-      {0x3F, 0x40, 0x40, 0x40, 0x3F}, {0x1F, 0x20, 0x40, 0x20, 0x1F},
-      {0x3F, 0x40, 0x38, 0x40, 0x3F}, {0x63, 0x14, 0x08, 0x14, 0x63},
-      {0x07, 0x08, 0x70, 0x08, 0x07}, {0x61, 0x51, 0x49, 0x45, 0x43}};
-  if (ch >= '0' && ch <= '9') return digits[ch - '0'];
-  char u = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-  if (u >= 'A' && u <= 'Z') return upper[u - 'A'];
-  if (ch == ':') { static const uint8_t c[5] = {0x00, 0x36, 0x36, 0x00, 0x00}; return c; }
-  if (ch == '-') { static const uint8_t c[5] = {0x08, 0x08, 0x08, 0x08, 0x08}; return c; }
-  if (ch == '+') { static const uint8_t c[5] = {0x08, 0x08, 0x3E, 0x08, 0x08}; return c; }
-  if (ch == '!') { static const uint8_t c[5] = {0x00, 0x00, 0x5F, 0x00, 0x00}; return c; }
-  if (ch == '.') { static const uint8_t c[5] = {0x00, 0x60, 0x60, 0x00, 0x00}; return c; }
-  if (ch == ',') { static const uint8_t c[5] = {0x00, 0x50, 0x30, 0x00, 0x00}; return c; }
-  if (ch == '/') { static const uint8_t c[5] = {0x20, 0x10, 0x08, 0x04, 0x02}; return c; }
-  if (ch == '|') { static const uint8_t c[5] = {0x00, 0x00, 0x7F, 0x00, 0x00}; return c; }
-  if (ch == '[') { static const uint8_t c[5] = {0x00, 0x7F, 0x41, 0x41, 0x00}; return c; }
-  if (ch == ']') { static const uint8_t c[5] = {0x00, 0x41, 0x41, 0x7F, 0x00}; return c; }
-  if (ch == '(') { static const uint8_t c[5] = {0x00, 0x1C, 0x22, 0x41, 0x00}; return c; }
-  if (ch == ')') { static const uint8_t c[5] = {0x00, 0x41, 0x22, 0x1C, 0x00}; return c; }
-  if (ch == '%') { static const uint8_t c[5] = {0x23, 0x13, 0x08, 0x64, 0x62}; return c; }
-  if (ch == '?') { static const uint8_t c[5] = {0x02, 0x01, 0x51, 0x09, 0x06}; return c; }
-  if (ch == '_') { static const uint8_t c[5] = {0x40, 0x40, 0x40, 0x40, 0x40}; return c; }
-  if (ch == '*') { static const uint8_t c[5] = {0x14, 0x08, 0x3E, 0x08, 0x14}; return c; }
-  return empty;
-}
+// 5x7 Unicode/Turkish bitmap glyphs live in lityx_utf8.hpp (lx_utf8::glyph_5x7_cp).
 
 // ---- Pure C++17 SHA-256 ----
 inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
@@ -2502,13 +2654,27 @@ uint8_t lx_ligame_init(const LxString* title, int64_t width, int64_t height) {
   const size_t pixel_count = static_cast<size_t>(g.width) * static_cast<size_t>(g.height);
   g.rgb.assign(pixel_count * 3, 0);
   g.inv_depth.assign(pixel_count, 0.0f);
+  g.hud_rgba.assign(pixel_count * 4, 0);
+  g.hud_dirty = false;
+  g.hud_has_pixels = false;
+  g.hud_dirty_y0 = g.height;
+  g.hud_dirty_y1 = -1;
+  g.frame_3d_rendered = false;
+  g.in_3d_pass = false;
+  g.sky_drawn_in_pass = false;
+  g.frame_tris.clear();
+  g.frame_lines.clear();
+  g.gpu_mesh_draws.clear();
   g.initialized = true;
   g.open = true;
   g.frame_count = 0;
   g.tri_count = 0;
   g.key_state.fill(false);
   g.prev_key_state.fill(false);
+  g.mock_keys.clear();
   g.prev_mock_keys.clear();
+  g.mouse_left = g.mouse_right = g.mouse_middle = false;
+  g.mouse_x = g.mouse_y = g.prev_mouse_x = g.prev_mouse_y = 0;
   g.mouse_dx = 0;
   g.mouse_dy = 0;
   g.mouse_wheel_accum = 0;
@@ -2586,6 +2752,13 @@ uint8_t lx_ligame_init(const LxString* title, int64_t width, int64_t height) {
     UpdateWindow(g.hwnd);
     SetForegroundWindow(g.hwnd);
     SetFocus(g.hwnd);
+    if (lityx_gl::init(g.hwnd, g.width, g.height)) {
+      std::string gl_msg = "[LiGame GPU] " + std::string(lityx_gl::renderer_info());
+      std::fprintf(stderr, "%s\n", gl_msg.c_str());
+      OutputDebugStringA((gl_msg + "\n").c_str());
+    } else {
+      std::fprintf(stderr, "[LiGame] OpenGL 3.3 unavailable, using software rasterizer.\n");
+    }
     MSG msg{};
     while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
       if (msg.message == WM_QUIT) {
@@ -2637,10 +2810,23 @@ void lx_ligame_pixel(int64_t x, int64_t y, int64_t r, int64_t g, int64_t b) {
   if (!gm.initialized) return;
   if (gm.in_3d_pass) lx_flush_3d_pipeline();
   if (x < 0 || y < 0 || x >= gm.width || y >= gm.height) return;
+  uint8_t cr = static_cast<uint8_t>(std::clamp<int64_t>(r, 0, 255));
+  uint8_t cg = static_cast<uint8_t>(std::clamp<int64_t>(g, 0, 255));
+  uint8_t cb = static_cast<uint8_t>(std::clamp<int64_t>(b, 0, 255));
+  if (lityx_gl::is_active()) {
+    size_t hi = (static_cast<size_t>(y) * static_cast<size_t>(gm.width) + static_cast<size_t>(x)) * 4;
+    gm.hud_rgba[hi] = cr;
+    gm.hud_rgba[hi + 1] = cg;
+    gm.hud_rgba[hi + 2] = cb;
+    gm.hud_rgba[hi + 3] = 255;
+    gm.hud_has_pixels = true;
+    lx_mark_hud_dirty(static_cast<int>(y));
+    return;
+  }
   size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(gm.width) + static_cast<size_t>(x)) * 3;
-  gm.rgb[idx] = static_cast<uint8_t>(std::clamp<int64_t>(r, 0, 255));
-  gm.rgb[idx + 1] = static_cast<uint8_t>(std::clamp<int64_t>(g, 0, 255));
-  gm.rgb[idx + 2] = static_cast<uint8_t>(std::clamp<int64_t>(b, 0, 255));
+  gm.rgb[idx] = cr;
+  gm.rgb[idx + 1] = cg;
+  gm.rgb[idx + 2] = cb;
 }
 
 void lx_ligame_clear(int64_t r, int64_t g, int64_t b) {
@@ -2648,10 +2834,25 @@ void lx_ligame_clear(int64_t r, int64_t g, int64_t b) {
   if (!gm.initialized) return;
   gm.frame_tris.clear();
   gm.frame_lines.clear();
+  gm.gpu_mesh_draws.clear();
   gm.sky_drawn_in_pass = false;
+  gm.frame_3d_rendered = false;
   uint8_t cr = static_cast<uint8_t>(std::clamp<int64_t>(r, 0, 255));
   uint8_t cg = static_cast<uint8_t>(std::clamp<int64_t>(g, 0, 255));
   uint8_t cb = static_cast<uint8_t>(std::clamp<int64_t>(b, 0, 255));
+  gm.clear_r = cr / 255.0f;
+  gm.clear_g = cg / 255.0f;
+  gm.clear_b = cb / 255.0f;
+  if (lityx_gl::is_active()) {
+    if (gm.hud_has_pixels) {
+      std::memset(gm.hud_rgba.data(), 0, gm.hud_rgba.size());
+      gm.hud_has_pixels = false;
+      gm.hud_dirty = true;
+      gm.hud_dirty_y0 = 0;
+      gm.hud_dirty_y1 = gm.height - 1;
+    }
+    return;
+  }
   uint8_t* p = gm.rgb.data();
   const size_t total = static_cast<size_t>(gm.width) * static_cast<size_t>(gm.height);
   for (size_t i = 0; i < total; ++i) {
@@ -2666,9 +2867,23 @@ void lx_ligame_rect(int64_t x, int64_t y, int64_t w, int64_t h, int64_t r, int64
   if (gm.in_3d_pass) lx_flush_3d_pipeline();
   int64_t x0 = std::max<int64_t>(0, x), y0 = std::max<int64_t>(0, y);
   int64_t x1 = std::min<int64_t>(gm.width, x + w), y1 = std::min<int64_t>(gm.height, y + h);
+  if (x0 >= x1 || y0 >= y1) return;
   uint8_t cr = static_cast<uint8_t>(std::clamp<int64_t>(r, 0, 255));
   uint8_t cg = static_cast<uint8_t>(std::clamp<int64_t>(g, 0, 255));
   uint8_t cb = static_cast<uint8_t>(std::clamp<int64_t>(b, 0, 255));
+  if (lityx_gl::is_active()) {
+    for (int64_t py = y0; py < y1; ++py) {
+      size_t hi = (static_cast<size_t>(py) * static_cast<size_t>(gm.width) + static_cast<size_t>(x0)) * 4;
+      for (int64_t px = x0; px < x1; ++px) {
+        gm.hud_rgba[hi] = cr; gm.hud_rgba[hi + 1] = cg; gm.hud_rgba[hi + 2] = cb; gm.hud_rgba[hi + 3] = 255;
+        hi += 4;
+      }
+    }
+    gm.hud_has_pixels = true;
+    lx_mark_hud_dirty(static_cast<int>(y0));
+    lx_mark_hud_dirty(static_cast<int>(y1 - 1));
+    return;
+  }
   for (int64_t py = y0; py < y1; ++py) {
     size_t idx = (static_cast<size_t>(py) * static_cast<size_t>(gm.width) + static_cast<size_t>(x0)) * 3;
     for (int64_t px = x0; px < x1; ++px) {
@@ -2691,13 +2906,12 @@ void lx_ligame_rect_alpha(int64_t x, int64_t y, int64_t w, int64_t h,
 }
 
 void lx_ligame_rect_outline(int64_t x, int64_t y, int64_t w, int64_t h, int64_t r, int64_t g, int64_t b) {
-  for (int64_t px = x; px < x + w; ++px) {
-    lx_ligame_pixel(px, y, r, g, b);
-    lx_ligame_pixel(px, y + h - 1, r, g, b);
-  }
-  for (int64_t py = y; py < y + h; ++py) {
-    lx_ligame_pixel(x, py, r, g, b);
-    lx_ligame_pixel(x + w - 1, py, r, g, b);
+  if (w <= 0 || h <= 0) return;
+  lx_ligame_rect(x, y, w, 1, r, g, b);
+  if (h > 1) lx_ligame_rect(x, y + h - 1, w, 1, r, g, b);
+  if (h > 2) {
+    lx_ligame_rect(x, y + 1, 1, h - 2, r, g, b);
+    if (w > 1) lx_ligame_rect(x + w - 1, y + 1, 1, h - 2, r, g, b);
   }
 }
 
@@ -2806,11 +3020,46 @@ void lx_ligame_triangle(int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t 
   }
 }
 
+static bool lx_clip_segment_2d(double& x1, double& y1, double& x2, double& y2,
+                               double minx, double miny, double maxx, double maxy) {
+  double dx = x2 - x1, dy = y2 - y1;
+  double t0 = 0.0, t1 = 1.0;
+  auto clip_edge = [&](double p, double q) -> bool {
+    if (std::fabs(p) < 1e-12) return q >= 0.0;
+    double r = q / p;
+    if (p < 0.0) { if (r > t1) return false; if (r > t0) t0 = r; }
+    else         { if (r < t0) return false; if (r < t1) t1 = r; }
+    return true;
+  };
+  if (!clip_edge(-dx, x1 - minx) || !clip_edge(dx, maxx - x1) ||
+      !clip_edge(-dy, y1 - miny) || !clip_edge(dy, maxy - y1)) {
+    return false;
+  }
+  double nx1 = x1 + t0 * dx, ny1 = y1 + t0 * dy;
+  double nx2 = x1 + t1 * dx, ny2 = y1 + t1 * dy;
+  x1 = nx1; y1 = ny1; x2 = nx2; y2 = ny2;
+  return true;
+}
+
 void lx_ligame_line(int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t r, int64_t g, int64_t b) {
+  auto& gm = g_game();
+  if (!gm.initialized || gm.width <= 0 || gm.height <= 0) return;
+  double fx1 = static_cast<double>(x1), fy1 = static_cast<double>(y1);
+  double fx2 = static_cast<double>(x2), fy2 = static_cast<double>(y2);
+  if (!lx_clip_segment_2d(fx1, fy1, fx2, fy2, 0.0, 0.0,
+                          static_cast<double>(gm.width - 1),
+                          static_cast<double>(gm.height - 1))) {
+    return;
+  }
+  x1 = static_cast<int64_t>(std::llround(fx1));
+  y1 = static_cast<int64_t>(std::llround(fy1));
+  x2 = static_cast<int64_t>(std::llround(fx2));
+  y2 = static_cast<int64_t>(std::llround(fy2));
   int64_t dx = std::llabs(x2 - x1), sx = x1 < x2 ? 1 : -1;
   int64_t dy = -std::llabs(y2 - y1), sy = y1 < y2 ? 1 : -1;
   int64_t err = dx + dy;
-  for (;;) {
+  int64_t steps = 0, max_steps = dx - dy + 2;
+  for (; steps < max_steps; ++steps) {
     lx_ligame_pixel(x1, y1, r, g, b);
     if (x1 == x2 && y1 == y2) break;
     int64_t e2 = 2 * err;
@@ -2821,13 +3070,39 @@ void lx_ligame_line(int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t r, i
 
 void lx_ligame_line_thick(int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t thickness,
                           int64_t r, int64_t g, int64_t b) {
-  int64_t rad = std::max<int64_t>(0, (thickness - 1) / 2);
+  auto& gm = g_game();
+  if (!gm.initialized || gm.width <= 0 || gm.height <= 0) return;
+  int64_t max_rad = std::min<int64_t>(256, std::max<int64_t>(gm.width, gm.height));
+  int64_t rad = std::clamp<int64_t>((thickness - 1) / 2, 0, max_rad);
   if (rad == 0) { lx_ligame_line(x1, y1, x2, y2, r, g, b); return; }
+  double fx1 = static_cast<double>(x1), fy1 = static_cast<double>(y1);
+  double fx2 = static_cast<double>(x2), fy2 = static_cast<double>(y2);
+  if (!lx_clip_segment_2d(fx1, fy1, fx2, fy2,
+                          static_cast<double>(-rad), static_cast<double>(-rad),
+                          static_cast<double>(gm.width - 1 + rad),
+                          static_cast<double>(gm.height - 1 + rad))) {
+    return;
+  }
+  x1 = static_cast<int64_t>(std::llround(fx1));
+  y1 = static_cast<int64_t>(std::llround(fy1));
+  x2 = static_cast<int64_t>(std::llround(fx2));
+  y2 = static_cast<int64_t>(std::llround(fy2));
   int64_t dx = std::llabs(x2 - x1), sx = x1 < x2 ? 1 : -1;
   int64_t dy = -std::llabs(y2 - y1), sy = y1 < y2 ? 1 : -1;
   int64_t err = dx + dy;
-  for (;;) {
-    lx_ligame_circle(x1, y1, rad, r, g, b);
+  int64_t steps = 0, max_steps = dx - dy + 2;
+  // Use a single clean Bresenham step for endpoints, and for wide radii only re-stamp every
+  // step when moving far enough (keeps thick lines crisp and avoids O(L * rad^2) stalls).
+  const int64_t stride = rad > 16 ? std::max<int64_t>(1, rad / 6) : 1;
+  int64_t last_sx = x1, last_sy = y1;
+  lx_ligame_circle(x1, y1, rad, r, g, b);
+  for (; steps < max_steps; ++steps) {
+    if ((x1 == x2 && y1 == y2) ||
+        std::llabs(x1 - last_sx) >= stride || std::llabs(y1 - last_sy) >= stride) {
+      lx_ligame_circle(x1, y1, rad, r, g, b);
+      last_sx = x1;
+      last_sy = y1;
+    }
     if (x1 == x2 && y1 == y2) break;
     int64_t e2 = 2 * err;
     if (e2 >= dy) { err += dy; x1 += sx; }
@@ -2839,7 +3114,7 @@ void lx_ligame_bar(int64_t x, int64_t y, int64_t w, int64_t h, double ratio,
                    int64_t fgr, int64_t fgg, int64_t fgb,
                    int64_t bgr, int64_t bgg, int64_t bgb) {
   if (w <= 0 || h <= 0) return;
-  double t = std::clamp(ratio, 0.0, 1.0);
+  double t = std::isfinite(ratio) ? std::clamp(ratio, 0.0, 1.0) : 0.0;
   lx_ligame_rect(x, y, w, h, bgr, bgg, bgb);
   int64_t fw = static_cast<int64_t>(std::lround(static_cast<double>(w - 2) * t));
   if (fw > 0 && h > 2) lx_ligame_rect(x + 1, y + 1, fw, h - 2, fgr, fgg, fgb);
@@ -2855,10 +3130,13 @@ void lx_ligame_panel(int64_t x, int64_t y, int64_t w, int64_t h,
 }
 
 void lx_ligame_text(int64_t x, int64_t y, const LxString* msg, int64_t r, int64_t g, int64_t b) {
-  if (!msg) return;
+  if (!msg || msg->length <= 0) return;
   int64_t cx = x;
-  for (int64_t i = 0; i < msg->length; ++i) {
-    const uint8_t* cols = glyph_5x7(msg->data[i]);
+  size_t pos = 0;
+  size_t len = static_cast<size_t>(msg->length);
+  while (pos < len) {
+    uint32_t cp = lx_utf8::decode_next(msg->data, len, pos);
+    const uint8_t* cols = lx_utf8::glyph_5x7_cp(cp);
     for (int c = 0; c < 5; ++c) {
       for (int row = 0; row < 7; ++row) {
         if ((cols[c] >> row) & 1) lx_ligame_pixel(cx + c, y + row, r, g, b);
@@ -2869,11 +3147,14 @@ void lx_ligame_text(int64_t x, int64_t y, const LxString* msg, int64_t r, int64_
 }
 
 void lx_ligame_text_scaled(int64_t x, int64_t y, const LxString* msg, int64_t scale, int64_t r, int64_t g, int64_t b) {
-  if (!msg) return;
+  if (!msg || msg->length <= 0) return;
   int64_t sc = std::max<int64_t>(1, std::min<int64_t>(scale, 12));
   int64_t cx = x;
-  for (int64_t i = 0; i < msg->length; ++i) {
-    const uint8_t* cols = glyph_5x7(msg->data[i]);
+  size_t pos = 0;
+  size_t len = static_cast<size_t>(msg->length);
+  while (pos < len) {
+    uint32_t cp = lx_utf8::decode_next(msg->data, len, pos);
+    const uint8_t* cols = lx_utf8::glyph_5x7_cp(cp);
     for (int c = 0; c < 5; ++c) {
       for (int row = 0; row < 7; ++row) {
         if ((cols[c] >> row) & 1) lx_ligame_rect(cx + c * sc, y + row * sc, sc, sc, r, g, b);
@@ -2886,7 +3167,8 @@ void lx_ligame_text_scaled(int64_t x, int64_t y, const LxString* msg, int64_t sc
 void lx_ligame_text_center(int64_t cx, int64_t y, const LxString* msg, int64_t scale, int64_t r, int64_t g, int64_t b) {
   if (!msg || msg->length <= 0) return;
   int64_t sc = std::max<int64_t>(1, std::min<int64_t>(scale, 12));
-  int64_t total_w = msg->length * 6 * sc - sc;
+  int64_t nchars = lx_utf8::char_count(msg->data, static_cast<size_t>(msg->length));
+  int64_t total_w = nchars * 6 * sc - sc;
   lx_ligame_text_scaled(cx - total_w / 2, y, msg, sc, r, g, b);
 }
 
@@ -2896,6 +3178,7 @@ void lx_ligame_begin_3d(void) {
   if (!g.initialized) return;
   g.frame_tris.clear();
   g.frame_lines.clear();
+  g.gpu_mesh_draws.clear();
   g.in_3d_pass = true;
   g.sky_drawn_in_pass = false;
   g.tri_count = 0;
@@ -2926,6 +3209,7 @@ void lx_ligame_look_at3d(double tx, double ty, double tz) {
   double dx = tx - g.camera_x;
   double dy = ty - g.camera_y;
   double dz = tz - g.camera_z;
+  if (dx * dx + dy * dy + dz * dz < 1e-12) return;
   double horiz = std::sqrt(dx * dx + dz * dz);
   g.camera_yaw = std::atan2(dx, -dz) * LX_RAD2DEG;
   g.camera_pitch = std::clamp(std::atan2(dy, horiz) * LX_RAD2DEG, -89.0, 89.0);
@@ -3018,6 +3302,10 @@ void lx_ligame_set_sky_gradient(int64_t top_r, int64_t top_g, int64_t top_b,
 void lx_ligame_draw_sky(void) {
   auto& g = g_game();
   if (!g.initialized) return;
+  if (lityx_gl::is_active()) {
+    g.sky_drawn_in_pass = true;
+    return;
+  }
   // Exact perspective horizon aligned with 3D camera pitch & FOV
   const double fov = std::clamp(g.camera_fov, 20.0, 130.0);
   const double focal = (static_cast<double>(g.height) * 0.5) / std::tan(fov * 0.5 * LX_DEG2RAD);
@@ -3368,6 +3656,8 @@ void lx_ligame_particle3d(double x, double y, double z, double size,
 int64_t lx_ligame_mesh_new(void) {
   auto& g = g_game();
   g.meshes.emplace_back();
+  g.mesh_versions.push_back(1);
+  g.mesh_gpu_vers.push_back(0);
   return static_cast<int64_t>(g.meshes.size() - 1);
 }
 
@@ -3375,6 +3665,8 @@ void lx_ligame_mesh_clear(int64_t id) {
   auto& g = g_game();
   if (id < 0 || static_cast<size_t>(id) >= g.meshes.size()) return;
   g.meshes[static_cast<size_t>(id)].clear();
+  if (static_cast<size_t>(id) < g.mesh_versions.size()) g.mesh_versions[static_cast<size_t>(id)]++;
+  lityx_gl::delete_mesh(id);
 }
 
 void lx_ligame_mesh_add_tri(int64_t id,
@@ -3388,6 +3680,7 @@ void lx_ligame_mesh_add_tri(int64_t id,
                                          lx_v3_sub({x3, y3, z3}, {x1, y1, z1})));
   g.meshes[static_cast<size_t>(id)].push_back(
       {x1, y1, z1, 0.0, 0.0, x2, y2, z2, 1.0, 0.0, x3, y3, z3, 0.5, 1.0, n, n, n, false, r, green, blue});
+  if (static_cast<size_t>(id) < g.mesh_versions.size()) g.mesh_versions[static_cast<size_t>(id)]++;
 }
 
 void lx_ligame_mesh_add_tri_uv(int64_t id,
@@ -3401,6 +3694,7 @@ void lx_ligame_mesh_add_tri_uv(int64_t id,
                                          lx_v3_sub({x3, y3, z3}, {x1, y1, z1})));
   g.meshes[static_cast<size_t>(id)].push_back(
       {x1, y1, z1, u1, v1, x2, y2, z2, u2, v2, x3, y3, z3, u3, v3, n, n, n, false, r, green, blue});
+  if (static_cast<size_t>(id) < g.mesh_versions.size()) g.mesh_versions[static_cast<size_t>(id)]++;
 }
 
 void lx_ligame_mesh_recompute_normals(int64_t id) {
@@ -3427,13 +3721,66 @@ void lx_ligame_mesh_recompute_normals(int64_t id) {
     t.n3 = lx_v3_normalize(acc[key(t.x3, t.y3, t.z3)]);
     t.has_normals = true;
   }
+  if (static_cast<size_t>(id) < g.mesh_versions.size()) g.mesh_versions[static_cast<size_t>(id)]++;
 }
 
 void lx_ligame_mesh_draw(int64_t id, double tx, double ty, double tz,
                          double rx, double ry, double rz, double sx, double sy, double sz) {
   auto& g = g_game();
   if (id < 0 || static_cast<size_t>(id) >= g.meshes.size()) return;
-  for (const auto& t : g.meshes[static_cast<size_t>(id)]) {
+  const auto& tris = g.meshes[static_cast<size_t>(id)];
+  if (tris.empty()) return;
+
+  // Fast Path: upload mesh once into GPU VRAM (VAO/VBO), then submit only a 4x4 transform!
+  if (lityx_gl::is_active()) {
+    size_t idx = static_cast<size_t>(id);
+    if (g.mesh_gpu_vers[idx] != g.mesh_versions[idx]) {
+      std::vector<lityx_gl::GpuVertex> verts;
+      verts.reserve(tris.size() * 3);
+      for (const auto& t : tris) {
+        float cr = static_cast<float>(std::clamp<int64_t>(t.r, 0, 255) / 255.0);
+        float cg = static_cast<float>(std::clamp<int64_t>(t.g, 0, 255) / 255.0);
+        float cb = static_cast<float>(std::clamp<int64_t>(t.b, 0, 255) / 255.0);
+        LxVec3 n1 = t.has_normals ? t.n1 : lx_v3_normalize(lx_v3_cross(lx_v3_sub({t.x2, t.y2, t.z2}, {t.x1, t.y1, t.z1}), lx_v3_sub({t.x3, t.y3, t.z3}, {t.x1, t.y1, t.z1})));
+        LxVec3 n2 = t.has_normals ? t.n2 : n1;
+        LxVec3 n3 = t.has_normals ? t.n3 : n1;
+        verts.push_back({static_cast<float>(t.x1), static_cast<float>(t.y1), static_cast<float>(t.z1),
+                         static_cast<float>(n1.x), static_cast<float>(n1.y), static_cast<float>(n1.z),
+                         static_cast<float>(t.u1), static_cast<float>(t.v1), cr, cg, cb});
+        verts.push_back({static_cast<float>(t.x2), static_cast<float>(t.y2), static_cast<float>(t.z2),
+                         static_cast<float>(n2.x), static_cast<float>(n2.y), static_cast<float>(n2.z),
+                         static_cast<float>(t.u2), static_cast<float>(t.v2), cr, cg, cb});
+        verts.push_back({static_cast<float>(t.x3), static_cast<float>(t.y3), static_cast<float>(t.z3),
+                         static_cast<float>(n3.x), static_cast<float>(n3.y), static_cast<float>(n3.z),
+                         static_cast<float>(t.u3), static_cast<float>(t.v3), cr, cg, cb});
+      }
+      if (lityx_gl::upload_mesh(id, verts.data(), verts.size(), g.mesh_versions[idx])) {
+        g.mesh_gpu_vers[idx] = g.mesh_versions[idx];
+      }
+    }
+    lityx_gl::GpuMeshDraw md{};
+    md.mesh_id = id;
+    md.tx = static_cast<float>(tx); md.ty = static_cast<float>(ty); md.tz = static_cast<float>(tz);
+    md.rx = static_cast<float>(rx); md.ry = static_cast<float>(ry); md.rz = static_cast<float>(rz);
+    md.sx = static_cast<float>(sx); md.sy = static_cast<float>(sy); md.sz = static_cast<float>(sz);
+    md.mat.tex_id = g.bound_tex;
+    md.mat.roughness = static_cast<float>(g.mat_roughness);
+    md.mat.metallic = static_cast<float>(g.mat_metallic);
+    md.mat.emissive = static_cast<float>(g.mat_emissive);
+    md.mat.allow_cull = false;
+    md.mat.unlit = false;
+    md.mat.cast_shadow = true;
+    if (!g.in_3d_pass) {
+      g.in_3d_pass = true;
+      g.gpu_mesh_draws.push_back(md);
+      lx_flush_3d_pipeline();
+    } else {
+      g.gpu_mesh_draws.push_back(md);
+    }
+    return;
+  }
+
+  for (const auto& t : tris) {
     LxVec3 a = lx_rotate_xyz({t.x1 * sx, t.y1 * sy, t.z1 * sz}, rx, ry, rz);
     LxVec3 b = lx_rotate_xyz({t.x2 * sx, t.y2 * sy, t.z2 * sz}, rx, ry, rz);
     LxVec3 c = lx_rotate_xyz({t.x3 * sx, t.y3 * sy, t.z3 * sz}, rx, ry, rz);
@@ -3442,9 +3789,12 @@ void lx_ligame_mesh_draw(int64_t id, double tx, double ty, double tz,
     c.x += tx; c.y += ty; c.z += tz;
     LxVec3 na, nb, nc;
     if (t.has_normals) {
-      na = lx_v3_normalize(lx_rotate_xyz(t.n1, rx, ry, rz));
-      nb = lx_v3_normalize(lx_rotate_xyz(t.n2, rx, ry, rz));
-      nc = lx_v3_normalize(lx_rotate_xyz(t.n3, rx, ry, rz));
+      double isx = std::abs(sx) > 1e-8 ? 1.0 / sx : 0.0;
+      double isy = std::abs(sy) > 1e-8 ? 1.0 / sy : 0.0;
+      double isz = std::abs(sz) > 1e-8 ? 1.0 / sz : 0.0;
+      na = lx_v3_normalize(lx_rotate_xyz({t.n1.x * isx, t.n1.y * isy, t.n1.z * isz}, rx, ry, rz));
+      nb = lx_v3_normalize(lx_rotate_xyz({t.n2.x * isx, t.n2.y * isy, t.n2.z * isz}, rx, ry, rz));
+      nc = lx_v3_normalize(lx_rotate_xyz({t.n3.x * isx, t.n3.y * isy, t.n3.z * isz}, rx, ry, rz));
     } else {
       na = nb = nc = lx_v3_normalize(lx_v3_cross(lx_v3_sub(b, a), lx_v3_sub(c, a)));
     }
@@ -3504,6 +3854,8 @@ void lx_ligame_tex_free(int64_t id) {
   g.textures[static_cast<size_t>(id)].rgba.clear();
   g.textures[static_cast<size_t>(id)].width = 0;
   g.textures[static_cast<size_t>(id)].height = 0;
+  g.textures[static_cast<size_t>(id)].gpu_uploaded_ver = 0;
+  lityx_gl::delete_texture(id);
   if (g.bound_tex == id) g.bound_tex = 0;
 }
 
@@ -3518,6 +3870,7 @@ void lx_ligame_tex_set_pixel(int64_t id, int64_t x, int64_t y,
   tex.rgba[i + 1] = static_cast<uint8_t>(std::clamp<int64_t>(g_col, 0, 255));
   tex.rgba[i + 2] = static_cast<uint8_t>(std::clamp<int64_t>(b, 0, 255));
   tex.rgba[i + 3] = static_cast<uint8_t>(std::clamp<int64_t>(a, 0, 255));
+  tex.version++;
 }
 
 int64_t lx_ligame_tex_load_bmp(const LxString* path) {
@@ -3537,10 +3890,10 @@ int64_t lx_ligame_tex_load_bmp(const LxString* path) {
   std::memcpy(&h, hdr + 22, 4);
   std::memcpy(&bpp, hdr + 28, 2);
   std::memcpy(&comp, hdr + 30, 4);
-  if (dib_size < 40 || w <= 0 || w > 2048 || h == 0 || std::abs(h) > 2048) return 0;
-  if ((bpp != 24 && bpp != 32) || comp != 0) return 0;
+  if (dib_size < 40 || w <= 0 || w > 2048 || h == 0 || h < -2048 || h > 2048) return 0;
+  if ((bpp != 24 && bpp != 32) || comp != 0 || data_off < 54) return 0;
   bool top_down = (h < 0);
-  int ah = std::abs(h);
+  int ah = top_down ? -h : h;
   int64_t tid = lx_ligame_tex_new(w, ah);
   if (tid <= 0) return 0;
   auto& tex = g_game().textures[static_cast<size_t>(tid)];
@@ -3680,6 +4033,7 @@ double lx_ligame_dist3d(double x1, double y1, double z1, double x2, double y2, d
 
 uint8_t lx_ligame_collide_aabb3d(double x1, double y1, double z1, double w1, double h1, double d1,
                                  double x2, double y2, double z2, double w2, double h2, double d2) {
+  if (w1 <= 0.0 || h1 <= 0.0 || d1 <= 0.0 || w2 <= 0.0 || h2 <= 0.0 || d2 <= 0.0) return 0;
   return (std::abs(x1 - x2) * 2.0 < (w1 + w2) &&
           std::abs(y1 - y2) * 2.0 < (h1 + h2) &&
           std::abs(z1 - z2) * 2.0 < (d1 + d2)) ? 1 : 0;
@@ -3687,6 +4041,7 @@ uint8_t lx_ligame_collide_aabb3d(double x1, double y1, double z1, double w1, dou
 
 uint8_t lx_ligame_collide_sphere3d(double x1, double y1, double z1, double r1,
                                    double x2, double y2, double z2, double r2) {
+  if (r1 < 0.0 || r2 < 0.0) return 0;
   double dx = x1 - x2, dy = y1 - y2, dz = z1 - z2;
   double rr = r1 + r2;
   return (dx * dx + dy * dy + dz * dz) <= rr * rr ? 1 : 0;
@@ -3694,7 +4049,11 @@ uint8_t lx_ligame_collide_sphere3d(double x1, double y1, double z1, double r1,
 
 double lx_ligame_ray_sphere_hit(double ox, double oy, double oz, double dx, double dy, double dz,
                                 double cx, double cy, double cz, double r) {
-  LxVec3 dir = lx_v3_normalize({dx, dy, dz});
+  if (r < 0.0) return -1.0;
+  double len2 = dx * dx + dy * dy + dz * dz;
+  if (!std::isfinite(len2) || len2 < 1e-18) return -1.0;
+  double inv_len = 1.0 / std::sqrt(len2);
+  LxVec3 dir{dx * inv_len, dy * inv_len, dz * inv_len};
   LxVec3 oc{ox - cx, oy - cy, oz - cz};
   double b = lx_v3_dot(oc, dir);
   double c = lx_v3_dot(oc, oc) - r * r;
@@ -3744,11 +4103,26 @@ void lx_ligame_present(void) {
       DispatchMessageA(&msg);
     }
     if (gm.hwnd && gm.open && !IsIconic(gm.hwnd)) {
-      lx_sync_rgb_to_bgra();
-      HDC hdc = GetDC(gm.hwnd);
-      if (hdc) {
-        lx_blit_bgra_to_dc(gm.hwnd, hdc);
-        ReleaseDC(gm.hwnd, hdc);
+      if (lityx_gl::is_active()) {
+        if (!gm.frame_3d_rendered) {
+          lityx_gl::clear_backbuffer(gm.clear_r, gm.clear_g, gm.clear_b);
+        }
+        if (gm.hud_has_pixels || gm.hud_dirty) {
+          lityx_gl::draw_hud_overlay(gm.width, gm.height, gm.hud_rgba.data(),
+                                     gm.hud_dirty, gm.hud_dirty_y0, gm.hud_dirty_y1);
+          gm.hud_dirty = false;
+          gm.hud_dirty_y0 = gm.height;
+          gm.hud_dirty_y1 = -1;
+        }
+        lityx_gl::present(gm.hwnd, gm.target_fps);
+        gm.frame_3d_rendered = false;
+      } else {
+        lx_sync_rgb_to_bgra();
+        HDC hdc = GetDC(gm.hwnd);
+        if (hdc) {
+          lx_blit_bgra_to_dc(gm.hwnd, hdc);
+          ReleaseDC(gm.hwnd, hdc);
+        }
       }
     }
   }
@@ -3778,6 +4152,7 @@ void lx_ligame_close(void) {
   auto& gm = g_game();
   gm.open = false;
 #ifdef _WIN32
+  lityx_gl::shutdown();
   if (gm.hwnd) {
     HWND h = gm.hwnd;
     gm.hwnd = nullptr;
@@ -3791,6 +4166,9 @@ void lx_ligame_close(void) {
 uint8_t lx_ligame_save_frame(const LxString* path) {
   auto& gm = g_game();
   if (!gm.initialized || !path) return 0;
+  if (lityx_gl::is_active()) {
+    lityx_gl::readback_rgb(gm.width, gm.height, gm.rgb.data());
+  }
   std::string p = to_std_str(path);
   std::string low = p;
   for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -3828,10 +4206,15 @@ uint8_t lx_ligame_save_frame(const LxString* path) {
   return ofs.good() ? 1 : 0;
 }
 
+static inline bool lx_mock_key_is_down(const std::map<std::string, bool>& m, const std::string& k) {
+  auto it = m.find(k);
+  return it != m.end() && it->second;
+}
+
 uint8_t lx_ligame_key_down(const LxString* key) {
   std::string k = lx_upper_key(key);
   auto& gm = g_game();
-  if (gm.mock_keys[k]) return 1;
+  if (lx_mock_key_is_down(gm.mock_keys, k)) return 1;
   int vk = lx_key_name_to_vk(k);
   if (vk > 0 && vk < 256 && gm.key_state[vk]) return 1;
 #ifdef _WIN32
@@ -3845,7 +4228,7 @@ uint8_t lx_ligame_key_down(const LxString* key) {
 uint8_t lx_ligame_key_pressed(const LxString* key) {
   std::string k = lx_upper_key(key);
   auto& gm = g_game();
-  if (gm.mock_keys[k] && !gm.prev_mock_keys[k]) return 1;
+  if (lx_mock_key_is_down(gm.mock_keys, k) && !lx_mock_key_is_down(gm.prev_mock_keys, k)) return 1;
   int vk = lx_key_name_to_vk(k);
   if (vk > 0 && vk < 256 && gm.key_state[vk] && !gm.prev_key_state[vk]) return 1;
   return 0;
@@ -3854,7 +4237,7 @@ uint8_t lx_ligame_key_pressed(const LxString* key) {
 uint8_t lx_ligame_key_released(const LxString* key) {
   std::string k = lx_upper_key(key);
   auto& gm = g_game();
-  if (!gm.mock_keys[k] && gm.prev_mock_keys[k]) return 1;
+  if (!lx_mock_key_is_down(gm.mock_keys, k) && lx_mock_key_is_down(gm.prev_mock_keys, k)) return 1;
   int vk = lx_key_name_to_vk(k);
   if (vk > 0 && vk < 256 && !gm.key_state[vk] && gm.prev_key_state[vk]) return 1;
   return 0;
@@ -3879,14 +4262,17 @@ uint8_t lx_ligame_mouse_down(const LxString* btn) {
 
 uint8_t lx_ligame_collide_rect(int64_t x1, int64_t y1, int64_t w1, int64_t h1,
                                int64_t x2, int64_t y2, int64_t w2, int64_t h2) {
+  if (w1 <= 0 || h1 <= 0 || w2 <= 0 || h2 <= 0) return 0;
   return (x1 < x2 + w2 && x1 + w1 > x2 && y1 < y2 + h2 && y1 + h1 > y2) ? 1 : 0;
 }
 
 uint8_t lx_ligame_collide_point_rect(int64_t px, int64_t py, int64_t x, int64_t y, int64_t w, int64_t h) {
+  if (w <= 0 || h <= 0) return 0;
   return (px >= x && px < x + w && py >= y && py < y + h) ? 1 : 0;
 }
 
 uint8_t lx_ligame_collide_circle(double x1, double y1, double r1, double x2, double y2, double r2) {
+  if (r1 < 0.0 || r2 < 0.0) return 0;
   double dx = x1 - x2, dy = y1 - y2;
   return (dx * dx + dy * dy) <= (r1 + r2) * (r1 + r2) ? 1 : 0;
 }
@@ -4085,6 +4471,157 @@ LxString* lx_ffi_call_str_1(int64_t handle, const LxString* symbol, const LxStri
   std::string in = to_std_str(a);
   const char* res = fn(in.c_str());
   return lx_str_from_cstr(res ? res : "");
+}
+
+// ============================================================
+// Lityx 20.0.0 Native Standard Modules: tr, vec, color, timer
+// ============================================================
+
+LxString* lx_tr_upper(const LxString* s) { return lx_str_upper(s); }
+LxString* lx_tr_lower(const LxString* s) { return lx_str_lower(s); }
+LxString* lx_tr_title(const LxString* s) { return lx_str_title(s); }
+
+LxString* lx_tr_fold(const LxString* s) {
+  std::string out = lx_utf8::fold_ascii_tr(to_std_str(s));
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
+}
+
+LxString* lx_tr_slug(const LxString* s) {
+  std::string out = lx_utf8::slug_tr(to_std_str(s));
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
+}
+
+int64_t lx_tr_compare(const LxString* a, const LxString* b) {
+  return lx_utf8::tr_compare(to_std_str(a), to_std_str(b));
+}
+
+uint8_t lx_tr_is_vowel(const LxString* ch) {
+  std::string s = to_std_str(ch);
+  if (s.empty()) return 0;
+  size_t pos = 0;
+  return lx_utf8::tr_is_vowel_cp(lx_utf8::decode_next(s.data(), s.size(), pos)) ? 1 : 0;
+}
+
+int64_t lx_tr_count_vowels(const LxString* s) {
+  return lx_utf8::tr_count_vowels(to_std_str(s));
+}
+
+int64_t lx_tr_word_count(const LxString* s) {
+  return lx_utf8::tr_word_count(to_std_str(s));
+}
+
+LxString* lx_tr_number_to_words(int64_t n) {
+  std::string out = lx_utf8::tr_number_to_words(n);
+  return lx_str_from_bytes(out.data(), static_cast<int64_t>(out.size()));
+}
+
+// ---- vec ----
+double lx_vec_len3(double x, double y, double z) {
+  return std::sqrt(x * x + y * y + z * z);
+}
+double lx_vec_dist3(double x1, double y1, double z1, double x2, double y2, double z2) {
+  double dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
+  return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+double lx_vec_dot3(double x1, double y1, double z1, double x2, double y2, double z2) {
+  return x1 * x2 + y1 * y2 + z1 * z2;
+}
+double lx_vec_lerp(double a, double b, double t) { return a + (b - a) * t; }
+double lx_vec_clamp(double x, double lo, double hi) { return std::max(lo, std::min(hi, x)); }
+double lx_vec_smoothstep(double e0, double e1, double x) {
+  double denom = (e1 - e0);
+  double t = std::abs(denom) > 1e-12 ? lx_vec_clamp((x - e0) / denom, 0.0, 1.0) : 0.0;
+  return t * t * (3.0 - 2.0 * t);
+}
+double lx_vec_remap(double v, double a, double b, double c, double d) {
+  double denom = (b - a);
+  double t = std::abs(denom) > 1e-12 ? (v - a) / denom : 0.0;
+  return c + (d - c) * t;
+}
+double lx_vec_deg(double rad) { return rad * (180.0 / 3.14159265358979323846); }
+double lx_vec_rad(double deg) { return deg * (3.14159265358979323846 / 180.0); }
+double lx_vec_angle2d(double x1, double y1, double x2, double y2) {
+  return std::atan2(y2 - y1, x2 - x1) * (180.0 / 3.14159265358979323846);
+}
+
+// ---- color ----
+static int64_t lx_parse_hex_rgb(const LxString* hex) {
+  std::string s = to_std_str(hex);
+  if (!s.empty() && s[0] == '#') s = s.substr(1);
+  if (s.size() == 3) {
+    s = std::string() + s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+  }
+  if (s.size() < 6) return 0;
+  return std::strtoll(s.substr(0, 6).c_str(), nullptr, 16);
+}
+
+static void lx_hsl_to_rgb(double h, double s, double l, int64_t& r, int64_t& g, int64_t& b) {
+  h = std::fmod(h, 360.0);
+  if (h < 0.0) h += 360.0;
+  s = std::max(0.0, std::min(1.0, s));
+  l = std::max(0.0, std::min(1.0, l));
+  double c = (1.0 - std::abs(2.0 * l - 1.0)) * s;
+  double x = c * (1.0 - std::abs(std::fmod(h / 60.0, 2.0) - 1.0));
+  double m = l - c * 0.5;
+  double rf = 0, gf = 0, bf = 0;
+  if (h < 60) { rf = c; gf = x; }
+  else if (h < 120) { rf = x; gf = c; }
+  else if (h < 180) { gf = c; bf = x; }
+  else if (h < 240) { gf = x; bf = c; }
+  else if (h < 300) { rf = x; bf = c; }
+  else { rf = c; bf = x; }
+  r = std::clamp<int64_t>(std::llround((rf + m) * 255.0), 0, 255);
+  g = std::clamp<int64_t>(std::llround((gf + m) * 255.0), 0, 255);
+  b = std::clamp<int64_t>(std::llround((bf + m) * 255.0), 0, 255);
+}
+
+LxString* lx_color_rgb_hex(int64_t r, int64_t g, int64_t b) {
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "#%02X%02X%02X",
+                static_cast<unsigned>(std::clamp<int64_t>(r, 0, 255)),
+                static_cast<unsigned>(std::clamp<int64_t>(g, 0, 255)),
+                static_cast<unsigned>(std::clamp<int64_t>(b, 0, 255)));
+  return lx_str_from_cstr(buf);
+}
+int64_t lx_color_hex_r(const LxString* hex) { return (lx_parse_hex_rgb(hex) >> 16) & 0xFF; }
+int64_t lx_color_hex_g(const LxString* hex) { return (lx_parse_hex_rgb(hex) >> 8) & 0xFF; }
+int64_t lx_color_hex_b(const LxString* hex) { return lx_parse_hex_rgb(hex) & 0xFF; }
+int64_t lx_color_lerp_r(int64_t r1, int64_t r2, double t) { return std::clamp<int64_t>(std::llround(r1 + (r2 - r1) * t), 0, 255); }
+int64_t lx_color_lerp_g(int64_t g1, int64_t g2, double t) { return std::clamp<int64_t>(std::llround(g1 + (g2 - g1) * t), 0, 255); }
+int64_t lx_color_lerp_b(int64_t b1, int64_t b2, double t) { return std::clamp<int64_t>(std::llround(b1 + (b2 - b1) * t), 0, 255); }
+int64_t lx_color_hsl_r(double h, double s, double l) { int64_t r, g, b; lx_hsl_to_rgb(h, s, l, r, g, b); return r; }
+int64_t lx_color_hsl_g(double h, double s, double l) { int64_t r, g, b; lx_hsl_to_rgb(h, s, l, r, g, b); return g; }
+int64_t lx_color_hsl_b(double h, double s, double l) { int64_t r, g, b; lx_hsl_to_rgb(h, s, l, r, g, b); return b; }
+double lx_color_luma(int64_t r, int64_t g, int64_t b) { return 0.2126 * r + 0.7152 * g + 0.0722 * b; }
+
+// ---- timer ----
+int64_t lx_timer_now_ms(void) {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+int64_t lx_timer_now_us(void) {
+  using namespace std::chrono;
+  return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+int64_t lx_timer_since_ms(int64_t start_ms) {
+  return lx_timer_now_ms() - start_ms;
+}
+LxString* lx_timer_format_ms(int64_t ms) {
+  if (ms < 0) ms = 0;
+  char buf[64];
+  if (ms < 1000) {
+    std::snprintf(buf, sizeof(buf), "%lld ms", static_cast<long long>(ms));
+  } else if (ms < 60000) {
+    std::snprintf(buf, sizeof(buf), "%.2f sn", static_cast<double>(ms) / 1000.0);
+  } else {
+    int64_t mins = ms / 60000;
+    double secs = static_cast<double>(ms % 60000) / 1000.0;
+    std::snprintf(buf, sizeof(buf), "%lld dk %.2f sn", static_cast<long long>(mins), secs);
+  }
+  return lx_str_from_cstr(buf);
+}
+double lx_timer_fps_from_ms(double frame_ms) {
+  return frame_ms > 1e-6 ? 1000.0 / frame_ms : 0.0;
 }
 
 } // extern "C"

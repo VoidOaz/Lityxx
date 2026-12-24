@@ -276,7 +276,7 @@ int main() {
 
     // 8. Verify C ABI runtime API
     lx_c_init();
-    if (!lx_c_is_initialized() || std::strcmp(lx_c_version_str(), "1.2.0-ligame3d-ultra") != 0) {
+    if (!lx_c_is_initialized() || std::strcmp(lx_c_version_str(), "20.0.0") != 0) {
         std::cerr << "C ABI init/version check failed\n";
         return 29;
     }

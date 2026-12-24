@@ -85,13 +85,23 @@ LxDyn* lx_dyn_index_int(const LxDyn* d, int64_t idx);
 int64_t lx_dyn_len(const LxDyn* d);
 uint8_t lx_dyn_eq(const LxDyn* a, const LxDyn* b);
 
-// Strings (GC-managed)
+// Strings (GC-managed, UTF-8 & Turkish-aware)
 LxString* lx_str_from_cstr(const char* cstr);
+LxString* lx_str_from_bytes(const char* data, int64_t len);
 LxString* lx_str_concat(const LxString* a, const LxString* b);
 int64_t lx_str_len(const LxString* s);
+int64_t lx_str_char_len(const LxString* s);
+int64_t lx_str_byte_len(const LxString* s);
+uint8_t lx_str_is_empty(const LxString* s);
 uint8_t lx_str_eq(const LxString* a, const LxString* b);
 LxString* lx_str_upper(const LxString* s);
 LxString* lx_str_lower(const LxString* s);
+LxString* lx_str_title(const LxString* s);
+LxString* lx_str_capitalize(const LxString* s);
+LxString* lx_str_reverse(const LxString* s);
+LxString* lx_str_slugify(const LxString* s);
+LxString* lx_str_pad_left(const LxString* s, int64_t width, const LxString* fill);
+LxString* lx_str_pad_right(const LxString* s, int64_t width, const LxString* fill);
 LxString* lx_str_trim(const LxString* s);
 uint8_t lx_str_contains(const LxString* haystack, const LxString* needle);
 uint8_t lx_str_starts_with(const LxString* s, const LxString* prefix);
@@ -396,6 +406,21 @@ void lx_exit(int64_t code);
 void lx_assert(uint8_t cond, const LxString* msg);
 int64_t lx_gc_live_count(void);
 int64_t lx_gc_bytes(void);
+int64_t lx_gc_peak_bytes(void);
+int64_t lx_gc_total_freed(void);
+int64_t lx_gc_collections(void);
+void lx_gc_pause(void);
+void lx_gc_resume(void);
+uint8_t lx_gc_is_paused(void);
+void lx_gc_set_threshold_i64(int64_t bytes);
+LxString* lx_gc_report(void);
+
+// Standard library: lai (Lityx AI — neural training, GPU/CPU backends, .lai format, test UI)
+const char* lx_lai_devices_cstr(void);
+const char* lx_lai_train_cstr(const char* data_path, const char* out_path);
+const char* lx_lai_inspect_cstr(const char* lai_path);
+const char* lx_lai_ask_cstr(const char* lai_path, const char* prompt, int32_t think_steps);
+int32_t lx_lai_test_ui(const char* lai_path);
 
 // Standard library: ffi (Foreign Function Interface — load C/C++/Rust/C# shared libraries)
 int64_t lx_ffi_load(const LxString* path);
@@ -411,6 +436,50 @@ double lx_ffi_call_f64_2(int64_t handle, const LxString* symbol, double a, doubl
 double lx_ffi_call_f64_3(int64_t handle, const LxString* symbol, double a, double b, double c);
 LxString* lx_ffi_call_str_0(int64_t handle, const LxString* symbol);
 LxString* lx_ffi_call_str_1(int64_t handle, const LxString* symbol, const LxString* a);
+
+// Standard library: tr (Turkish UTF-8 language, collation & number-to-words)
+LxString* lx_tr_upper(const LxString* s);
+LxString* lx_tr_lower(const LxString* s);
+LxString* lx_tr_title(const LxString* s);
+LxString* lx_tr_fold(const LxString* s);
+LxString* lx_tr_slug(const LxString* s);
+int64_t lx_tr_compare(const LxString* a, const LxString* b);
+uint8_t lx_tr_is_vowel(const LxString* ch);
+int64_t lx_tr_count_vowels(const LxString* s);
+int64_t lx_tr_word_count(const LxString* s);
+LxString* lx_tr_number_to_words(int64_t n);
+
+// Standard library: vec (2D/3D vector math helpers)
+double lx_vec_len3(double x, double y, double z);
+double lx_vec_dist3(double x1, double y1, double z1, double x2, double y2, double z2);
+double lx_vec_dot3(double x1, double y1, double z1, double x2, double y2, double z2);
+double lx_vec_lerp(double a, double b, double t);
+double lx_vec_clamp(double x, double lo, double hi);
+double lx_vec_smoothstep(double e0, double e1, double x);
+double lx_vec_remap(double v, double a, double b, double c, double d);
+double lx_vec_deg(double rad);
+double lx_vec_rad(double deg);
+double lx_vec_angle2d(double x1, double y1, double x2, double y2);
+
+// Standard library: color (RGB/HEX/HSL/luminance helpers)
+LxString* lx_color_rgb_hex(int64_t r, int64_t g, int64_t b);
+int64_t lx_color_hex_r(const LxString* hex);
+int64_t lx_color_hex_g(const LxString* hex);
+int64_t lx_color_hex_b(const LxString* hex);
+int64_t lx_color_lerp_r(int64_t r1, int64_t r2, double t);
+int64_t lx_color_lerp_g(int64_t g1, int64_t g2, double t);
+int64_t lx_color_lerp_b(int64_t b1, int64_t b2, double t);
+int64_t lx_color_hsl_r(double h, double s, double l);
+int64_t lx_color_hsl_g(double h, double s, double l);
+int64_t lx_color_hsl_b(double h, double s, double l);
+double lx_color_luma(int64_t r, int64_t g, int64_t b);
+
+// Standard library: timer (high-resolution timing & formatting)
+int64_t lx_timer_now_ms(void);
+int64_t lx_timer_now_us(void);
+int64_t lx_timer_since_ms(int64_t start_ms);
+LxString* lx_timer_format_ms(int64_t ms);
+double lx_timer_fps_from_ms(double frame_ms);
 
 #ifdef __cplusplus
 }

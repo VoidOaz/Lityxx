@@ -1,0 +1,22 @@
+package LityxTest.lai_egitim;
+
+import lai;
+
+print("=== Lityx LAI Otomatik Model Eğitimi (i5-13420H Uyumlu) ===");
+print("Algılanan Donanım:");
+print(lai.devices());
+
+// Geliştirici sadece veri dosyası yolunu ve çıktı .lai adını verir.
+// Epoch, katman, öğrenme oranı, dropout, early stopping ve thread sayısı
+// Lityx LAI tarafından veri boyutuna ve donanıma göre otomatik ayarlanır.
+str rapor = lai.train("LityxTest/lai_veri_50.json", "model.lai");
+print("Eğitim Raporu:");
+print(rapor);
+
+print("Model İnceleme:");
+print(lai.inspect("model.lai"));
+
+// Hızlı terminal doğrulama sorusu
+print("Örnek Yanıt:");
+print(lai.ask("model.lai", "Lityx ve LAI nedir?"));
+print("LAI EGITIM OK");

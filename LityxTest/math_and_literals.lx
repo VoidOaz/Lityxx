@@ -1,0 +1,45 @@
+package LityxTest.math_and_literals;
+
+import math;
+
+fn faktoriyel(int n) -> int {
+    if (n <= 1) {
+        return 1;
+    }
+    return n * faktoriyel(n - 1);
+}
+
+fn fibonacci(int n) -> int {
+    if (n <= 1) {
+        return n;
+    }
+    int a = 0;
+    int b = 1;
+    for (int i = 2; i <= n; i++) {
+        int c = a + b;
+        a = b;
+        b = c;
+    }
+    return b;
+}
+
+print("=== Matematik & Modern Sayı Biçimleri ===");
+const int hex_val = 0xFF_00;
+const int bin_val = 0b1010_0101;
+const int oct_val = 0o7_5_5;
+const int buyuk_sayi = 1_000_000;
+print("Hex: " + to_str(hex_val) + " | Bin: " + to_str(bin_val) + " | Oct: " + to_str(oct_val));
+print("Ayraçlı sayı: " + to_str(buyuk_sayi));
+print("Üs (2 ** 10): " + to_str(2 ** 10));
+print("Karekök(144): " + to_str(math.sqrt(144.0)));
+print("Hipotenüs(3,4): " + to_str(math.hypot(3.0, 4.0)));
+print("Sin(0): " + to_str(math.sin(0.0)) + " | Cos(0): " + to_str(math.cos(0.0)));
+print("Clamp(25, 0, 10): " + to_str(math.clamp(25.0, 0.0, 10.0)));
+print("Floor/Ceil/Round(3.7): " + to_str(math.floor(3.7)) + "/" + to_str(math.ceil(3.7)) + "/" + to_str(math.round(3.7)));
+print("PI: " + to_str(math.PI) + " | E: " + to_str(math.E));
+print("6! = " + to_str(faktoriyel(6)));
+print("Fib(12) = " + to_str(fibonacci(12)));
+assert(bin_val == 165, "binary literal mismatch");
+assert(oct_val == 493, "octal literal mismatch");
+assert(buyuk_sayi == 1000000, "underscore literal mismatch");
+print("MATH LITERALS OK");

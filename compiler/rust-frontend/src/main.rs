@@ -11,10 +11,28 @@ use parser::Parser;
 use std::path::PathBuf;
 use std::process;
 
+#[cfg(windows)]
+extern "system" {
+    fn SetConsoleOutputCP(wCodePageID: u32) -> i32;
+    fn SetConsoleCP(wCodePageID: u32) -> i32;
+}
+
+#[cfg(windows)]
+fn enable_utf8_console() {
+    unsafe {
+        let _ = SetConsoleOutputCP(65001);
+        let _ = SetConsoleCP(65001);
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_utf8_console() {}
+
 fn print_usage() {
-    eprintln!("Lityx Compiler (lx) v1.2.0-ligame3d-ultra — Rust Frontend + C++ GC Runtime + LLVM Backend");
+    eprintln!("Lityx Compiler (lx) v20.0.0 — Rust Frontend + C++ GC/OpenGL 3.3 Runtime + Turkish UTF-8 + LLVM Backend");
     eprintln!("Usage:");
     eprintln!("  lx run <file.lx>                       Compile with LLVM & run native binary");
+    eprintln!("  lx run test <model.lai>                Launch lightweight HTML/CSS LAI model test UI");
     eprintln!("  lx build <file.lx> [-o out]            Compile to native executable");
     eprintln!("  lx build <file.lx> --shared [-o lib]   Compile C-ABI shared library (.dll/.so/.dylib) + .h");
     eprintln!("  lx build <file.lx> --emit-llvm         Emit SSA LLVM IR (.ll)");
@@ -25,6 +43,7 @@ fn print_usage() {
 }
 
 fn main() {
+    enable_utf8_console();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         print_usage();
@@ -33,13 +52,43 @@ fn main() {
 
     match args[1].as_str() {
         "version" | "--version" | "-v" => {
-            println!("lityx (lx) 1.2.0-ligame3d-ultra [Rust Frontend + C++ Mark-Sweep GC + LiGame 3D Ultra + C ABI]");
+            println!("lityx (lx) 20.0.0 [Rust Frontend + C++ Mark-Sweep GC + Turkish UTF-8 + LiGame 3D OpenGL 3.3 + C ABI]");
         }
         "run" => {
             let Some(file) = args.get(2) else {
                 eprintln!("Error: missing <file.lx> argument for 'lx run'");
                 process::exit(1);
             };
+            if file == "test" {
+                let Some(model_path) = args.get(3) else {
+                    eprintln!("Error: missing <model.lai> argument for 'lx run test <model.lai>'");
+                    process::exit(1);
+                };
+                let fast_name = if cfg!(windows) { "lx-fast.exe" } else { "lx-fast" };
+                let mut candidates: Vec<PathBuf> = Vec::new();
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        candidates.push(dir.join(fast_name));
+                    }
+                }
+                if let Ok(ext) = std::env::var("LITYX_EXT_ROOT") {
+                    candidates.push(PathBuf::from(ext).join("bin").join(fast_name));
+                }
+                if let Some(bin) = candidates.into_iter().find(|p| p.exists()) {
+                    let status = std::process::Command::new(bin)
+                        .args(["run", "test", model_path])
+                        .status();
+                    match status {
+                        Ok(s) => process::exit(s.code().unwrap_or(0)),
+                        Err(e) => {
+                            eprintln!("Lityx Error: failed launching LAI test server: {}", e);
+                            process::exit(1);
+                        }
+                    }
+                }
+                eprintln!("Lityx Error: '{}' not found to launch LAI test UI for '{}'", fast_name, model_path);
+                process::exit(1);
+            }
             let mut target = PathBuf::from(file);
             if !target.exists() && target.extension().is_none() {
                 let with_ext = target.with_extension("lx");

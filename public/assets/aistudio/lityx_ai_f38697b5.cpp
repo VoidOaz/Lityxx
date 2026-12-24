@@ -1,0 +1,9038 @@
+#include "lityx_ai.hpp"
+#include "lityx_knowledge_packs.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_map>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <sys/sysinfo.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <windows.h>
+#include <winioctl.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#endif
+#elif defined(__APPLE__)
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#define LITYX_HAS_X86_TARGET_ATTR 1
+#define LITYX_TARGET_AVX2 __attribute__((target("avx2")))
+#define LITYX_TARGET_AVX2_FMA __attribute__((target("avx2,fma")))
+#else
+#define LITYX_HAS_X86_TARGET_ATTR 0
+#define LITYX_TARGET_AVX2
+#define LITYX_TARGET_AVX2_FMA
+#endif
+
+namespace lityx::ai {
+
+namespace {
+
+// ============================================================================
+// Runtime SIMD Capability Detection (x86_64 GCC / Clang / MSVC + ARM64)
+// ============================================================================
+struct RuntimeSimdCaps {
+    bool avx2 = false;
+    bool fma = false;
+    bool neon = false;
+};
+
+RuntimeSimdCaps detect_runtime_simd() {
+    RuntimeSimdCaps caps;
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER)
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, 0);
+    int max_leaf = info[0];
+    if (max_leaf >= 1) {
+        int l1[4] = {0, 0, 0, 0};
+        __cpuid(l1, 1);
+        const bool has_osxsave = (l1[2] & (1 << 27)) != 0;
+        const bool has_avx = (l1[2] & (1 << 28)) != 0;
+        const bool has_fma = (l1[2] & (1 << 12)) != 0;
+        if (has_osxsave && has_avx) {
+            unsigned long long xcr0 = _xgetbv(0);
+            if ((xcr0 & 0x6ULL) == 0x6ULL) {
+                if (max_leaf >= 7) {
+                    int l7[4] = {0, 0, 0, 0};
+                    __cpuidex(l7, 7, 0);
+                    caps.avx2 = (l7[1] & (1 << 5)) != 0;
+                }
+                caps.fma = caps.avx2 && has_fma;
+            }
+        }
+    }
+#elif defined(__GNUC__) || defined(__clang__)
+    caps.avx2 = __builtin_cpu_supports("avx2") != 0;
+    caps.fma = __builtin_cpu_supports("fma") != 0;
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    caps.neon = true;
+#endif
+    return caps;
+}
+
+const RuntimeSimdCaps& runtime_simd_caps() {
+    static const RuntimeSimdCaps cached = detect_runtime_simd();
+    return cached;
+}
+
+// ============================================================================
+// Float16 IEEE-754 Conversion, Q8_0 Quantization, FNV-1a & CRC32 Checksums
+// ============================================================================
+uint16_t float_to_f16(float value) {
+    uint32_t x = 0;
+    std::memcpy(&x, &value, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000U;
+    const uint32_t abs_x = x & 0x7FFFFFFFU;
+
+    // Preserve NaN as quiet NaN (never convert NaN to Inf)
+    if (abs_x > 0x7F800000U) {
+        uint16_t payload = static_cast<uint16_t>((x >> 13) & 0x03FFU);
+        if (payload == 0) payload = 1U;
+        return static_cast<uint16_t>(sign | 0x7E00U | payload);
+    }
+    // Preserve true +/-Inf
+    if (abs_x == 0x7F800000U) {
+        return static_cast<uint16_t>(sign | 0x7C00U);
+    }
+    // Clamp finite out-of-range values to max finite IEEE float16 (+/- 65504.0f)
+    if (value > 65504.0f) return 0x7BFFU;
+    if (value < -65504.0f) return 0xFBFFU;
+
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFU) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFU;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant = (mant | 0x800000U) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x1000U) >> 13));
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7BFFU);
+    }
+    uint32_t rounded = mant + 0x1000U;
+    if (rounded & 0x800000U) {
+        rounded = 0;
+        exp += 1;
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFU);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (rounded >> 13));
+}
+
+float f16_to_float(uint16_t h) {
+    uint32_t sign = static_cast<uint32_t>(h & 0x8000U) << 16;
+    uint32_t exp = (h >> 10) & 0x1FU;
+    uint32_t mant = h & 0x3FFU;
+    uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x400U) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x3FFU;
+            out = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000U | (mant << 13);
+    } else {
+        out = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float res = 0.0f;
+    std::memcpy(&res, &out, sizeof(res));
+    return res;
+}
+
+uint64_t fnv1a_update(uint64_t hash, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        hash ^= static_cast<uint64_t>(p[i]);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+const std::array<uint32_t, 256>& crc32_table() {
+    static const std::array<uint32_t, 256> tbl = []() {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    return tbl;
+}
+
+uint32_t crc32_update(uint32_t crc, const void* data, size_t len) {
+    const auto& tbl = crc32_table();
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint32_t c = ~crc;
+    for (size_t i = 0; i < len; ++i) {
+        c = tbl[(c ^ p[i]) & 0xFFU] ^ (c >> 8);
+    }
+    return ~c;
+}
+
+struct CoutStateGuard {
+    explicit CoutStateGuard(std::ostream& os = std::cout)
+        : flags_(os.flags()), prec_(os.precision()), fill_(os.fill()), os_(os) {}
+    ~CoutStateGuard() {
+        os_.flags(flags_);
+        os_.precision(prec_);
+        os_.fill(fill_);
+    }
+    CoutStateGuard(const CoutStateGuard&) = delete;
+    CoutStateGuard& operator=(const CoutStateGuard&) = delete;
+
+private:
+    std::ios::fmtflags flags_;
+    std::streamsize prec_;
+    char fill_;
+    std::ostream& os_;
+};
+
+std::string format_duration(double secs) {
+    if (secs < 0.0) secs = 0.0;
+    uint64_t total = static_cast<uint64_t>(std::llround(secs));
+    uint64_t h = total / 3600;
+    uint64_t m = (total % 3600) / 60;
+    uint64_t s = total % 60;
+    std::ostringstream oss;
+    if (h > 0) oss << h << "h " << m << "m " << s << "s";
+    else if (m > 0) oss << m << "m " << s << "s";
+    else if (secs < 10.0) oss << std::fixed << std::setprecision(1) << secs << "s";
+    else oss << s << "s";
+    return oss.str();
+}
+
+std::string format_bytes(uint64_t bytes) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2);
+    if (bytes >= (1ULL << 30)) oss << (static_cast<double>(bytes) / (1ULL << 30)) << " GB";
+    else if (bytes >= (1ULL << 20)) oss << (static_cast<double>(bytes) / (1ULL << 20)) << " MB";
+    else if (bytes >= (1ULL << 10)) oss << (static_cast<double>(bytes) / (1ULL << 10)) << " KB";
+    else oss << bytes << " B";
+    return oss.str();
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20U) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string to_lower_ascii(std::string s) {
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+std::string to_lower_utf8(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c0 = static_cast<unsigned char>(s[i]);
+        if (c0 < 0x80U) {
+            if (c0 == 'I') out.push_back('i');
+            else out.push_back(static_cast<char>(std::tolower(c0)));
+            ++i;
+            continue;
+        }
+        if (i + 1 < s.size()) {
+            unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            if (c0 == 0xC4U && c1 == 0xB0U) { out.push_back('i'); i += 2; continue; } // İ -> i
+            if (c0 == 0xC5U && c1 == 0x9EU) { out.push_back(static_cast<char>(0xC5U)); out.push_back(static_cast<char>(0x9FU)); i += 2; continue; } // Ş -> ş
+            if (c0 == 0xC4U && c1 == 0x9EU) { out.push_back(static_cast<char>(0xC4U)); out.push_back(static_cast<char>(0x9FU)); i += 2; continue; } // Ğ -> ğ
+            if (c0 == 0xC3U && c1 == 0x9CU) { out.push_back(static_cast<char>(0xC3U)); out.push_back(static_cast<char>(0xBCU)); i += 2; continue; } // Ü -> ü
+            if (c0 == 0xC3U && c1 == 0x96U) { out.push_back(static_cast<char>(0xC3U)); out.push_back(static_cast<char>(0xB6U)); i += 2; continue; } // Ö -> ö
+            if (c0 == 0xC3U && c1 == 0x87U) { out.push_back(static_cast<char>(0xC3U)); out.push_back(static_cast<char>(0xA7U)); i += 2; continue; } // Ç -> ç
+            if (c0 == 0xC3U && c1 == 0x82U) { out.push_back(static_cast<char>(0xC3U)); out.push_back(static_cast<char>(0xA2U)); i += 2; continue; } // Â -> â
+            if (c0 == 0xC3U && c1 == 0x8EU) { out.push_back(static_cast<char>(0xC3U)); out.push_back(static_cast<char>(0xAEU)); i += 2; continue; } // Î -> î
+            if (c0 == 0xC3U && c1 == 0x9BU) { out.push_back(static_cast<char>(0xC3U)); out.push_back(static_cast<char>(0xBBU)); i += 2; continue; } // Û -> û
+        }
+        out.push_back(s[i++]);
+    }
+    return out;
+}
+
+std::string fold_turkish_ascii(const std::string& s) {
+    std::string low = to_lower_utf8(s);
+    std::string out;
+    out.reserve(low.size());
+    for (size_t i = 0; i < low.size();) {
+        unsigned char c0 = static_cast<unsigned char>(low[i]);
+        if (c0 < 0x80U) {
+            out.push_back(static_cast<char>(c0));
+            ++i;
+            continue;
+        }
+        if (i + 1 < low.size()) {
+            unsigned char c1 = static_cast<unsigned char>(low[i + 1]);
+            if (c0 == 0xC4U && c1 == 0xB1U) { out.push_back('i'); i += 2; continue; } // ı -> i
+            if (c0 == 0xC5U && c1 == 0x9FU) { out.push_back('s'); i += 2; continue; } // ş -> s
+            if (c0 == 0xC4U && c1 == 0x9FU) { out.push_back('g'); i += 2; continue; } // ğ -> g
+            if (c0 == 0xC3U && c1 == 0xBCU) { out.push_back('u'); i += 2; continue; } // ü -> u
+            if (c0 == 0xC3U && c1 == 0xB6U) { out.push_back('o'); i += 2; continue; } // ö -> o
+            if (c0 == 0xC3U && c1 == 0xA7U) { out.push_back('c'); i += 2; continue; } // ç -> c
+            if (c0 == 0xC3U && c1 == 0xA2U) { out.push_back('a'); i += 2; continue; } // â -> a
+            if (c0 == 0xC3U && c1 == 0xAEU) { out.push_back('i'); i += 2; continue; } // î -> i
+            if (c0 == 0xC3U && c1 == 0xBBU) { out.push_back('u'); i += 2; continue; } // û -> u
+        }
+        out.push_back(low[i++]);
+    }
+    return out;
+}
+
+// Strict RFC 3629 UTF-8 8-state DFA:
+//  0 = ground (codepoint boundary)
+//  1 = expect 1 cont byte (0x80..0xBF)
+//  2 = expect 2 cont bytes, next in 0x80..0xBF
+//  3 = expect 2 cont bytes, next in 0xA0..0xBF (from lead 0xE0)
+//  4 = expect 2 cont bytes, next in 0x80..0x9F (from lead 0xED)
+//  5 = expect 3 cont bytes, next in 0x80..0xBF (from lead 0xF1..0xF3)
+//  6 = expect 3 cont bytes, next in 0x90..0xBF (from lead 0xF0)
+//  7 = expect 3 cont bytes, next in 0x80..0x8F (from lead 0xF4)
+// -1 = invalid byte sequence
+int utf8_dfa_step(int state, uint8_t b) {
+    switch (state) {
+        case 0:
+            if (b < 0x80U) return 0;
+            if (b >= 0xC2U && b <= 0xDFU) return 1;
+            if (b == 0xE0U) return 3;
+            if ((b >= 0xE1U && b <= 0xECU) || (b >= 0xEEU && b <= 0xEFU)) return 2;
+            if (b == 0xEDU) return 4;
+            if (b == 0xF0U) return 6;
+            if (b >= 0xF1U && b <= 0xF3U) return 5;
+            if (b == 0xF4U) return 7;
+            return -1;
+        case 1:
+            return (b >= 0x80U && b <= 0xBFU) ? 0 : -1;
+        case 2:
+            return (b >= 0x80U && b <= 0xBFU) ? 1 : -1;
+        case 3:
+            return (b >= 0xA0U && b <= 0xBFU) ? 1 : -1;
+        case 4:
+            return (b >= 0x80U && b <= 0x9FU) ? 1 : -1;
+        case 5:
+            return (b >= 0x80U && b <= 0xBFU) ? 2 : -1;
+        case 6:
+            return (b >= 0x90U && b <= 0xBFU) ? 2 : -1;
+        case 7:
+            return (b >= 0x80U && b <= 0x8FU) ? 2 : -1;
+        default:
+            return -1;
+    }
+}
+
+size_t utf8_cp_len_at(const std::string& s, size_t pos) {
+    if (pos >= s.size()) return 0;
+    int st = utf8_dfa_step(0, static_cast<uint8_t>(s[pos]));
+    if (st < 0) return 0;
+    if (st == 0) return 1;
+    size_t len = 1;
+    while (st > 0) {
+        if (pos + len >= s.size()) return 0;
+        st = utf8_dfa_step(st, static_cast<uint8_t>(s[pos + len]));
+        if (st < 0) return 0;
+        ++len;
+    }
+    return len;
+}
+
+bool is_valid_utf8_bytes(const std::string& s) {
+    int st = 0;
+    for (unsigned char b : s) {
+        st = utf8_dfa_step(st, b);
+        if (st < 0) return false;
+    }
+    return st == 0;
+}
+
+std::string sanitize_utf8(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        size_t len = utf8_cp_len_at(s, i);
+        if (len > 0) {
+            out.append(s, i, len);
+            i += len;
+        } else {
+            ++i;
+        }
+    }
+    return out;
+}
+
+bool read_utf8_console_line(std::string& out) {
+#if defined(_WIN32)
+    if (_isatty(_fileno(stdin))) {
+        HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+        if (hIn != INVALID_HANDLE_VALUE && hIn != nullptr) {
+            std::wstring wbuf(4096, L'\0');
+            DWORD nread = 0;
+            if (ReadConsoleW(hIn, wbuf.data(), static_cast<DWORD>(wbuf.size()), &nread, nullptr)) {
+                if (nread == 0) return false;
+                while (nread > 0 && (wbuf[nread - 1] == L'\n' || wbuf[nread - 1] == L'\r')) {
+                    --nread;
+                }
+                if (nread == 0) {
+                    out.clear();
+                    return true;
+                }
+                int need = WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(nread), nullptr, 0, nullptr, nullptr);
+                if (need > 0) {
+                    out.resize(static_cast<size_t>(need));
+                    WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(nread), out.data(), need, nullptr, nullptr);
+                    return true;
+                }
+            }
+        }
+    }
+#endif
+    if (!std::getline(std::cin, out)) return false;
+    if (!out.empty() && out.back() == '\r') out.pop_back();
+    return true;
+}
+
+std::string trim_str(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+std::string base64_encode(const std::string& input) {
+    static constexpr char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((input.size() + 2) / 3) * 4);
+    for (size_t j = 0; j < input.size(); j += 3) {
+        uint32_t b0 = static_cast<unsigned char>(input[j]);
+        uint32_t b1 = (j + 1 < input.size()) ? static_cast<unsigned char>(input[j + 1]) : 0U;
+        uint32_t b2 = (j + 2 < input.size()) ? static_cast<unsigned char>(input[j + 2]) : 0U;
+        uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(tbl[(triple >> 18) & 0x3FU]);
+        out.push_back(tbl[(triple >> 12) & 0x3FU]);
+        out.push_back((j + 1 < input.size()) ? tbl[(triple >> 6) & 0x3FU] : '=');
+        out.push_back((j + 2 < input.size()) ? tbl[triple & 0x3FU] : '=');
+    }
+    return out;
+}
+
+std::string base64_decode(const std::string& in) {
+    static int T[256];
+    static bool init = false;
+    if (!init) {
+        std::fill(std::begin(T), std::end(T), -1);
+        const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) T[static_cast<unsigned char>(tbl[i])] = i;
+        init = true;
+    }
+    std::string out;
+    out.reserve((in.size() * 3) / 4);
+    int val = 0, valb = -8;
+    for (unsigned char c : in) {
+        if (T[c] == -1) {
+            if (c == '=') break;
+            continue;
+        }
+        val = (val << 6) + T[c];
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<char>((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// Private Per-User Cache Directory & Hygiene
+// ============================================================================
+std::filesystem::path get_private_cache_dir() {
+    std::error_code ec;
+#if defined(_WIN32)
+    std::filesystem::path base;
+    if (const char* local_app = std::getenv("LOCALAPPDATA")) {
+        if (*local_app) base = std::filesystem::path(local_app) / "Lityx" / "cache";
+    }
+    if (base.empty()) {
+        if (const char* up = std::getenv("USERPROFILE")) {
+            if (*up) base = std::filesystem::path(up) / ".cache" / "lityx";
+        }
+    }
+    if (base.empty()) {
+        base = std::filesystem::temp_directory_path(ec) / "lityx_private_cache";
+    }
+    std::filesystem::create_directories(base, ec);
+    return base;
+#else
+    std::filesystem::path base;
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME")) {
+        std::filesystem::path xp(xdg);
+        if (!xp.empty() && xp.is_absolute()) {
+            base = xp / "lityx";
+        }
+    }
+    if (base.empty()) {
+        if (const char* home = std::getenv("HOME")) {
+            if (*home) base = std::filesystem::path(home) / ".cache" / "lityx";
+        }
+    }
+    if (base.empty()) {
+        base = std::filesystem::temp_directory_path(ec) / ("lityx_cache_" + std::to_string(static_cast<unsigned long>(::geteuid())));
+    }
+
+    auto st_sym = std::filesystem::symlink_status(base, ec);
+    if (!ec && std::filesystem::is_symlink(st_sym)) {
+        // Refuse to follow symlinked cache directory
+        return {};
+    }
+    std::filesystem::create_directories(base, ec);
+    struct stat st{};
+    if (::lstat(base.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+        return {};
+    }
+    if (st.st_uid != ::geteuid()) {
+        return {};
+    }
+    ::chmod(base.c_str(), 0700);
+    if (::lstat(base.c_str(), &st) != 0 || (st.st_mode & 0077) != 0) {
+        return {};
+    }
+    return base;
+#endif
+}
+
+void prune_old_bpe_caches(const std::filesystem::path& cache_dir) {
+    if (cache_dir.empty()) return;
+    std::error_code ec;
+    struct CacheFile {
+        std::filesystem::path p;
+        std::filesystem::file_time_type mtime;
+    };
+    std::vector<CacheFile> files;
+    auto now_ft = std::filesystem::file_time_type::clock::now();
+    for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string fname = entry.path().filename().string();
+        if (fname.rfind("bpe_", 0) != 0 || fname.rfind(".bin") != fname.size() - 4) continue;
+        auto mt = entry.last_write_time(ec);
+        if (ec) continue;
+        auto age = now_ft - mt;
+        if (age > std::chrono::hours(24 * 14)) {
+            std::filesystem::remove(entry.path(), ec);
+        } else {
+            files.push_back({entry.path(), mt});
+        }
+    }
+    if (files.size() > 24) {
+        std::sort(files.begin(), files.end(), [](const CacheFile& a, const CacheFile& b) {
+            return a.mtime > b.mtime;
+        });
+        for (size_t i = 24; i < files.size(); ++i) {
+            std::filesystem::remove(files[i].p, ec);
+        }
+    }
+}
+
+// ============================================================================
+// Minimal Spec-Compliant JSON Value Parser (Depth-Guarded)
+// ============================================================================
+struct JsonVal {
+    enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
+    bool bool_val = false;
+    double num_val = 0.0;
+    std::string str_val;
+    std::vector<JsonVal> arr_val;
+    std::vector<std::pair<std::string, JsonVal>> obj_val;
+
+    const JsonVal* get(const std::string& key) const {
+        if (kind != Kind::Object) return nullptr;
+        for (const auto& kv : obj_val) {
+            if (kv.first == key) return &kv.second;
+        }
+        return nullptr;
+    }
+
+    std::string get_str(const std::string& key) const {
+        const JsonVal* v = get(key);
+        if (!v) return {};
+        if (v->kind == Kind::String) return v->str_val;
+        return {};
+    }
+};
+
+class JsonParser {
+public:
+    static constexpr size_t MAX_JSON_DEPTH = 256;
+    explicit JsonParser(const std::string& src) : src_(src) {}
+
+    bool parse(JsonVal& out, std::string& err) {
+        depth_ = 0;
+        skip_ws();
+        if (!parse_val(out, err)) return false;
+        skip_ws();
+        if (pos_ != src_.size()) {
+            err = "Unexpected trailing characters in JSON";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    const std::string& src_;
+    size_t pos_ = 0;
+    size_t depth_ = 0;
+
+    void skip_ws() {
+        while (pos_ < src_.size() &&
+               (src_[pos_] == ' ' || src_[pos_] == '\t' || src_[pos_] == '\r' || src_[pos_] == '\n')) {
+            ++pos_;
+        }
+    }
+
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7F) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FF) {
+            out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+
+    bool parse_hex4(uint32_t& val) {
+        if (pos_ + 4 > src_.size()) return false;
+        val = 0;
+        for (int i = 0; i < 4; ++i) {
+            char c = src_[pos_++];
+            val <<= 4;
+            if (c >= '0' && c <= '9') val |= static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') val |= static_cast<uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') val |= static_cast<uint32_t>(c - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+
+    bool parse_string(std::string& out, std::string& err) {
+        if (pos_ >= src_.size() || src_[pos_] != '"') {
+            err = "Expected '\"'";
+            return false;
+        }
+        ++pos_;
+        out.clear();
+        while (pos_ < src_.size()) {
+            char c = src_[pos_++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos_ >= src_.size()) {
+                    err = "Unterminated escape in JSON string";
+                    return false;
+                }
+                char esc = src_[pos_++];
+                switch (esc) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        uint32_t cp = 0;
+                        if (!parse_hex4(cp)) {
+                            err = "Invalid \\uXXXX escape in JSON string";
+                            return false;
+                        }
+                        if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 2 <= src_.size() &&
+                            src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
+                            size_t save = pos_;
+                            pos_ += 2;
+                            uint32_t lo = 0;
+                            if (parse_hex4(lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                            } else {
+                                pos_ = save;
+                            }
+                        }
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default: out.push_back(esc); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        err = "Unterminated JSON string";
+        return false;
+    }
+
+    struct DepthGuard {
+        size_t& d;
+        bool overflow = false;
+        explicit DepthGuard(size_t& depth_ref) : d(depth_ref) {
+            ++d;
+            overflow = (d > MAX_JSON_DEPTH);
+        }
+        ~DepthGuard() { --d; }
+    };
+
+    bool parse_val(JsonVal& out, std::string& err) {
+        skip_ws();
+        if (pos_ >= src_.size()) {
+            err = "Unexpected end of JSON";
+            return false;
+        }
+        char c = src_[pos_];
+        if (c == '"') {
+            out.kind = JsonVal::Kind::String;
+            return parse_string(out.str_val, err);
+        }
+        if (c == '{') {
+            DepthGuard dg(depth_);
+            if (dg.overflow) {
+                err = "JSON maximum nesting depth exceeded (limit 256)";
+                return false;
+            }
+            out.kind = JsonVal::Kind::Object;
+            ++pos_;
+            skip_ws();
+            if (pos_ < src_.size() && src_[pos_] == '}') {
+                ++pos_;
+                return true;
+            }
+            while (pos_ < src_.size()) {
+                skip_ws();
+                std::string k;
+                if (!parse_string(k, err)) return false;
+                skip_ws();
+                if (pos_ >= src_.size() || src_[pos_] != ':') {
+                    err = "Expected ':' in JSON object";
+                    return false;
+                }
+                ++pos_;
+                JsonVal v;
+                if (!parse_val(v, err)) return false;
+                out.obj_val.emplace_back(std::move(k), std::move(v));
+                skip_ws();
+                if (pos_ < src_.size() && src_[pos_] == ',') {
+                    ++pos_;
+                    continue;
+                }
+                if (pos_ < src_.size() && src_[pos_] == '}') {
+                    ++pos_;
+                    return true;
+                }
+                err = "Expected ',' or '}' in JSON object";
+                return false;
+            }
+            err = "Unterminated JSON object";
+            return false;
+        }
+        if (c == '[') {
+            DepthGuard dg(depth_);
+            if (dg.overflow) {
+                err = "JSON maximum nesting depth exceeded (limit 256)";
+                return false;
+            }
+            out.kind = JsonVal::Kind::Array;
+            ++pos_;
+            skip_ws();
+            if (pos_ < src_.size() && src_[pos_] == ']') {
+                ++pos_;
+                return true;
+            }
+            while (pos_ < src_.size()) {
+                JsonVal v;
+                if (!parse_val(v, err)) return false;
+                out.arr_val.push_back(std::move(v));
+                skip_ws();
+                if (pos_ < src_.size() && src_[pos_] == ',') {
+                    ++pos_;
+                    continue;
+                }
+                if (pos_ < src_.size() && src_[pos_] == ']') {
+                    ++pos_;
+                    return true;
+                }
+                err = "Expected ',' or ']' in JSON array";
+                return false;
+            }
+            err = "Unterminated JSON array";
+            return false;
+        }
+        if (src_.compare(pos_, 4, "true") == 0) {
+            out.kind = JsonVal::Kind::Bool;
+            out.bool_val = true;
+            pos_ += 4;
+            return true;
+        }
+        if (src_.compare(pos_, 5, "false") == 0) {
+            out.kind = JsonVal::Kind::Bool;
+            out.bool_val = false;
+            pos_ += 5;
+            return true;
+        }
+        if (src_.compare(pos_, 4, "null") == 0) {
+            out.kind = JsonVal::Kind::Null;
+            pos_ += 4;
+            return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            const char* start = src_.c_str() + pos_;
+            char* end = nullptr;
+            double num = std::strtod(start, &end);
+            if (end == start) {
+                err = "Invalid number in JSON";
+                return false;
+            }
+            pos_ = static_cast<size_t>(end - src_.c_str());
+            out.kind = JsonVal::Kind::Number;
+            out.num_val = num;
+            return true;
+        }
+        err = std::string("Unexpected character '") + c + "' in JSON";
+        return false;
+    }
+};
+
+void extract_examples_from_json(const JsonVal& v, std::vector<TrainingExample>& out, size_t depth = 0) {
+    if (depth > 32) return;
+    if (v.kind == JsonVal::Kind::Array) {
+        for (const auto& item : v.arr_val) {
+            extract_examples_from_json(item, out, depth + 1);
+        }
+        return;
+    }
+    if (v.kind != JsonVal::Kind::Object) return;
+
+    // Nested wrappers like {"data": [...]} or {"examples": [...]} or {"items": [...]}
+    for (const char* wrap_key : {"data", "examples", "items", "dataset", "records"}) {
+        if (const JsonVal* sub = v.get(wrap_key)) {
+            if (sub->kind == JsonVal::Kind::Array) {
+                extract_examples_from_json(*sub, out, depth + 1);
+                return;
+            }
+        }
+    }
+
+    std::string doc_sys = trim_str(v.get_str("system"));
+    if (doc_sys.empty()) doc_sys = trim_str(v.get_str("system_prompt"));
+
+    // Multi-turn & single-turn chat formats: {"messages": [...]} or {"conversations": [...]}
+    for (const char* chat_key : {"messages", "conversations"}) {
+        if (const JsonVal* arr = v.get(chat_key)) {
+            if (arr->kind == JsonVal::Kind::Array) {
+                std::vector<ChatTurn> turns;
+                turns.reserve(arr->arr_val.size() + 1);
+                bool has_explicit_sys = false;
+                bool has_assistant = false;
+                std::string first_user;
+                std::string last_assistant;
+
+                for (const auto& msg : arr->arr_val) {
+                    if (msg.kind != JsonVal::Kind::Object) continue;
+                    std::string role = to_lower_ascii(trim_str(msg.get_str("role")));
+                    if (role.empty()) role = to_lower_ascii(trim_str(msg.get_str("from")));
+                    std::string content = msg.get_str("content");
+                    if (content.empty()) content = msg.get_str("value");
+                    if (content.empty()) content = msg.get_str("text");
+                    content = trim_str(content);
+                    if (content.empty()) continue;
+
+                    if (role == "system" || role == "sistem") {
+                        has_explicit_sys = true;
+                        turns.push_back({"system", content});
+                    } else if (role == "assistant" || role == "gpt" || role == "bot" || role == "model" || role == "asistan") {
+                        has_assistant = true;
+                        last_assistant = content;
+                        turns.push_back({"assistant", content});
+                    } else {
+                        if (first_user.empty()) first_user = content;
+                        turns.push_back({"user", content});
+                    }
+                }
+
+                if (has_assistant && !last_assistant.empty()) {
+                    TrainingExample ex;
+                    ex.prompt = first_user;
+                    ex.response = last_assistant;
+                    ex.system_prompt = has_explicit_sys ? "" : doc_sys;
+                    ex.turns = std::move(turns);
+                    out.push_back(std::move(ex));
+                }
+                return;
+            }
+        }
+    }
+
+    // Alpaca schema priority: merge "instruction" + optional "input" FIRST
+    std::string inst = trim_str(v.get_str("instruction"));
+    std::string inp = trim_str(v.get_str("input"));
+    std::string prompt;
+    if (!inst.empty()) {
+        prompt = inp.empty() ? inst : (inst + "\n" + inp);
+    } else {
+        for (const char* pk : {"prompt", "question", "input", "soru", "user", "q", "query"}) {
+            std::string s = v.get_str(pk);
+            if (!s.empty()) {
+                prompt = trim_str(s);
+                break;
+            }
+        }
+    }
+
+    std::string response;
+    for (const char* rk : {"response", "completion", "answer", "output", "cevap", "assistant", "a", "reply", "target"}) {
+        std::string s = v.get_str(rk);
+        if (!s.empty()) {
+            response = trim_str(s);
+            break;
+        }
+    }
+
+    if (!prompt.empty() && !response.empty()) {
+        TrainingExample ex;
+        ex.prompt = std::move(prompt);
+        ex.response = std::move(response);
+        ex.system_prompt = std::move(doc_sys);
+        out.push_back(std::move(ex));
+        return;
+    }
+
+    // Single {"text": "..."} fallback: ONLY split on newline; skip non-splittable examples (never echo text->text)
+    std::string txt = trim_str(v.get_str("text"));
+    if (!txt.empty()) {
+        auto nl = txt.find('\n');
+        if (nl != std::string::npos) {
+            std::string p = trim_str(txt.substr(0, nl));
+            std::string r = trim_str(txt.substr(nl + 1));
+            if (!p.empty() && !r.empty()) {
+                TrainingExample ex;
+                ex.prompt = std::move(p);
+                ex.response = std::move(r);
+                ex.system_prompt = std::move(doc_sys);
+                out.push_back(std::move(ex));
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Binary .lai v3 Container Layout + Backward Compatible v1/v2 Stream Helpers
+// ============================================================================
+constexpr uint32_t LAI3_ENDIAN_MAGIC = 0x01020304U;
+constexpr uint32_t LAI3_ALIGNMENT = 64U;
+constexpr uint32_t LAI3_FLAG_HAS_HELDOUT = 1U << 2;
+constexpr uint32_t LAI3_FLAG_EARLY_STOPPED = 1U << 3;
+constexpr uint32_t LAI3_FLAG_HAS_SYSTEM = 1U << 4;
+constexpr uint32_t LAI3_FLAG_ALIGNED_64 = 1U << 5;
+constexpr size_t Q8_0_BLOCK_SIZE = 32;
+constexpr size_t Q8_0_BLOCK_BYTES = 2 + 32; // uint16_t f16_scale + 32 x int8_t
+
+struct Lai3FileHeader {
+    char magic[4] = {'L', 'A', 'I', '3'};
+    uint32_t version = 3;
+    uint32_t header_size = 64;
+    uint32_t endian_magic = LAI3_ENDIAN_MAGIC;
+    uint32_t flags = 0;
+    uint32_t tensor_count = 0;
+    uint32_t alignment = LAI3_ALIGNMENT;
+    uint32_t reserved0 = 0;
+    uint64_t meta_json_len = 0;
+    uint64_t toc_count = 0;
+    uint64_t feature_bits = 1; // bit 0: pre-checksum + per-tensor TOC + CRC32 footer
+    uint64_t reserved1 = 0;
+};
+static_assert(sizeof(Lai3FileHeader) == 64, "Lai3FileHeader must be exactly 64 bytes");
+
+struct Lai3TocRecord {
+    std::string name;
+    uint8_t ndim = 1;
+    uint8_t dtype = 0; // 0=F32, 1=F16, 2=Q8_0
+    uint64_t shape0 = 0;
+    uint64_t shape1 = 0;
+    uint64_t elem_count = 0;
+    uint64_t byte_offset = 0;
+    uint64_t byte_size = 0;
+    uint64_t tensor_fnv1a64 = 0;
+};
+
+class BinWriter {
+public:
+    explicit BinWriter(const std::string& path) : ofs_(path, std::ios::binary) {}
+    bool ok() const { return ofs_.is_open() && ofs_.good(); }
+    uint64_t bytes_written() const { return bytes_written_; }
+    uint64_t current_hash() const { return hash_; }
+    uint32_t current_crc32() const { return crc32_; }
+
+    void write_raw(const void* data, size_t len) {
+        if (!len) return;
+        ofs_.write(static_cast<const char*>(data), static_cast<std::streamsize>(len));
+        hash_ = fnv1a_update(hash_, data, len);
+        crc32_ = crc32_update(crc32_, data, len);
+        bytes_written_ += len;
+    }
+
+    template <typename T>
+    void write_pod(const T& val) {
+        write_raw(&val, sizeof(T));
+    }
+
+    void write_str(const std::string& s) {
+        uint32_t len = static_cast<uint32_t>(s.size());
+        write_pod(len);
+        write_raw(s.data(), len);
+    }
+
+    void write_align_pad(size_t alignment) {
+        if (alignment <= 1) return;
+        size_t rem = static_cast<size_t>(bytes_written_ % alignment);
+        if (rem == 0) return;
+        size_t pad = alignment - rem;
+        uint8_t zeros[64] = {};
+        while (pad > 0) {
+            size_t chunk = std::min(pad, sizeof(zeros));
+            write_raw(zeros, chunk);
+            pad -= chunk;
+        }
+    }
+
+    uint64_t write_tensor_aligned(const std::vector<float>& t, ModelPrecision prec, uint64_t& out_byte_size) {
+        write_align_pad(LAI3_ALIGNMENT);
+        uint64_t thash = 14695981039346656037ULL;
+        const size_t n = t.size();
+
+        if (prec == ModelPrecision::F32) {
+            out_byte_size = static_cast<uint64_t>(n) * sizeof(float);
+            constexpr size_t CHUNK = 65536;
+            for (size_t i = 0; i < n; i += CHUNK) {
+                size_t cnt = std::min(CHUNK, n - i);
+                thash = fnv1a_update(thash, t.data() + i, cnt * sizeof(float));
+                write_raw(t.data() + i, cnt * sizeof(float));
+            }
+        } else if (prec == ModelPrecision::F16) {
+            out_byte_size = static_cast<uint64_t>(n) * sizeof(uint16_t);
+            std::vector<uint16_t> buf(std::min<size_t>(65536, std::max<size_t>(1, n)));
+            for (size_t i = 0; i < n; i += buf.size()) {
+                size_t cnt = std::min(buf.size(), n - i);
+                for (size_t j = 0; j < cnt; ++j) {
+                    buf[j] = float_to_f16(t[i + j]);
+                }
+                thash = fnv1a_update(thash, buf.data(), cnt * sizeof(uint16_t));
+                write_raw(buf.data(), cnt * sizeof(uint16_t));
+            }
+        } else {
+            // Q8_0 symmetric block quantization (32 floats per block: f16 scale + 32 int8)
+            const size_t nblocks = (n + Q8_0_BLOCK_SIZE - 1) / Q8_0_BLOCK_SIZE;
+            out_byte_size = static_cast<uint64_t>(nblocks) * Q8_0_BLOCK_BYTES;
+            constexpr size_t BLOCK_CHUNK = 4096;
+            std::vector<uint8_t> buf(std::min(BLOCK_CHUNK, std::max<size_t>(1, nblocks)) * Q8_0_BLOCK_BYTES);
+            for (size_t b0 = 0; b0 < nblocks; b0 += BLOCK_CHUNK) {
+                size_t bcnt = std::min(BLOCK_CHUNK, nblocks - b0);
+                for (size_t bi = 0; bi < bcnt; ++bi) {
+                    const size_t base = (b0 + bi) * Q8_0_BLOCK_SIZE;
+                    const size_t rem = std::min(Q8_0_BLOCK_SIZE, n - base);
+                    float amax = 0.0f;
+                    for (size_t k = 0; k < rem; ++k) {
+                        float av = std::fabs(t[base + k]);
+                        if (av > amax) amax = av;
+                    }
+                    float scale = amax / 127.0f;
+                    uint16_t sc16 = (scale > 0.0f) ? float_to_f16(scale) : 0U;
+                    float eff_scale = f16_to_float(sc16);
+                    float inv_scale = (eff_scale > 0.0f) ? (1.0f / eff_scale) : 0.0f;
+                    uint8_t* dst = buf.data() + bi * Q8_0_BLOCK_BYTES;
+                    std::memcpy(dst, &sc16, sizeof(sc16));
+                    for (size_t k = 0; k < rem; ++k) {
+                        long q = std::lround(t[base + k] * inv_scale);
+                        if (q < -127) q = -127;
+                        if (q > 127) q = 127;
+                        dst[2 + k] = static_cast<uint8_t>(static_cast<int8_t>(q));
+                    }
+                    for (size_t k = rem; k < Q8_0_BLOCK_SIZE; ++k) {
+                        dst[2 + k] = 0U;
+                    }
+                }
+                const size_t chunk_bytes = bcnt * Q8_0_BLOCK_BYTES;
+                thash = fnv1a_update(thash, buf.data(), chunk_bytes);
+                write_raw(buf.data(), chunk_bytes);
+            }
+        }
+        return thash;
+    }
+
+    void write_lai3_footer(uint64_t toc_offset) {
+        write_pod(toc_offset);
+        uint64_t final_fnv = hash_;
+        uint32_t final_crc = crc32_;
+        uint32_t zero_pad = 0;
+        const char eof_magic[4] = {'L', 'E', 'N', 'D'};
+        ofs_.write(reinterpret_cast<const char*>(&final_fnv), sizeof(final_fnv));
+        ofs_.write(reinterpret_cast<const char*>(&final_crc), sizeof(final_crc));
+        ofs_.write(reinterpret_cast<const char*>(&zero_pad), sizeof(zero_pad));
+        ofs_.write(eof_magic, 4);
+        ofs_.flush();
+    }
+
+private:
+    std::ofstream ofs_;
+    uint64_t hash_ = 14695981039346656037ULL;
+    uint32_t crc32_ = 0U;
+    uint64_t bytes_written_ = 0;
+};
+
+class BinReader {
+public:
+    explicit BinReader(const std::string& path) : ifs_(path, std::ios::binary) {
+        if (ifs_) {
+            ifs_.seekg(0, std::ios::end);
+            auto pos = ifs_.tellg();
+            if (pos >= 0) file_size_ = static_cast<uint64_t>(pos);
+            ifs_.seekg(0, std::ios::beg);
+        }
+    }
+    bool ok() const { return ifs_.is_open() && ifs_.good(); }
+    uint64_t file_size() const { return file_size_; }
+    uint64_t bytes_read() const { return bytes_read_; }
+    uint64_t current_hash() const { return hash_; }
+    uint32_t current_crc32() const { return crc32_; }
+
+    bool read_raw(void* dst, size_t len) {
+        if (!len) return true;
+        ifs_.read(static_cast<char*>(dst), static_cast<std::streamsize>(len));
+        if (!ifs_.good()) return false;
+        hash_ = fnv1a_update(hash_, dst, len);
+        crc32_ = crc32_update(crc32_, dst, len);
+        bytes_read_ += len;
+        return true;
+    }
+
+    bool read_raw_nohash(void* dst, size_t len) {
+        if (!len) return true;
+        ifs_.read(static_cast<char*>(dst), static_cast<std::streamsize>(len));
+        return ifs_.good();
+    }
+
+    template <typename T>
+    bool read_pod(T& val) {
+        return read_raw(&val, sizeof(T));
+    }
+
+    bool read_str(std::string& out, uint32_t max_len = 1U << 24) {
+        uint32_t len = 0;
+        if (!read_pod(len) || len > max_len) return false;
+        out.resize(len);
+        return read_raw(out.data(), len);
+    }
+
+    bool skip_align_pad(size_t alignment) {
+        if (alignment <= 1) return true;
+        size_t rem = static_cast<size_t>(bytes_read_ % alignment);
+        if (rem == 0) return true;
+        size_t pad = alignment - rem;
+        uint8_t discard[64];
+        while (pad > 0) {
+            size_t chunk = std::min(pad, sizeof(discard));
+            if (!read_raw(discard, chunk)) return false;
+            pad -= chunk;
+        }
+        return true;
+    }
+
+    // Legacy LAI1 / LAI2 unaligned tensor reader with strict finiteness validation
+    bool read_tensor_legacy(std::vector<float>& t, size_t expected_count) {
+        uint64_t count = 0;
+        uint8_t dtype = 0;
+        if (!read_pod(count) || !read_pod(dtype)) return false;
+        if (count != expected_count) return false;
+        t.resize(expected_count);
+        if (dtype == 0) {
+            constexpr size_t CHUNK = 65536;
+            for (size_t i = 0; i < expected_count; i += CHUNK) {
+                size_t n = std::min(CHUNK, expected_count - i);
+                if (!read_raw(t.data() + i, n * sizeof(float))) return false;
+                for (size_t j = 0; j < n; ++j) {
+                    if (!std::isfinite(t[i + j])) return false;
+                }
+            }
+            return true;
+        }
+        if (dtype == 1) {
+            std::vector<uint16_t> buf(std::min<size_t>(65536, std::max<size_t>(1, expected_count)));
+            for (size_t i = 0; i < expected_count; i += buf.size()) {
+                size_t n = std::min(buf.size(), expected_count - i);
+                if (!read_raw(buf.data(), n * sizeof(uint16_t))) return false;
+                for (size_t j = 0; j < n; ++j) {
+                    float v = f16_to_float(buf[j]);
+                    if (!std::isfinite(v)) return false;
+                    t[i + j] = v;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool read_tensor_lai3(std::vector<float>& t, size_t expected_count, uint8_t dtype,
+                          uint64_t& out_offset, uint64_t& out_byte_size, uint64_t& out_thash) {
+        if (!skip_align_pad(LAI3_ALIGNMENT)) return false;
+        out_offset = bytes_read_;
+        out_thash = 14695981039346656037ULL;
+        t.resize(expected_count);
+
+        if (dtype == 0) {
+            out_byte_size = static_cast<uint64_t>(expected_count) * sizeof(float);
+            if (bytes_read_ + out_byte_size > file_size_) return false;
+            constexpr size_t CHUNK = 65536;
+            for (size_t i = 0; i < expected_count; i += CHUNK) {
+                size_t n = std::min(CHUNK, expected_count - i);
+                if (!read_raw(t.data() + i, n * sizeof(float))) return false;
+                out_thash = fnv1a_update(out_thash, t.data() + i, n * sizeof(float));
+                for (size_t j = 0; j < n; ++j) {
+                    if (!std::isfinite(t[i + j])) return false;
+                }
+            }
+            return true;
+        }
+        if (dtype == 1) {
+            out_byte_size = static_cast<uint64_t>(expected_count) * sizeof(uint16_t);
+            if (bytes_read_ + out_byte_size > file_size_) return false;
+            std::vector<uint16_t> buf(std::min<size_t>(65536, std::max<size_t>(1, expected_count)));
+            for (size_t i = 0; i < expected_count; i += buf.size()) {
+                size_t n = std::min(buf.size(), expected_count - i);
+                if (!read_raw(buf.data(), n * sizeof(uint16_t))) return false;
+                out_thash = fnv1a_update(out_thash, buf.data(), n * sizeof(uint16_t));
+                for (size_t j = 0; j < n; ++j) {
+                    float v = f16_to_float(buf[j]);
+                    if (!std::isfinite(v)) return false;
+                    t[i + j] = v;
+                }
+            }
+            return true;
+        }
+        if (dtype == 2) {
+            const size_t nblocks = (expected_count + Q8_0_BLOCK_SIZE - 1) / Q8_0_BLOCK_SIZE;
+            out_byte_size = static_cast<uint64_t>(nblocks) * Q8_0_BLOCK_BYTES;
+            if (bytes_read_ + out_byte_size > file_size_) return false;
+            constexpr size_t BLOCK_CHUNK = 4096;
+            std::vector<uint8_t> buf(std::min(BLOCK_CHUNK, std::max<size_t>(1, nblocks)) * Q8_0_BLOCK_BYTES);
+            for (size_t b0 = 0; b0 < nblocks; b0 += BLOCK_CHUNK) {
+                size_t bcnt = std::min(BLOCK_CHUNK, nblocks - b0);
+                size_t chunk_bytes = bcnt * Q8_0_BLOCK_BYTES;
+                if (!read_raw(buf.data(), chunk_bytes)) return false;
+                out_thash = fnv1a_update(out_thash, buf.data(), chunk_bytes);
+                for (size_t bi = 0; bi < bcnt; ++bi) {
+                    const uint8_t* src = buf.data() + bi * Q8_0_BLOCK_BYTES;
+                    uint16_t sc16 = 0;
+                    std::memcpy(&sc16, src, sizeof(sc16));
+                    float scale = f16_to_float(sc16);
+                    if (!std::isfinite(scale)) return false;
+                    const size_t base = (b0 + bi) * Q8_0_BLOCK_SIZE;
+                    const size_t rem = std::min(Q8_0_BLOCK_SIZE, expected_count - base);
+                    for (size_t k = 0; k < rem; ++k) {
+                        int8_t q = static_cast<int8_t>(src[2 + k]);
+                        t[base + k] = static_cast<float>(q) * scale;
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool verify_legacy_footer_checksum() {
+        uint64_t expected = hash_;
+        uint64_t stored = 0;
+        if (!read_raw_nohash(&stored, sizeof(stored))) return false;
+        return stored == expected;
+    }
+
+    bool verify_lai3_footer(uint64_t expected_toc_offset) {
+        uint64_t stored_toc_offset = 0;
+        if (!read_pod(stored_toc_offset) || stored_toc_offset != expected_toc_offset) return false;
+        const uint64_t expected_fnv = hash_;
+        const uint32_t expected_crc = crc32_;
+        uint64_t stored_fnv = 0;
+        uint32_t stored_crc = 0;
+        uint32_t reserved = 0;
+        char eof_magic[4] = {};
+        if (!read_raw_nohash(&stored_fnv, sizeof(stored_fnv)) ||
+            !read_raw_nohash(&stored_crc, sizeof(stored_crc)) ||
+            !read_raw_nohash(&reserved, sizeof(reserved)) ||
+            !read_raw_nohash(eof_magic, 4)) {
+            return false;
+        }
+        if (std::memcmp(eof_magic, "LEND", 4) != 0) return false;
+        return stored_fnv == expected_fnv && stored_crc == expected_crc;
+    }
+
+private:
+    std::ifstream ifs_;
+    uint64_t file_size_ = 0;
+    uint64_t bytes_read_ = 0;
+    uint64_t hash_ = 14695981039346656037ULL;
+    uint32_t crc32_ = 0U;
+};
+
+// ============================================================================
+// Optional Dynamic Runtime CBLAS Loader (OpenBLAS / MKL / Accelerate)
+// ============================================================================
+using CblasSgemmFn = void (*)(
+    int Order, int TransA, int TransB,
+    int M, int N, int K,
+    float alpha, const float* A, int lda,
+    const float* B, int ldb,
+    float beta, float* C, int ldc
+);
+using BlasSetNumThreadsFn = void (*)(int);
+static CblasSgemmFn g_cblas_sgemm = nullptr;
+static BlasSetNumThreadsFn g_blas_set_threads = nullptr;
+static int (*g_blas_get_threads)() = nullptr;
+static std::string g_cblas_name = "None";
+static std::once_flag g_cblas_init_once;
+
+void init_dynamic_cblas() {
+    std::call_once(g_cblas_init_once, []() {
+#if defined(__linux__)
+        const std::pair<const char*, const char*> libs[] = {
+            {"libopenblas.so.0", "OpenBLAS"},
+            {"libopenblas.so", "OpenBLAS"},
+            {"libmkl_rt.so", "Intel MKL"},
+        };
+        for (const auto& entry : libs) {
+            if (void* h = dlopen(entry.first, RTLD_LAZY | RTLD_LOCAL)) {
+                auto fn = reinterpret_cast<CblasSgemmFn>(dlsym(h, "cblas_sgemm"));
+                if (fn) {
+                    g_cblas_sgemm = fn;
+                    g_cblas_name = entry.second;
+                    g_blas_set_threads = reinterpret_cast<BlasSetNumThreadsFn>(dlsym(h, "openblas_set_num_threads"));
+                    g_blas_get_threads = reinterpret_cast<int (*)()>(dlsym(h, "openblas_get_num_threads"));
+                    if (!g_blas_set_threads) {
+                        g_blas_set_threads = reinterpret_cast<BlasSetNumThreadsFn>(dlsym(h, "MKL_Set_Num_Threads"));
+                    }
+                    return;
+                }
+                dlclose(h);
+            }
+        }
+#elif defined(_WIN32)
+        const std::pair<const char*, const char*> libs[] = {
+            {"libopenblas.dll", "OpenBLAS"},
+            {"openblas.dll", "OpenBLAS"},
+            {"mkl_rt.dll", "Intel MKL"},
+        };
+        for (const auto& entry : libs) {
+            if (HMODULE h = LoadLibraryA(entry.first)) {
+                auto fn = reinterpret_cast<CblasSgemmFn>(GetProcAddress(h, "cblas_sgemm"));
+                if (fn) {
+                    g_cblas_sgemm = fn;
+                    g_cblas_name = entry.second;
+                    g_blas_set_threads = reinterpret_cast<BlasSetNumThreadsFn>(GetProcAddress(h, "openblas_set_num_threads"));
+                    g_blas_get_threads = reinterpret_cast<int (*)()>(GetProcAddress(h, "openblas_get_num_threads"));
+                    if (!g_blas_set_threads) {
+                        g_blas_set_threads = reinterpret_cast<BlasSetNumThreadsFn>(GetProcAddress(h, "MKL_Set_Num_Threads"));
+                    }
+                    return;
+                }
+                FreeLibrary(h);
+            }
+        }
+#elif defined(__APPLE__)
+        if (void* h = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LAZY | RTLD_LOCAL)) {
+            auto fn = reinterpret_cast<CblasSgemmFn>(dlsym(h, "cblas_sgemm"));
+            if (fn) {
+                g_cblas_sgemm = fn;
+                g_cblas_name = "Apple Accelerate";
+                return;
+            }
+            dlclose(h);
+        }
+#endif
+    });
+}
+
+struct BlasSingleThreadGuard {
+    int prev = 0;
+    bool active = false;
+    explicit BlasSingleThreadGuard(bool enable) {
+        if (enable && g_blas_set_threads) {
+            if (g_blas_get_threads) prev = g_blas_get_threads();
+            g_blas_set_threads(1);
+            active = true;
+        }
+    }
+    ~BlasSingleThreadGuard() {
+        if (active && g_blas_set_threads && prev > 0) {
+            g_blas_set_threads(prev);
+        }
+    }
+    BlasSingleThreadGuard(const BlasSingleThreadGuard&) = delete;
+    BlasSingleThreadGuard& operator=(const BlasSingleThreadGuard&) = delete;
+};
+
+// ============================================================================
+// Universal Zero-SDK Dynamic Multi-GPU Cluster (CUDA/cuBLAS, ROCm/HIP, OpenCL)
+// ============================================================================
+#if defined(_WIN32) && !defined(_WIN64)
+#define LITYX_GPU_CALL __stdcall
+#else
+#define LITYX_GPU_CALL
+#endif
+
+static std::string normalize_gpu_name_key(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (std::isalnum(ch)) {
+            out.push_back(static_cast<char>(std::tolower(ch)));
+        }
+    }
+    return out;
+}
+
+template <typename FnPtr>
+static FnPtr load_dyn_sym(void* lib, const char* name) {
+    if (!lib || !name) return nullptr;
+#if defined(_WIN32)
+    FARPROC p = GetProcAddress(reinterpret_cast<HMODULE>(lib), name);
+    FnPtr fn = nullptr;
+    std::memcpy(&fn, &p, sizeof(fn));
+    return fn;
+#else
+    void* p = dlsym(lib, name);
+    FnPtr fn = nullptr;
+    std::memcpy(&fn, &p, sizeof(fn));
+    return fn;
+#endif
+}
+
+static void* open_dyn_lib(const char* name) {
+    if (!name || !*name) return nullptr;
+#if defined(_WIN32)
+    return reinterpret_cast<void*>(LoadLibraryA(name));
+#else
+    return dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+#endif
+}
+
+static uint64_t parse_env_u64(const char* name, uint64_t fallback) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    char* endp = nullptr;
+    unsigned long long parsed = std::strtoull(v, &endp, 10);
+    return (endp != v && parsed > 0) ? static_cast<uint64_t>(parsed) : fallback;
+}
+
+class GpuCluster {
+public:
+    enum class BackendKind : uint8_t {
+        Cuda = 0,
+        Hip = 1,
+        OpenCL = 2,
+    };
+
+    struct CachedVramBuf {
+        uint64_t engine_uid = 0;
+        uintptr_t host_ptr = 0;
+        size_t bytes = 0;
+        uint64_t version = 0;
+        uint64_t cu_ptr = 0;
+        void* raw_ptr = nullptr;
+    };
+
+    struct GpuDevice {
+        int global_index = 0;
+        int backend_index = 0;
+        BackendKind kind = BackendKind::OpenCL;
+        std::string backend_label;
+        std::string name;
+        std::string vendor;
+        uint32_t compute_units = 0;
+        uint64_t vram_total_mb = 0;
+        uint64_t vram_free_mb = 0;
+        double perf_score = 1.0;
+
+        // CUDA handles
+        int cu_dev = 0;
+        void* cu_ctx = nullptr;
+        void* cublas_handle = nullptr;
+
+        // OpenCL handles
+        void* cl_dev = nullptr;
+        void* cl_ctx = nullptr;
+        void* cl_queue = nullptr;
+        void* cl_prog = nullptr;
+        void* cl_ker_nn = nullptr;
+        void* cl_ker_nt = nullptr;
+        void* cl_ker_tn = nullptr;
+        size_t cl_tile = 16;
+
+        // Reusable scratch device buffers
+        uint64_t cu_scratch_a = 0, cu_scratch_b = 0, cu_scratch_c = 0;
+        void* raw_scratch_a = nullptr;
+        void* raw_scratch_b = nullptr;
+        void* raw_scratch_c = nullptr;
+        size_t cap_a = 0, cap_b = 0, cap_c = 0;
+
+        std::vector<CachedVramBuf> weight_cache;
+        size_t cached_vram_bytes = 0;
+        std::mutex mu;
+    };
+
+    struct CudaApi {
+        void* lib_cuda = nullptr;
+        void* lib_cublas = nullptr;
+        bool ok = false;
+
+        int (LITYX_GPU_CALL *cuInit)(unsigned int) = nullptr;
+        int (LITYX_GPU_CALL *cuDeviceGetCount)(int*) = nullptr;
+        int (LITYX_GPU_CALL *cuDeviceGet)(int*, int) = nullptr;
+        int (LITYX_GPU_CALL *cuDeviceGetName)(char*, int, int) = nullptr;
+        int (LITYX_GPU_CALL *cuDeviceTotalMem)(size_t*, int) = nullptr;
+        int (LITYX_GPU_CALL *cuDeviceGetAttribute)(int*, int, int) = nullptr;
+        int (LITYX_GPU_CALL *cuDevicePrimaryCtxRetain)(void**, int) = nullptr;
+        int (LITYX_GPU_CALL *cuCtxSetCurrent)(void*) = nullptr;
+        int (LITYX_GPU_CALL *cuMemGetInfo)(size_t*, size_t*) = nullptr;
+        int (LITYX_GPU_CALL *cuMemAlloc)(uint64_t*, size_t) = nullptr;
+        int (LITYX_GPU_CALL *cuMemFree)(uint64_t) = nullptr;
+        int (LITYX_GPU_CALL *cuMemcpyHtoD)(uint64_t, const void*, size_t) = nullptr;
+        int (LITYX_GPU_CALL *cuMemcpyDtoH)(void*, uint64_t, size_t) = nullptr;
+        int (LITYX_GPU_CALL *cuCtxSynchronize)() = nullptr;
+
+        int (LITYX_GPU_CALL *cublasCreate)(void**) = nullptr;
+        int (LITYX_GPU_CALL *cublasSetMathMode)(void*, int) = nullptr;
+        int (LITYX_GPU_CALL *cublasSgemm)(void*, int, int, int, int, int,
+                                          const float*, const float*, int,
+                                          const float*, int,
+                                          const float*, float*, int) = nullptr;
+    };
+
+    struct HipApi {
+        void* lib_hip = nullptr;
+        void* lib_rocblas = nullptr;
+        bool ok = false;
+
+        int (*hipGetDeviceCount)(int*) = nullptr;
+        int (*hipSetDevice)(int) = nullptr;
+        int (*hipDeviceGetName)(char*, int, int) = nullptr;
+        int (*hipDeviceGetAttribute)(int*, int, int) = nullptr;
+        int (*hipMemGetInfo)(size_t*, size_t*) = nullptr;
+        int (*hipMalloc)(void**, size_t) = nullptr;
+        int (*hipFree)(void*) = nullptr;
+        int (*hipMemcpy)(void*, const void*, size_t, int) = nullptr;
+        int (*hipDeviceSynchronize)() = nullptr;
+
+        int (*rocblas_create_handle)(void**) = nullptr;
+        int (*rocblas_sgemm)(void*, int, int, int, int, int,
+                             const float*, const float*, int,
+                             const float*, int,
+                             const float*, float*, int) = nullptr;
+    };
+
+    struct ClApi {
+        void* lib_cl = nullptr;
+        bool ok = false;
+
+        int (LITYX_GPU_CALL *clGetPlatformIDs)(uint32_t, void**, uint32_t*) = nullptr;
+        int (LITYX_GPU_CALL *clGetDeviceIDs)(void*, uint64_t, uint32_t, void**, uint32_t*) = nullptr;
+        int (LITYX_GPU_CALL *clGetDeviceInfo)(void*, uint32_t, size_t, void*, size_t*) = nullptr;
+        void* (LITYX_GPU_CALL *clCreateContext)(const intptr_t*, uint32_t, void* const*,
+                                                void (LITYX_GPU_CALL *)(const char*, const void*, size_t, void*),
+                                                void*, int*) = nullptr;
+        void* (LITYX_GPU_CALL *clCreateCommandQueue)(void*, void*, uint64_t, int*) = nullptr;
+        void* (LITYX_GPU_CALL *clCreateBuffer)(void*, uint64_t, size_t, void*, int*) = nullptr;
+        int (LITYX_GPU_CALL *clReleaseMemObject)(void*) = nullptr;
+        int (LITYX_GPU_CALL *clEnqueueWriteBuffer)(void*, void*, uint32_t, size_t, size_t, const void*,
+                                                   uint32_t, void* const*, void**) = nullptr;
+        int (LITYX_GPU_CALL *clEnqueueReadBuffer)(void*, void*, uint32_t, size_t, size_t, void*,
+                                                  uint32_t, void* const*, void**) = nullptr;
+        void* (LITYX_GPU_CALL *clCreateProgramWithSource)(void*, uint32_t, const char**, const size_t*, int*) = nullptr;
+        int (LITYX_GPU_CALL *clBuildProgram)(void*, uint32_t, void* const*, const char*,
+                                             void (LITYX_GPU_CALL *)(void*, void*), void*) = nullptr;
+        void* (LITYX_GPU_CALL *clCreateKernel)(void*, const char*, int*) = nullptr;
+        int (LITYX_GPU_CALL *clSetKernelArg)(void*, uint32_t, size_t, const void*) = nullptr;
+        int (LITYX_GPU_CALL *clEnqueueNDRangeKernel)(void*, void*, uint32_t, const size_t*,
+                                                     const size_t*, const size_t*,
+                                                     uint32_t, void* const*, void**) = nullptr;
+        int (LITYX_GPU_CALL *clFinish)(void*) = nullptr;
+    };
+
+    static GpuCluster& instance() {
+        static GpuCluster* inst = []() {
+            auto* c = new GpuCluster();
+            c->init();
+            return c;
+        }();
+        return *inst;
+    }
+
+    size_t device_count() const { return devices_.size(); }
+    bool cuda_lib_detected() const { return cuda_lib_detected_; }
+    bool hip_lib_detected() const { return hip_lib_detected_; }
+    bool opencl_lib_detected() const { return opencl_lib_detected_; }
+    const std::string& summary_backend() const { return summary_backend_; }
+
+    GpuDevice* device_at(size_t idx) {
+        return idx < devices_.size() ? devices_[idx].get() : nullptr;
+    }
+
+    std::vector<GpuDeviceSummary> summaries() const {
+        std::vector<GpuDeviceSummary> out;
+        out.reserve(devices_.size());
+        for (const auto& d : devices_) {
+            GpuDeviceSummary s;
+            s.global_index = d->global_index;
+            s.backend_index = d->backend_index;
+            s.backend = d->backend_label;
+            s.name = d->name;
+            s.vendor = d->vendor;
+            s.compute_units = d->compute_units;
+            s.vram_total_mb = d->vram_total_mb;
+            s.vram_free_mb = d->vram_free_mb;
+            s.perf_score = d->perf_score;
+            out.push_back(std::move(s));
+        }
+        return out;
+    }
+
+    void release_engine_cache(uint64_t engine_uid) {
+        if (engine_uid == 0) return;
+        for (auto& dptr : devices_) {
+            if (!dptr) continue;
+            GpuDevice& dev = *dptr;
+            std::lock_guard<std::mutex> lock(dev.mu);
+            if (dev.weight_cache.empty()) continue;
+            if (dev.kind == BackendKind::Cuda && cuda_.ok && dev.cu_ctx) {
+                cuda_.cuCtxSetCurrent(dev.cu_ctx);
+            } else if (dev.kind == BackendKind::Hip && hip_.ok) {
+                hip_.hipSetDevice(dev.backend_index);
+            }
+            size_t write_idx = 0;
+            for (size_t i = 0; i < dev.weight_cache.size(); ++i) {
+                auto& entry = dev.weight_cache[i];
+                if (entry.engine_uid == engine_uid) {
+                    free_cached_entry(dev, entry);
+                } else {
+                    if (write_idx != i) dev.weight_cache[write_idx] = entry;
+                    ++write_idx;
+                }
+            }
+            dev.weight_cache.resize(write_idx);
+        }
+    }
+
+    bool gemm(
+        GpuDevice& dev,
+        int op, // 0=nn, 1=nt, 2=tn
+        const float* A,
+        const float* B,
+        float* C,
+        size_t M,
+        size_t N,
+        size_t K,
+        bool accumulate,
+        uint64_t engine_uid,
+        uint64_t weights_version,
+        bool cache_b
+    ) {
+        if (M == 0 || N == 0 || K == 0 || !A || !B || !C) return false;
+        const size_t rows_b = (op == 1) ? N : K;
+        const size_t cols_b = (op == 1) ? K : N;
+        const size_t bytes_a = M * K * sizeof(float);
+        const size_t bytes_b = rows_b * cols_b * sizeof(float);
+        const size_t bytes_c = M * N * sizeof(float);
+
+        std::lock_guard<std::mutex> lock(dev.mu);
+        if (dev.kind == BackendKind::Cuda) {
+            return gemm_cuda(dev, op, A, B, C, M, N, K, bytes_a, bytes_b, bytes_c,
+                             accumulate, engine_uid, weights_version, cache_b);
+        }
+        if (dev.kind == BackendKind::Hip) {
+            return gemm_hip(dev, op, A, B, C, M, N, K, bytes_a, bytes_b, bytes_c,
+                            accumulate, engine_uid, weights_version, cache_b);
+        }
+        return gemm_opencl(dev, op, A, B, C, M, N, K, bytes_a, bytes_b, bytes_c,
+                           accumulate, engine_uid, weights_version, cache_b);
+    }
+
+private:
+    CudaApi cuda_;
+    HipApi hip_;
+    ClApi cl_;
+    bool cuda_lib_detected_ = false;
+    bool hip_lib_detected_ = false;
+    bool opencl_lib_detected_ = false;
+    std::string summary_backend_ = "None";
+    std::vector<std::unique_ptr<GpuDevice>> devices_;
+
+    static constexpr uint64_t CL_MEM_READ_WRITE_V = (1ULL << 0);
+    static constexpr uint32_t CL_TRUE_V = 1U;
+
+    void free_cached_entry(GpuDevice& dev, CachedVramBuf& entry) {
+        if (dev.kind == BackendKind::Cuda && cuda_.cuMemFree && entry.cu_ptr) {
+            cuda_.cuMemFree(entry.cu_ptr);
+        } else if (dev.kind == BackendKind::Hip && hip_.hipFree && entry.raw_ptr) {
+            hip_.hipFree(entry.raw_ptr);
+        } else if (dev.kind == BackendKind::OpenCL && cl_.clReleaseMemObject && entry.raw_ptr) {
+            cl_.clReleaseMemObject(entry.raw_ptr);
+        }
+        if (dev.cached_vram_bytes >= entry.bytes) dev.cached_vram_bytes -= entry.bytes;
+        else dev.cached_vram_bytes = 0;
+        entry.cu_ptr = 0;
+        entry.raw_ptr = nullptr;
+    }
+
+    bool ensure_cuda_scratch(GpuDevice& dev, size_t bytes_a, size_t bytes_b, size_t bytes_c, bool need_b_scratch) {
+        if (dev.cap_a < bytes_a) {
+            if (dev.cu_scratch_a) { cuda_.cuMemFree(dev.cu_scratch_a); dev.cu_scratch_a = 0; dev.cap_a = 0; }
+            size_t alloc_b = std::max<size_t>(bytes_a, 1024ULL * 1024ULL);
+            if (cuda_.cuMemAlloc(&dev.cu_scratch_a, alloc_b) != 0) return false;
+            dev.cap_a = alloc_b;
+        }
+        if (need_b_scratch && dev.cap_b < bytes_b) {
+            if (dev.cu_scratch_b) { cuda_.cuMemFree(dev.cu_scratch_b); dev.cu_scratch_b = 0; dev.cap_b = 0; }
+            size_t alloc_b = std::max<size_t>(bytes_b, 1024ULL * 1024ULL);
+            if (cuda_.cuMemAlloc(&dev.cu_scratch_b, alloc_b) != 0) return false;
+            dev.cap_b = alloc_b;
+        }
+        if (dev.cap_c < bytes_c) {
+            if (dev.cu_scratch_c) { cuda_.cuMemFree(dev.cu_scratch_c); dev.cu_scratch_c = 0; dev.cap_c = 0; }
+            size_t alloc_b = std::max<size_t>(bytes_c, 1024ULL * 1024ULL);
+            if (cuda_.cuMemAlloc(&dev.cu_scratch_c, alloc_b) != 0) return false;
+            dev.cap_c = alloc_b;
+        }
+        return true;
+    }
+
+    bool ensure_hip_scratch(GpuDevice& dev, size_t bytes_a, size_t bytes_b, size_t bytes_c, bool need_b_scratch) {
+        if (dev.cap_a < bytes_a) {
+            if (dev.raw_scratch_a) { hip_.hipFree(dev.raw_scratch_a); dev.raw_scratch_a = nullptr; dev.cap_a = 0; }
+            size_t alloc_b = std::max<size_t>(bytes_a, 1024ULL * 1024ULL);
+            if (hip_.hipMalloc(&dev.raw_scratch_a, alloc_b) != 0) return false;
+            dev.cap_a = alloc_b;
+        }
+        if (need_b_scratch && dev.cap_b < bytes_b) {
+            if (dev.raw_scratch_b) { hip_.hipFree(dev.raw_scratch_b); dev.raw_scratch_b = nullptr; dev.cap_b = 0; }
+            size_t alloc_b = std::max<size_t>(bytes_b, 1024ULL * 1024ULL);
+            if (hip_.hipMalloc(&dev.raw_scratch_b, alloc_b) != 0) return false;
+            dev.cap_b = alloc_b;
+        }
+        if (dev.cap_c < bytes_c) {
+            if (dev.raw_scratch_c) { hip_.hipFree(dev.raw_scratch_c); dev.raw_scratch_c = nullptr; dev.cap_c = 0; }
+            size_t alloc_b = std::max<size_t>(bytes_c, 1024ULL * 1024ULL);
+            if (hip_.hipMalloc(&dev.raw_scratch_c, alloc_b) != 0) return false;
+            dev.cap_c = alloc_b;
+        }
+        return true;
+    }
+
+    bool ensure_cl_scratch(GpuDevice& dev, size_t bytes_a, size_t bytes_b, size_t bytes_c, bool need_b_scratch) {
+        int err = 0;
+        if (dev.cap_a < bytes_a) {
+            if (dev.raw_scratch_a) { cl_.clReleaseMemObject(dev.raw_scratch_a); dev.raw_scratch_a = nullptr; dev.cap_a = 0; }
+            size_t alloc_b = std::max<size_t>(bytes_a, 1024ULL * 1024ULL);
+            dev.raw_scratch_a = cl_.clCreateBuffer(dev.cl_ctx, CL_MEM_READ_WRITE_V, alloc_b, nullptr, &err);
+            if (!dev.raw_scratch_a || err != 0) return false;
+            dev.cap_a = alloc_b;
+        }
+        if (need_b_scratch && dev.cap_b < bytes_b) {
+            if (dev.raw_scratch_b) { cl_.clReleaseMemObject(dev.raw_scratch_b); dev.raw_scratch_b = nullptr; dev.cap_b = 0; }
+            size_t alloc_b = std::max<size_t>(bytes_b, 1024ULL * 1024ULL);
+            dev.raw_scratch_b = cl_.clCreateBuffer(dev.cl_ctx, CL_MEM_READ_WRITE_V, alloc_b, nullptr, &err);
+            if (!dev.raw_scratch_b || err != 0) return false;
+            dev.cap_b = alloc_b;
+        }
+        if (dev.cap_c < bytes_c) {
+            if (dev.raw_scratch_c) { cl_.clReleaseMemObject(dev.raw_scratch_c); dev.raw_scratch_c = nullptr; dev.cap_c = 0; }
+            size_t alloc_b = std::max<size_t>(bytes_c, 1024ULL * 1024ULL);
+            dev.raw_scratch_c = cl_.clCreateBuffer(dev.cl_ctx, CL_MEM_READ_WRITE_V, alloc_b, nullptr, &err);
+            if (!dev.raw_scratch_c || err != 0) return false;
+            dev.cap_c = alloc_b;
+        }
+        return true;
+    }
+
+    CachedVramBuf* find_or_prepare_weight_slot(
+        GpuDevice& dev,
+        uint64_t engine_uid,
+        const float* B,
+        size_t bytes_b,
+        uint64_t weights_version,
+        bool& needs_upload
+    ) {
+        needs_upload = true;
+        if (engine_uid == 0 || bytes_b == 0) return nullptr;
+        uintptr_t hptr = reinterpret_cast<uintptr_t>(B);
+        for (auto& entry : dev.weight_cache) {
+            if (entry.engine_uid == engine_uid && entry.host_ptr == hptr && entry.bytes == bytes_b) {
+                needs_upload = (entry.version != weights_version);
+                return &entry;
+            }
+        }
+        const size_t max_cache_bytes = dev.vram_total_mb > 0
+            ? static_cast<size_t>(dev.vram_total_mb * 1024ULL * 1024ULL / 2ULL)
+            : (512ULL * 1024ULL * 1024ULL);
+        if (dev.weight_cache.size() >= 512 || (dev.cached_vram_bytes + bytes_b) > max_cache_bytes) {
+            return nullptr;
+        }
+        CachedVramBuf slot;
+        slot.engine_uid = engine_uid;
+        slot.host_ptr = hptr;
+        slot.bytes = bytes_b;
+        slot.version = 0;
+        if (dev.kind == BackendKind::Cuda) {
+            if (cuda_.cuMemAlloc(&slot.cu_ptr, bytes_b) != 0) return nullptr;
+        } else if (dev.kind == BackendKind::Hip) {
+            if (hip_.hipMalloc(&slot.raw_ptr, bytes_b) != 0) return nullptr;
+        } else {
+            int err = 0;
+            slot.raw_ptr = cl_.clCreateBuffer(dev.cl_ctx, CL_MEM_READ_WRITE_V, bytes_b, nullptr, &err);
+            if (!slot.raw_ptr || err != 0) return nullptr;
+        }
+        dev.cached_vram_bytes += bytes_b;
+        dev.weight_cache.push_back(slot);
+        return &dev.weight_cache.back();
+    }
+
+    bool gemm_cuda(
+        GpuDevice& dev, int op, const float* A, const float* B, float* C,
+        size_t M, size_t N, size_t K, size_t bytes_a, size_t bytes_b, size_t bytes_c,
+        bool accumulate, uint64_t engine_uid, uint64_t weights_version, bool cache_b
+    ) {
+        if (!cuda_.ok || !dev.cu_ctx || !dev.cublas_handle) return false;
+        if (cuda_.cuCtxSetCurrent(dev.cu_ctx) != 0) return false;
+
+        CachedVramBuf* cached = nullptr;
+        bool need_upload_b = true;
+        if (cache_b) {
+            cached = find_or_prepare_weight_slot(dev, engine_uid, B, bytes_b, weights_version, need_upload_b);
+        }
+        if (!ensure_cuda_scratch(dev, bytes_a, bytes_b, bytes_c, cached == nullptr)) return false;
+
+        uint64_t dB = cached ? cached->cu_ptr : dev.cu_scratch_b;
+        if (cuda_.cuMemcpyHtoD(dev.cu_scratch_a, A, bytes_a) != 0) return false;
+        if (need_upload_b) {
+            if (cuda_.cuMemcpyHtoD(dB, B, bytes_b) != 0) return false;
+            if (cached) cached->version = weights_version;
+        }
+        if (accumulate && cuda_.cuMemcpyHtoD(dev.cu_scratch_c, C, bytes_c) != 0) return false;
+
+        const float alpha = 1.0f;
+        const float beta = accumulate ? 1.0f : 0.0f;
+        const int m_i = static_cast<int>(N);
+        const int n_i = static_cast<int>(M);
+        const int k_i = static_cast<int>(K);
+        const int transa = (op == 1) ? 1 : 0; // cuBLAS OP_N=0, OP_T=1
+        const int transb = (op == 2) ? 1 : 0;
+        const int lda = (op == 1) ? static_cast<int>(K) : static_cast<int>(N);
+        const int ldb = (op == 2) ? static_cast<int>(M) : static_cast<int>(K);
+        const int ldc = static_cast<int>(N);
+
+        int rc = cuda_.cublasSgemm(
+            dev.cublas_handle, transa, transb, m_i, n_i, k_i, &alpha,
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(dB)), lda,
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(dev.cu_scratch_a)), ldb,
+            &beta,
+            reinterpret_cast<float*>(static_cast<uintptr_t>(dev.cu_scratch_c)), ldc);
+        if (rc != 0) return false;
+        return cuda_.cuMemcpyDtoH(C, dev.cu_scratch_c, bytes_c) == 0;
+    }
+
+    bool gemm_hip(
+        GpuDevice& dev, int op, const float* A, const float* B, float* C,
+        size_t M, size_t N, size_t K, size_t bytes_a, size_t bytes_b, size_t bytes_c,
+        bool accumulate, uint64_t engine_uid, uint64_t weights_version, bool cache_b
+    ) {
+        if (!hip_.ok || !dev.cublas_handle) return false;
+        if (hip_.hipSetDevice(dev.backend_index) != 0) return false;
+
+        CachedVramBuf* cached = nullptr;
+        bool need_upload_b = true;
+        if (cache_b) {
+            cached = find_or_prepare_weight_slot(dev, engine_uid, B, bytes_b, weights_version, need_upload_b);
+        }
+        if (!ensure_hip_scratch(dev, bytes_a, bytes_b, bytes_c, cached == nullptr)) return false;
+
+        void* dB = cached ? cached->raw_ptr : dev.raw_scratch_b;
+        // hipMemcpyHostToDevice = 1, hipMemcpyDeviceToHost = 2
+        if (hip_.hipMemcpy(dev.raw_scratch_a, A, bytes_a, 1) != 0) return false;
+        if (need_upload_b) {
+            if (hip_.hipMemcpy(dB, B, bytes_b, 1) != 0) return false;
+            if (cached) cached->version = weights_version;
+        }
+        if (accumulate && hip_.hipMemcpy(dev.raw_scratch_c, C, bytes_c, 1) != 0) return false;
+
+        const float alpha = 1.0f;
+        const float beta = accumulate ? 1.0f : 0.0f;
+        const int transa = (op == 1) ? 112 : 111; // rocblas_operation_none=111, transpose=112
+        const int transb = (op == 2) ? 112 : 111;
+        const int lda = (op == 1) ? static_cast<int>(K) : static_cast<int>(N);
+        const int ldb = (op == 2) ? static_cast<int>(M) : static_cast<int>(K);
+        const int ldc = static_cast<int>(N);
+
+        int rc = hip_.rocblas_sgemm(
+            dev.cublas_handle, transa, transb,
+            static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+            &alpha, reinterpret_cast<const float*>(dB), lda,
+            reinterpret_cast<const float*>(dev.raw_scratch_a), ldb,
+            &beta, reinterpret_cast<float*>(dev.raw_scratch_c), ldc);
+        if (rc != 0) return false;
+        return hip_.hipMemcpy(C, dev.raw_scratch_c, bytes_c, 2) == 0;
+    }
+
+    bool gemm_opencl(
+        GpuDevice& dev, int op, const float* A, const float* B, float* C,
+        size_t M, size_t N, size_t K, size_t bytes_a, size_t bytes_b, size_t bytes_c,
+        bool accumulate, uint64_t engine_uid, uint64_t weights_version, bool cache_b
+    ) {
+        if (!cl_.ok || !dev.cl_ctx || !dev.cl_queue) return false;
+        void* ker = (op == 0) ? dev.cl_ker_nn : ((op == 1) ? dev.cl_ker_nt : dev.cl_ker_tn);
+        if (!ker) return false;
+
+        CachedVramBuf* cached = nullptr;
+        bool need_upload_b = true;
+        if (cache_b) {
+            cached = find_or_prepare_weight_slot(dev, engine_uid, B, bytes_b, weights_version, need_upload_b);
+        }
+        if (!ensure_cl_scratch(dev, bytes_a, bytes_b, bytes_c, cached == nullptr)) return false;
+
+        void* dB = cached ? cached->raw_ptr : dev.raw_scratch_b;
+        if (cl_.clEnqueueWriteBuffer(dev.cl_queue, dev.raw_scratch_a, CL_TRUE_V, 0, bytes_a, A, 0, nullptr, nullptr) != 0) {
+            return false;
+        }
+        if (need_upload_b) {
+            if (cl_.clEnqueueWriteBuffer(dev.cl_queue, dB, CL_TRUE_V, 0, bytes_b, B, 0, nullptr, nullptr) != 0) {
+                return false;
+            }
+            if (cached) cached->version = weights_version;
+        }
+        if (accumulate) {
+            if (cl_.clEnqueueWriteBuffer(dev.cl_queue, dev.raw_scratch_c, CL_TRUE_V, 0, bytes_c, C, 0, nullptr, nullptr) != 0) {
+                return false;
+            }
+        }
+
+        const uint32_t m_u = static_cast<uint32_t>(M);
+        const uint32_t n_u = static_cast<uint32_t>(N);
+        const uint32_t k_u = static_cast<uint32_t>(K);
+        const float beta = accumulate ? 1.0f : 0.0f;
+
+        if (cl_.clSetKernelArg(ker, 0, sizeof(void*), &dev.raw_scratch_a) != 0 ||
+            cl_.clSetKernelArg(ker, 1, sizeof(void*), &dB) != 0 ||
+            cl_.clSetKernelArg(ker, 2, sizeof(void*), &dev.raw_scratch_c) != 0 ||
+            cl_.clSetKernelArg(ker, 3, sizeof(uint32_t), &m_u) != 0 ||
+            cl_.clSetKernelArg(ker, 4, sizeof(uint32_t), &n_u) != 0 ||
+            cl_.clSetKernelArg(ker, 5, sizeof(uint32_t), &k_u) != 0 ||
+            cl_.clSetKernelArg(ker, 6, sizeof(float), &beta) != 0) {
+            return false;
+        }
+
+        const size_t ts = dev.cl_tile > 0 ? dev.cl_tile : 16;
+        const size_t local[2] = {ts, ts};
+        const size_t global[2] = {
+            ((N + ts - 1) / ts) * ts,
+            ((M + ts - 1) / ts) * ts
+        };
+        if (cl_.clEnqueueNDRangeKernel(dev.cl_queue, ker, 2, nullptr, global, local, 0, nullptr, nullptr) != 0) {
+            return false;
+        }
+        return cl_.clEnqueueReadBuffer(dev.cl_queue, dev.raw_scratch_c, CL_TRUE_V, 0, bytes_c, C, 0, nullptr, nullptr) == 0;
+    }
+
+    static std::vector<std::string> candidate_cuda_libs() {
+#if defined(_WIN32)
+        return {"nvcuda.dll"};
+#elif defined(__APPLE__)
+        return {};
+#else
+        return {"libcuda.so.1", "libcuda.so"};
+#endif
+    }
+
+    static std::vector<std::string> candidate_cublas_libs() {
+        std::vector<std::string> libs;
+        const char* cuda_path = std::getenv("CUDA_PATH");
+        const char* cuda_home = std::getenv("CUDA_HOME");
+#if defined(_WIN32)
+        if (cuda_path && *cuda_path) {
+            libs.push_back(std::string(cuda_path) + "\\bin\\cublas64_12.dll");
+            libs.push_back(std::string(cuda_path) + "\\bin\\cublas64_11.dll");
+        }
+        libs.push_back("cublas64_12.dll");
+        libs.push_back("cublas64_11.dll");
+        libs.push_back("cublas64_10.dll");
+        libs.push_back("cublas.dll");
+#else
+        for (const char* base : {cuda_path, cuda_home, "/usr/local/cuda"}) {
+            if (base && *base) {
+                libs.push_back(std::string(base) + "/lib64/libcublas.so.12");
+                libs.push_back(std::string(base) + "/lib64/libcublas.so.11");
+                libs.push_back(std::string(base) + "/lib64/libcublas.so");
+            }
+        }
+        libs.push_back("libcublas.so.12");
+        libs.push_back("libcublas.so.11");
+        libs.push_back("libcublas.so");
+#endif
+        return libs;
+    }
+
+    static std::vector<std::string> candidate_hip_libs() {
+        std::vector<std::string> libs;
+#if defined(_WIN32)
+        libs.push_back("amdhip64_6.dll");
+        libs.push_back("amdhip64.dll");
+#elif defined(__linux__)
+        const char* rocm = std::getenv("ROCM_PATH");
+        if (rocm && *rocm) {
+            libs.push_back(std::string(rocm) + "/lib/libamdhip64.so");
+        }
+        libs.push_back("libamdhip64.so.6");
+        libs.push_back("libamdhip64.so.5");
+        libs.push_back("libamdhip64.so");
+        libs.push_back("/opt/rocm/lib/libamdhip64.so");
+#endif
+        return libs;
+    }
+
+    static std::vector<std::string> candidate_rocblas_libs() {
+        std::vector<std::string> libs;
+#if defined(_WIN32)
+        libs.push_back("rocblas.dll");
+#elif defined(__linux__)
+        const char* rocm = std::getenv("ROCM_PATH");
+        if (rocm && *rocm) {
+            libs.push_back(std::string(rocm) + "/lib/librocblas.so");
+        }
+        libs.push_back("librocblas.so.4");
+        libs.push_back("librocblas.so");
+        libs.push_back("/opt/rocm/lib/librocblas.so");
+#endif
+        return libs;
+    }
+
+    static std::vector<std::string> candidate_opencl_libs() {
+#if defined(_WIN32)
+        return {"OpenCL.dll"};
+#elif defined(__APPLE__)
+        return {"/System/Library/Frameworks/OpenCL.framework/OpenCL", "libOpenCL.dylib"};
+#else
+        return {"libOpenCL.so.1", "libOpenCL.so"};
+#endif
+    }
+
+    void init_cuda(std::unordered_map<std::string, int>& seen_budget) {
+        for (const auto& name : candidate_cuda_libs()) {
+            if ((cuda_.lib_cuda = open_dyn_lib(name.c_str())) != nullptr) break;
+        }
+        if (!cuda_.lib_cuda) return;
+        cuda_lib_detected_ = true;
+
+        for (const auto& name : candidate_cublas_libs()) {
+            if ((cuda_.lib_cublas = open_dyn_lib(name.c_str())) != nullptr) break;
+        }
+        if (!cuda_.lib_cublas) return;
+
+        cuda_.cuInit = load_dyn_sym<decltype(cuda_.cuInit)>(cuda_.lib_cuda, "cuInit");
+        cuda_.cuDeviceGetCount = load_dyn_sym<decltype(cuda_.cuDeviceGetCount)>(cuda_.lib_cuda, "cuDeviceGetCount");
+        cuda_.cuDeviceGet = load_dyn_sym<decltype(cuda_.cuDeviceGet)>(cuda_.lib_cuda, "cuDeviceGet");
+        cuda_.cuDeviceGetName = load_dyn_sym<decltype(cuda_.cuDeviceGetName)>(cuda_.lib_cuda, "cuDeviceGetName");
+        cuda_.cuDeviceTotalMem = load_dyn_sym<decltype(cuda_.cuDeviceTotalMem)>(cuda_.lib_cuda, "cuDeviceTotalMem_v2");
+        if (!cuda_.cuDeviceTotalMem) {
+            cuda_.cuDeviceTotalMem = load_dyn_sym<decltype(cuda_.cuDeviceTotalMem)>(cuda_.lib_cuda, "cuDeviceTotalMem");
+        }
+        cuda_.cuDeviceGetAttribute = load_dyn_sym<decltype(cuda_.cuDeviceGetAttribute)>(cuda_.lib_cuda, "cuDeviceGetAttribute");
+        cuda_.cuDevicePrimaryCtxRetain = load_dyn_sym<decltype(cuda_.cuDevicePrimaryCtxRetain)>(cuda_.lib_cuda, "cuDevicePrimaryCtxRetain");
+        cuda_.cuCtxSetCurrent = load_dyn_sym<decltype(cuda_.cuCtxSetCurrent)>(cuda_.lib_cuda, "cuCtxSetCurrent");
+        cuda_.cuMemGetInfo = load_dyn_sym<decltype(cuda_.cuMemGetInfo)>(cuda_.lib_cuda, "cuMemGetInfo_v2");
+        if (!cuda_.cuMemGetInfo) {
+            cuda_.cuMemGetInfo = load_dyn_sym<decltype(cuda_.cuMemGetInfo)>(cuda_.lib_cuda, "cuMemGetInfo");
+        }
+        cuda_.cuMemAlloc = load_dyn_sym<decltype(cuda_.cuMemAlloc)>(cuda_.lib_cuda, "cuMemAlloc_v2");
+        if (!cuda_.cuMemAlloc) cuda_.cuMemAlloc = load_dyn_sym<decltype(cuda_.cuMemAlloc)>(cuda_.lib_cuda, "cuMemAlloc");
+        cuda_.cuMemFree = load_dyn_sym<decltype(cuda_.cuMemFree)>(cuda_.lib_cuda, "cuMemFree_v2");
+        if (!cuda_.cuMemFree) cuda_.cuMemFree = load_dyn_sym<decltype(cuda_.cuMemFree)>(cuda_.lib_cuda, "cuMemFree");
+        cuda_.cuMemcpyHtoD = load_dyn_sym<decltype(cuda_.cuMemcpyHtoD)>(cuda_.lib_cuda, "cuMemcpyHtoD_v2");
+        if (!cuda_.cuMemcpyHtoD) cuda_.cuMemcpyHtoD = load_dyn_sym<decltype(cuda_.cuMemcpyHtoD)>(cuda_.lib_cuda, "cuMemcpyHtoD");
+        cuda_.cuMemcpyDtoH = load_dyn_sym<decltype(cuda_.cuMemcpyDtoH)>(cuda_.lib_cuda, "cuMemcpyDtoH_v2");
+        if (!cuda_.cuMemcpyDtoH) cuda_.cuMemcpyDtoH = load_dyn_sym<decltype(cuda_.cuMemcpyDtoH)>(cuda_.lib_cuda, "cuMemcpyDtoH");
+        cuda_.cuCtxSynchronize = load_dyn_sym<decltype(cuda_.cuCtxSynchronize)>(cuda_.lib_cuda, "cuCtxSynchronize");
+
+        cuda_.cublasCreate = load_dyn_sym<decltype(cuda_.cublasCreate)>(cuda_.lib_cublas, "cublasCreate_v2");
+        cuda_.cublasSetMathMode = load_dyn_sym<decltype(cuda_.cublasSetMathMode)>(cuda_.lib_cublas, "cublasSetMathMode");
+        cuda_.cublasSgemm = load_dyn_sym<decltype(cuda_.cublasSgemm)>(cuda_.lib_cublas, "cublasSgemm_v2");
+
+        if (!cuda_.cuInit || !cuda_.cuDeviceGetCount || !cuda_.cuDeviceGet ||
+            !cuda_.cuDevicePrimaryCtxRetain || !cuda_.cuCtxSetCurrent ||
+            !cuda_.cuMemAlloc || !cuda_.cuMemFree || !cuda_.cuMemcpyHtoD || !cuda_.cuMemcpyDtoH ||
+            !cuda_.cublasCreate || !cuda_.cublasSgemm) {
+            return;
+        }
+        if (cuda_.cuInit(0) != 0) return;
+        int count = 0;
+        if (cuda_.cuDeviceGetCount(&count) != 0 || count <= 0) return;
+
+        cuda_.ok = true;
+        for (int i = 0; i < count; ++i) {
+            int cu_dev = 0;
+            if (cuda_.cuDeviceGet(&cu_dev, i) != 0) continue;
+            void* ctx = nullptr;
+            if (cuda_.cuDevicePrimaryCtxRetain(&ctx, cu_dev) != 0 || !ctx) continue;
+            if (cuda_.cuCtxSetCurrent(ctx) != 0) continue;
+            void* bh = nullptr;
+            if (cuda_.cublasCreate(&bh) != 0 || !bh) continue;
+
+            int sm_major = 0, sm_minor = 0, mp_count = 0;
+            if (cuda_.cuDeviceGetAttribute) {
+                cuda_.cuDeviceGetAttribute(&mp_count, 16, cu_dev); // MULTIPROCESSOR_COUNT
+                cuda_.cuDeviceGetAttribute(&sm_major, 75, cu_dev); // COMPUTE_CAPABILITY_MAJOR
+                cuda_.cuDeviceGetAttribute(&sm_minor, 76, cu_dev); // COMPUTE_CAPABILITY_MINOR
+            }
+            if (cuda_.cublasSetMathMode) {
+                if (sm_major >= 8) {
+                    (void)cuda_.cublasSetMathMode(bh, 3); // CUBLAS_TF32_TENSOR_OP_MATH
+                } else if (sm_major >= 7) {
+                    (void)cuda_.cublasSetMathMode(bh, 1); // CUBLAS_TENSOR_OP_MATH
+                }
+            }
+
+            char nbuf[256] = {};
+            if (cuda_.cuDeviceGetName) cuda_.cuDeviceGetName(nbuf, sizeof(nbuf) - 1, cu_dev);
+            size_t total_bytes = 0, free_bytes = 0;
+            if (cuda_.cuDeviceTotalMem) cuda_.cuDeviceTotalMem(&total_bytes, cu_dev);
+            if (cuda_.cuMemGetInfo) cuda_.cuMemGetInfo(&free_bytes, &total_bytes);
+
+            auto dev = std::make_unique<GpuDevice>();
+            dev->global_index = static_cast<int>(devices_.size());
+            dev->backend_index = i;
+            dev->kind = BackendKind::Cuda;
+            dev->backend_label = "CUDA/cuBLAS";
+            dev->name = trim_str(nbuf);
+            if (dev->name.empty()) dev->name = "NVIDIA CUDA GPU #" + std::to_string(i);
+            dev->vendor = "NVIDIA";
+            dev->compute_units = mp_count > 0 ? static_cast<uint32_t>(mp_count) : 16U;
+            dev->vram_total_mb = total_bytes / (1024ULL * 1024ULL);
+            dev->vram_free_mb = free_bytes / (1024ULL * 1024ULL);
+            dev->perf_score = std::max(8.0, static_cast<double>(dev->compute_units) * (sm_major >= 8 ? 2.0 : 1.5));
+            dev->cu_dev = cu_dev;
+            dev->cu_ctx = ctx;
+            dev->cublas_handle = bh;
+
+            std::string dedup_k = normalize_gpu_name_key(dev->name) + "|" + std::to_string(dev->vram_total_mb / 64ULL);
+            seen_budget[dedup_k] += 1;
+            devices_.push_back(std::move(dev));
+        }
+    }
+
+    void init_hip(std::unordered_map<std::string, int>& seen_budget) {
+        for (const auto& name : candidate_hip_libs()) {
+            if ((hip_.lib_hip = open_dyn_lib(name.c_str())) != nullptr) break;
+        }
+        if (!hip_.lib_hip) return;
+        hip_lib_detected_ = true;
+
+        for (const auto& name : candidate_rocblas_libs()) {
+            if ((hip_.lib_rocblas = open_dyn_lib(name.c_str())) != nullptr) break;
+        }
+        if (!hip_.lib_rocblas) return;
+
+        hip_.hipGetDeviceCount = load_dyn_sym<decltype(hip_.hipGetDeviceCount)>(hip_.lib_hip, "hipGetDeviceCount");
+        hip_.hipSetDevice = load_dyn_sym<decltype(hip_.hipSetDevice)>(hip_.lib_hip, "hipSetDevice");
+        hip_.hipDeviceGetName = load_dyn_sym<decltype(hip_.hipDeviceGetName)>(hip_.lib_hip, "hipDeviceGetName");
+        hip_.hipDeviceGetAttribute = load_dyn_sym<decltype(hip_.hipDeviceGetAttribute)>(hip_.lib_hip, "hipDeviceGetAttribute");
+        hip_.hipMemGetInfo = load_dyn_sym<decltype(hip_.hipMemGetInfo)>(hip_.lib_hip, "hipMemGetInfo");
+        hip_.hipMalloc = load_dyn_sym<decltype(hip_.hipMalloc)>(hip_.lib_hip, "hipMalloc");
+        hip_.hipFree = load_dyn_sym<decltype(hip_.hipFree)>(hip_.lib_hip, "hipFree");
+        hip_.hipMemcpy = load_dyn_sym<decltype(hip_.hipMemcpy)>(hip_.lib_hip, "hipMemcpy");
+        hip_.hipDeviceSynchronize = load_dyn_sym<decltype(hip_.hipDeviceSynchronize)>(hip_.lib_hip, "hipDeviceSynchronize");
+        hip_.rocblas_create_handle = load_dyn_sym<decltype(hip_.rocblas_create_handle)>(hip_.lib_rocblas, "rocblas_create_handle");
+        hip_.rocblas_sgemm = load_dyn_sym<decltype(hip_.rocblas_sgemm)>(hip_.lib_rocblas, "rocblas_sgemm");
+
+        if (!hip_.hipGetDeviceCount || !hip_.hipSetDevice || !hip_.hipMalloc ||
+            !hip_.hipFree || !hip_.hipMemcpy || !hip_.rocblas_create_handle || !hip_.rocblas_sgemm) {
+            return;
+        }
+        int count = 0;
+        if (hip_.hipGetDeviceCount(&count) != 0 || count <= 0) return;
+
+        hip_.ok = true;
+        for (int i = 0; i < count; ++i) {
+            if (hip_.hipSetDevice(i) != 0) continue;
+            void* bh = nullptr;
+            if (hip_.rocblas_create_handle(&bh) != 0 || !bh) continue;
+
+            char nbuf[256] = {};
+            if (hip_.hipDeviceGetName) hip_.hipDeviceGetName(nbuf, sizeof(nbuf) - 1, i);
+            int cu = 0;
+            if (hip_.hipDeviceGetAttribute) hip_.hipDeviceGetAttribute(&cu, 16, i);
+            size_t free_bytes = 0, total_bytes = 0;
+            if (hip_.hipMemGetInfo) hip_.hipMemGetInfo(&free_bytes, &total_bytes);
+
+            std::string gname = trim_str(nbuf);
+            if (gname.empty()) gname = "AMD Radeon HIP GPU #" + std::to_string(i);
+            uint64_t tot_mb = total_bytes / (1024ULL * 1024ULL);
+            std::string dedup_k = normalize_gpu_name_key(gname) + "|" + std::to_string(tot_mb / 64ULL);
+            auto it = seen_budget.find(dedup_k);
+            if (it != seen_budget.end() && it->second > 0) {
+                it->second -= 1;
+                continue;
+            }
+
+            auto dev = std::make_unique<GpuDevice>();
+            dev->global_index = static_cast<int>(devices_.size());
+            dev->backend_index = i;
+            dev->kind = BackendKind::Hip;
+            dev->backend_label = "ROCm/HIP";
+            dev->name = std::move(gname);
+            dev->vendor = "AMD";
+            dev->compute_units = cu > 0 ? static_cast<uint32_t>(cu) : 16U;
+            dev->vram_total_mb = tot_mb;
+            dev->vram_free_mb = free_bytes / (1024ULL * 1024ULL);
+            dev->perf_score = std::max(6.0, static_cast<double>(dev->compute_units) * 1.4);
+            dev->cublas_handle = bh;
+            seen_budget[dedup_k] += 1;
+            devices_.push_back(std::move(dev));
+        }
+    }
+
+    static std::string build_opencl_sgemm_src(size_t ts) {
+        std::ostringstream ss;
+        ss << "#define TS " << ts << "\n"
+           << R"CL(
+__kernel void lityx_sgemm_nn(
+    __global const float* A, __global const float* B, __global float* C,
+    const uint M, const uint N, const uint K, const float beta)
+{
+    __local float Asub[TS][TS + 1];
+    __local float Bsub[TS][TS + 1];
+    const uint col = get_group_id(0) * TS + get_local_id(0);
+    const uint row = get_group_id(1) * TS + get_local_id(1);
+    const uint lx = get_local_id(0);
+    const uint ly = get_local_id(1);
+    float acc = 0.0f;
+    const uint num_tiles = (K + TS - 1U) / TS;
+    for (uint t = 0; t < num_tiles; ++t) {
+        const uint ak = t * TS + lx;
+        const uint bk = t * TS + ly;
+        Asub[ly][lx] = (row < M && ak < K) ? A[row * K + ak] : 0.0f;
+        Bsub[ly][lx] = (bk < K && col < N) ? B[bk * N + col] : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint k = 0; k < TS; ++k) {
+            acc = fma(Asub[ly][k], Bsub[k][lx], acc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (row < M && col < N) {
+        const uint idx = row * N + col;
+        C[idx] = (beta != 0.0f) ? (acc + beta * C[idx]) : acc;
+    }
+}
+
+__kernel void lityx_sgemm_nt(
+    __global const float* A, __global const float* B, __global float* C,
+    const uint M, const uint N, const uint K, const float beta)
+{
+    __local float Asub[TS][TS + 1];
+    __local float Bsub[TS][TS + 1];
+    const uint col = get_group_id(0) * TS + get_local_id(0);
+    const uint row = get_group_id(1) * TS + get_local_id(1);
+    const uint lx = get_local_id(0);
+    const uint ly = get_local_id(1);
+    float acc = 0.0f;
+    const uint num_tiles = (K + TS - 1U) / TS;
+    for (uint t = 0; t < num_tiles; ++t) {
+        const uint k_base = t * TS;
+        const uint ak = k_base + lx;
+        Asub[ly][lx] = (row < M && ak < K) ? A[row * K + ak] : 0.0f;
+        // Load coalesced along B[col_tile, k_base + lx] stored transposed in Bsub
+        const uint b_row_col = get_group_id(0) * TS + ly;
+        const uint b_col_k = k_base + lx;
+        Bsub[lx][ly] = (b_row_col < N && b_col_k < K) ? B[b_row_col * K + b_col_k] : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint k = 0; k < TS; ++k) {
+            acc = fma(Asub[ly][k], Bsub[k][lx], acc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (row < M && col < N) {
+        const uint idx = row * N + col;
+        C[idx] = (beta != 0.0f) ? (acc + beta * C[idx]) : acc;
+    }
+}
+
+__kernel void lityx_sgemm_tn(
+    __global const float* A, __global const float* B, __global float* C,
+    const uint M, const uint N, const uint K, const float beta)
+{
+    __local float Asub[TS][TS + 1];
+    __local float Bsub[TS][TS + 1];
+    const uint col = get_group_id(0) * TS + get_local_id(0);
+    const uint row = get_group_id(1) * TS + get_local_id(1);
+    const uint lx = get_local_id(0);
+    const uint ly = get_local_id(1);
+    float acc = 0.0f;
+    const uint num_tiles = (K + TS - 1U) / TS;
+    for (uint t = 0; t < num_tiles; ++t) {
+        const uint k_base = t * TS;
+        const uint a_row_k = k_base + ly;
+        const uint a_col_m = get_group_id(1) * TS + lx;
+        Asub[lx][ly] = (a_row_k < K && a_col_m < M) ? A[a_row_k * M + a_col_m] : 0.0f;
+        const uint bk = k_base + ly;
+        Bsub[ly][lx] = (bk < K && col < N) ? B[bk * N + col] : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint k = 0; k < TS; ++k) {
+            acc = fma(Asub[ly][k], Bsub[k][lx], acc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (row < M && col < N) {
+        const uint idx = row * N + col;
+        C[idx] = (beta != 0.0f) ? (acc + beta * C[idx]) : acc;
+    }
+}
+)CL";
+        return ss.str();
+    }
+
+    void init_opencl(std::unordered_map<std::string, int> seen_budget) {
+        for (const auto& name : candidate_opencl_libs()) {
+            if ((cl_.lib_cl = open_dyn_lib(name.c_str())) != nullptr) break;
+        }
+        if (!cl_.lib_cl) return;
+        opencl_lib_detected_ = true;
+
+        cl_.clGetPlatformIDs = load_dyn_sym<decltype(cl_.clGetPlatformIDs)>(cl_.lib_cl, "clGetPlatformIDs");
+        cl_.clGetDeviceIDs = load_dyn_sym<decltype(cl_.clGetDeviceIDs)>(cl_.lib_cl, "clGetDeviceIDs");
+        cl_.clGetDeviceInfo = load_dyn_sym<decltype(cl_.clGetDeviceInfo)>(cl_.lib_cl, "clGetDeviceInfo");
+        cl_.clCreateContext = load_dyn_sym<decltype(cl_.clCreateContext)>(cl_.lib_cl, "clCreateContext");
+        cl_.clCreateCommandQueue = load_dyn_sym<decltype(cl_.clCreateCommandQueue)>(cl_.lib_cl, "clCreateCommandQueue");
+        cl_.clCreateBuffer = load_dyn_sym<decltype(cl_.clCreateBuffer)>(cl_.lib_cl, "clCreateBuffer");
+        cl_.clReleaseMemObject = load_dyn_sym<decltype(cl_.clReleaseMemObject)>(cl_.lib_cl, "clReleaseMemObject");
+        cl_.clEnqueueWriteBuffer = load_dyn_sym<decltype(cl_.clEnqueueWriteBuffer)>(cl_.lib_cl, "clEnqueueWriteBuffer");
+        cl_.clEnqueueReadBuffer = load_dyn_sym<decltype(cl_.clEnqueueReadBuffer)>(cl_.lib_cl, "clEnqueueReadBuffer");
+        cl_.clCreateProgramWithSource = load_dyn_sym<decltype(cl_.clCreateProgramWithSource)>(cl_.lib_cl, "clCreateProgramWithSource");
+        cl_.clBuildProgram = load_dyn_sym<decltype(cl_.clBuildProgram)>(cl_.lib_cl, "clBuildProgram");
+        cl_.clCreateKernel = load_dyn_sym<decltype(cl_.clCreateKernel)>(cl_.lib_cl, "clCreateKernel");
+        cl_.clSetKernelArg = load_dyn_sym<decltype(cl_.clSetKernelArg)>(cl_.lib_cl, "clSetKernelArg");
+        cl_.clEnqueueNDRangeKernel = load_dyn_sym<decltype(cl_.clEnqueueNDRangeKernel)>(cl_.lib_cl, "clEnqueueNDRangeKernel");
+        cl_.clFinish = load_dyn_sym<decltype(cl_.clFinish)>(cl_.lib_cl, "clFinish");
+
+        if (!cl_.clGetPlatformIDs || !cl_.clGetDeviceIDs || !cl_.clGetDeviceInfo ||
+            !cl_.clCreateContext || !cl_.clCreateCommandQueue || !cl_.clCreateBuffer ||
+            !cl_.clReleaseMemObject || !cl_.clEnqueueWriteBuffer || !cl_.clEnqueueReadBuffer ||
+            !cl_.clCreateProgramWithSource || !cl_.clBuildProgram || !cl_.clCreateKernel ||
+            !cl_.clSetKernelArg || !cl_.clEnqueueNDRangeKernel) {
+            return;
+        }
+
+        uint32_t num_platforms = 0;
+        if (cl_.clGetPlatformIDs(0, nullptr, &num_platforms) != 0 || num_platforms == 0) return;
+        std::vector<void*> platforms(num_platforms);
+        if (cl_.clGetPlatformIDs(num_platforms, platforms.data(), nullptr) != 0) return;
+
+        int cl_idx = 0;
+        cl_.ok = true;
+        for (void* plat : platforms) {
+            uint32_t num_devs = 0;
+            // CL_DEVICE_TYPE_GPU = 4
+            if (cl_.clGetDeviceIDs(plat, 4ULL, 0, nullptr, &num_devs) != 0 || num_devs == 0) continue;
+            std::vector<void*> devs(num_devs);
+            if (cl_.clGetDeviceIDs(plat, 4ULL, num_devs, devs.data(), nullptr) != 0) continue;
+
+            for (void* cld : devs) {
+                char nbuf[256] = {};
+                char vbuf[128] = {};
+                uint32_t cus = 0;
+                uint64_t gmem = 0;
+                size_t max_wg = 256;
+                cl_.clGetDeviceInfo(cld, 0x102B, sizeof(nbuf) - 1, nbuf, nullptr); // CL_DEVICE_NAME
+                cl_.clGetDeviceInfo(cld, 0x102C, sizeof(vbuf) - 1, vbuf, nullptr); // CL_DEVICE_VENDOR
+                cl_.clGetDeviceInfo(cld, 0x1002, sizeof(cus), &cus, nullptr);      // CL_DEVICE_MAX_COMPUTE_UNITS
+                cl_.clGetDeviceInfo(cld, 0x101F, sizeof(gmem), &gmem, nullptr);    // CL_DEVICE_GLOBAL_MEM_SIZE
+                cl_.clGetDeviceInfo(cld, 0x1004, sizeof(max_wg), &max_wg, nullptr);// CL_DEVICE_MAX_WORK_GROUP_SIZE
+
+                std::string gname = trim_str(nbuf);
+                if (gname.empty()) gname = "OpenCL GPU #" + std::to_string(cl_idx);
+                uint64_t tot_mb = gmem / (1024ULL * 1024ULL);
+                std::string dedup_k = normalize_gpu_name_key(gname) + "|" + std::to_string(tot_mb / 64ULL);
+                auto it = seen_budget.find(dedup_k);
+                if (it != seen_budget.end() && it->second > 0) {
+                    it->second -= 1;
+                    ++cl_idx;
+                    continue;
+                }
+
+                int err = 0;
+                void* ctx = cl_.clCreateContext(nullptr, 1, &cld, nullptr, nullptr, &err);
+                if (!ctx || err != 0) { ++cl_idx; continue; }
+                void* q = cl_.clCreateCommandQueue(ctx, cld, 0, &err);
+                if (!q || err != 0) { ++cl_idx; continue; }
+
+                const size_t ts = (max_wg >= 256) ? 16 : ((max_wg >= 64) ? 8 : 4);
+                std::string src = build_opencl_sgemm_src(ts);
+                const char* src_ptr = src.c_str();
+                const size_t src_len = src.size();
+                void* prog = cl_.clCreateProgramWithSource(ctx, 1, &src_ptr, &src_len, &err);
+                if (!prog || err != 0) { ++cl_idx; continue; }
+                if (cl_.clBuildProgram(prog, 1, &cld, "-cl-mad-enable -cl-fast-relaxed-math", nullptr, nullptr) != 0) {
+                    if (cl_.clBuildProgram(prog, 1, &cld, "", nullptr, nullptr) != 0) {
+                        ++cl_idx;
+                        continue;
+                    }
+                }
+                void* k_nn = cl_.clCreateKernel(prog, "lityx_sgemm_nn", &err);
+                void* k_nt = cl_.clCreateKernel(prog, "lityx_sgemm_nt", &err);
+                void* k_tn = cl_.clCreateKernel(prog, "lityx_sgemm_tn", &err);
+                if (!k_nn || !k_nt || !k_tn) { ++cl_idx; continue; }
+
+                auto dev = std::make_unique<GpuDevice>();
+                dev->global_index = static_cast<int>(devices_.size());
+                dev->backend_index = cl_idx++;
+                dev->kind = BackendKind::OpenCL;
+                dev->backend_label = "OpenCL";
+                dev->name = std::move(gname);
+                std::string vstr = trim_str(vbuf);
+                if (vstr.find("Advanced Micro Devices") != std::string::npos || vstr.find("AMD") != std::string::npos) vstr = "AMD";
+                else if (vstr.find("NVIDIA") != std::string::npos) vstr = "NVIDIA";
+                else if (vstr.find("Intel") != std::string::npos) vstr = "Intel";
+                else if (vstr.find("Apple") != std::string::npos) vstr = "Apple";
+                dev->vendor = vstr.empty() ? "GPU" : vstr;
+                dev->compute_units = cus > 0 ? cus : 8U;
+                dev->vram_total_mb = tot_mb;
+                dev->vram_free_mb = tot_mb;
+                dev->perf_score = std::max(3.5, static_cast<double>(dev->compute_units) * 0.75);
+                dev->cl_dev = cld;
+                dev->cl_ctx = ctx;
+                dev->cl_queue = q;
+                dev->cl_prog = prog;
+                dev->cl_ker_nn = k_nn;
+                dev->cl_ker_nt = k_nt;
+                dev->cl_ker_tn = k_tn;
+                dev->cl_tile = ts;
+                devices_.push_back(std::move(dev));
+            }
+        }
+    }
+
+    void init() {
+        std::unordered_map<std::string, int> seen_budget;
+        init_cuda(seen_budget);
+        init_hip(seen_budget);
+        init_opencl(seen_budget);
+
+        if (devices_.empty()) {
+            summary_backend_ = "None";
+            return;
+        }
+        std::set<std::string> bset;
+        for (const auto& d : devices_) bset.insert(d->backend_label);
+        summary_backend_.clear();
+        for (const auto& b : bset) {
+            if (!summary_backend_.empty()) summary_backend_ += " + ";
+            summary_backend_ += b;
+        }
+    }
+};
+
+struct ActiveEngineGpuContext {
+    uint64_t engine_uid = 0;
+    const std::atomic<uint64_t>* weights_version = nullptr;
+    GpuCluster::GpuDevice* device = nullptr;
+};
+
+static thread_local ActiveEngineGpuContext g_tls_gpu_ctx{};
+
+static std::atomic<uint64_t> g_next_engine_uid{1};
+
+// ============================================================================
+// Runtime Handle Registry (shared_ptr + Exception-Safe Helpers for extern "C")
+// ============================================================================
+using EnginePtr = std::shared_ptr<LityxNeuralEngine>;
+std::mutex g_ai_registry_mu;
+uint64_t g_next_ai_id = 1;
+std::unordered_map<uint64_t, EnginePtr> g_ai_models;
+
+EnginePtr find_engine(uint64_t id) {
+    std::lock_guard<std::mutex> lock(g_ai_registry_mu);
+    auto it = g_ai_models.find(id);
+    return (it == g_ai_models.end()) ? nullptr : it->second;
+}
+
+std::mutex g_default_trainer_mu;
+EnginePtr g_default_trainer;
+
+EnginePtr get_default_trainer_locked() {
+    if (!g_default_trainer) {
+        g_default_trainer = std::make_shared<LityxNeuralEngine>("lityx-trainer", "auto");
+    }
+    return g_default_trainer;
+}
+
+LityxStrSlice make_c_slice(const std::string& s) {
+    if (s.empty()) return {nullptr, 0};
+    auto* buf = static_cast<uint8_t*>(std::malloc(s.size() + 1));
+    if (!buf) return {nullptr, 0};
+    std::memcpy(buf, s.data(), s.size());
+    buf[s.size()] = '\0';
+    return {buf, s.size()};
+}
+
+std::string c_bytes_to_str(const uint8_t* ptr, size_t len) {
+    if (!ptr || len == 0) return {};
+    return std::string(reinterpret_cast<const char*>(ptr), len);
+}
+
+} // namespace
+
+// ============================================================================
+// ThreadPool
+// ============================================================================
+ThreadPool::ThreadPool(uint32_t num_threads) {
+    uint32_t n = num_threads > 1 ? (num_threads - 1) : 0;
+    workers_.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const size_t worker_id = static_cast<size_t>(i) + 1;
+        workers_.emplace_back([this, worker_id]() {
+            uint64_t local_gen = 0;
+            while (true) {
+                const std::function<void(size_t, size_t, size_t)>* fn = nullptr;
+                const std::function<void(size_t, size_t)>* tfn = nullptr;
+                size_t total = 0;
+                bool per_thread = false;
+                {
+                    std::unique_lock<std::mutex> lock(mu_);
+                    cv_work_.wait(lock, [&]() { return stop_ || generation_ != local_gen; });
+                    if (stop_) return;
+                    local_gen = generation_;
+                    per_thread = per_thread_mode_;
+                    fn = active_fn_;
+                    tfn = active_thread_fn_;
+                    total = total_items_;
+                }
+
+                const size_t nthreads = workers_.size() + 1;
+                if (per_thread) {
+                    if (tfn) (*tfn)(worker_id, nthreads);
+                } else {
+                    const size_t chunk = std::max<size_t>(1, (total + nthreads * 3 - 1) / (nthreads * 3));
+                    while (true) {
+                        size_t begin = next_idx_.fetch_add(chunk, std::memory_order_relaxed);
+                        if (begin >= total) break;
+                        size_t end = std::min(total, begin + chunk);
+                        (*fn)(worker_id, begin, end);
+                    }
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    if (--active_workers_ == 0) {
+                        cv_done_.notify_one();
+                    }
+                }
+            }
+        });
+    }
+}
+
+ThreadPool::~ThreadPool() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        stop_ = true;
+    }
+    cv_work_.notify_all();
+    for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+    }
+}
+
+void ThreadPool::parallel_for_indexed(size_t total, const std::function<void(size_t, size_t, size_t)>& fn) {
+    if (total == 0) return;
+    if (workers_.empty() || total <= 1) {
+        fn(0, 0, total);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        per_thread_mode_ = false;
+        active_thread_fn_ = nullptr;
+        active_fn_ = &fn;
+        total_items_ = total;
+        next_idx_.store(0, std::memory_order_relaxed);
+        active_workers_ = workers_.size();
+        ++generation_;
+    }
+    cv_work_.notify_all();
+
+    const size_t nthreads = workers_.size() + 1;
+    const size_t chunk = std::max<size_t>(1, (total + nthreads * 3 - 1) / (nthreads * 3));
+    while (true) {
+        size_t begin = next_idx_.fetch_add(chunk, std::memory_order_relaxed);
+        if (begin >= total) break;
+        size_t end = std::min(total, begin + chunk);
+        fn(0, begin, end);
+    }
+
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_done_.wait(lock, [&]() { return active_workers_ == 0; });
+}
+
+void ThreadPool::parallel_for(size_t total, const std::function<void(size_t, size_t)>& fn) {
+    if (total == 0) return;
+    if (workers_.empty() || total <= 1) {
+        fn(0, total);
+        return;
+    }
+    parallel_for_indexed(total, [&](size_t /*worker_id*/, size_t b, size_t e) {
+        fn(b, e);
+    });
+}
+
+void ThreadPool::run_per_thread(const std::function<void(size_t, size_t)>& fn) {
+    if (workers_.empty()) {
+        fn(0, 1);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        per_thread_mode_ = true;
+        active_fn_ = nullptr;
+        active_thread_fn_ = &fn;
+        total_items_ = 0;
+        active_workers_ = workers_.size();
+        ++generation_;
+    }
+    cv_work_.notify_all();
+
+    fn(0, workers_.size() + 1);
+
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_done_.wait(lock, [&]() { return active_workers_ == 0; });
+}
+
+// ============================================================================
+// BpeTokenizer
+// ============================================================================
+BpeTokenizer::BpeTokenizer() {
+    id_to_bytes_.resize(BASE_VOCAB);
+    id_to_bytes_[TOK_PAD] = "";
+    id_to_bytes_[TOK_BOS] = "";
+    id_to_bytes_[TOK_EOS] = "";
+    id_to_bytes_[TOK_USER] = "";
+    id_to_bytes_[TOK_BOT] = "";
+    id_to_bytes_[TOK_SEP] = "";
+    for (uint32_t b = 0; b < 256; ++b) {
+        id_to_bytes_[BYTE_OFFSET + b] = std::string(1, static_cast<char>(b));
+    }
+    rebuild_merge_lookup();
+}
+
+void BpeTokenizer::rebuild_merge_lookup() {
+    merge_lookup_.clear();
+    merge_lookup_.reserve(merges_.size());
+    for (const auto& m : merges_) {
+        uint64_t key = (static_cast<uint64_t>(m.left) << 32) | static_cast<uint64_t>(m.right);
+        merge_lookup_.emplace_back(key, m.merged_id);
+    }
+    std::sort(merge_lookup_.begin(), merge_lookup_.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    const size_t vsz = id_to_bytes_.size();
+    tok_boundary_ok_.assign(vsz, 0);
+    tok_next_pending_.assign(vsz, -1);
+    for (size_t id = 0; id < vsz; ++id) {
+        if (id < NUM_SPECIAL) {
+            tok_boundary_ok_[id] = (id == TOK_EOS) ? 1 : 0;
+            tok_next_pending_[id] = (id == TOK_EOS) ? 0 : -1;
+            continue;
+        }
+        const std::string& bytes = id_to_bytes_[id];
+        if (bytes.empty()) continue;
+        int st = 0;
+        bool ok = true;
+        for (unsigned char b : bytes) {
+            st = utf8_dfa_step(st, static_cast<uint8_t>(b));
+            if (st < 0) {
+                ok = false;
+                break;
+            }
+        }
+        tok_boundary_ok_[id] = ok ? 1 : 0;
+        tok_next_pending_[id] = ok ? static_cast<int8_t>(st) : -1;
+    }
+}
+
+bool BpeTokenizer::token_allowed_at_boundary(uint32_t id) const {
+    if (id >= tok_boundary_ok_.size()) return false;
+    return tok_boundary_ok_[id] != 0;
+}
+
+bool BpeTokenizer::token_valid_with_pending(uint32_t id, int utf8_state, int& next_state) const {
+    if (id >= id_to_bytes_.size()) return false;
+    if (utf8_state <= 0) {
+        if (id < tok_boundary_ok_.size() && tok_boundary_ok_[id] != 0) {
+            next_state = static_cast<int>(tok_next_pending_[id]);
+            return next_state >= 0;
+        }
+        return false;
+    }
+    if (utf8_state > 7) return false;
+    if (id < NUM_SPECIAL) return false;
+    const std::string& bytes = id_to_bytes_[id];
+    if (bytes.empty()) return false;
+    int st = utf8_state;
+    for (unsigned char b : bytes) {
+        st = utf8_dfa_step(st, static_cast<uint8_t>(b));
+        if (st < 0) return false;
+    }
+    next_state = st;
+    return true;
+}
+
+int64_t BpeTokenizer::find_merge(uint32_t a, uint32_t b) const {
+    uint64_t key = (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
+    auto it = std::lower_bound(
+        merge_lookup_.begin(), merge_lookup_.end(), key,
+        [](const auto& entry, uint64_t target) { return entry.first < target; });
+    if (it != merge_lookup_.end() && it->first == key) {
+        return static_cast<int64_t>(it->second);
+    }
+    return -1;
+}
+
+void BpeTokenizer::train(const std::vector<std::string>& corpus, uint32_t max_vocab_size) {
+    id_to_bytes_.resize(BASE_VOCAB);
+    merges_.clear();
+    if (max_vocab_size <= BASE_VOCAB) {
+        rebuild_merge_lookup();
+        return;
+    }
+
+    // Step 1: Collect all valid multi-byte UTF-8 codepoints (Turkish letters, Unicode symbols, etc.)
+    // Pre-merging them as atomic tokens ensures Turkish chars (ı, İ, ö, Ö, ü, Ü, ğ, Ğ, ş, Ş, ç, Ç)
+    // are never broken across BPE subword boundaries or suppressed by byte-level penalties.
+    std::unordered_map<std::string, uint32_t> mb_freq;
+    mb_freq.reserve(512);
+    for (const auto& text : corpus) {
+        for (size_t i = 0; i < text.size();) {
+            unsigned char b0 = static_cast<unsigned char>(text[i]);
+            if (b0 < 0x80U) {
+                ++i;
+                continue;
+            }
+            size_t need = 0;
+            if (b0 >= 0xC2U && b0 <= 0xDFU) need = 2;
+            else if (b0 >= 0xE0U && b0 <= 0xEFU) need = 3;
+            else if (b0 >= 0xF0U && b0 <= 0xF4U) need = 4;
+            if (need > 0 && i + need <= text.size()) {
+                bool ok = true;
+                for (size_t k = 1; k < need; ++k) {
+                    if ((static_cast<unsigned char>(text[i + k]) & 0xC0U) != 0x80U) { ok = false; break; }
+                }
+                if (ok) {
+                    mb_freq[text.substr(i, need)] += 1;
+                    i += need;
+                    continue;
+                }
+            }
+            ++i;
+        }
+    }
+
+    static const char* kTurkishUtf8[] = {
+        "\xC3\xA7", "\xC3\x87", // ç Ç
+        "\xC4\x9F", "\xC4\x9E", // ğ Ğ
+        "\xC4\xB1", "\xC4\xB0", // ı İ
+        "\xC3\xB6", "\xC3\x96", // ö Ö
+        "\xC5\x9F", "\xC5\x9E", // ş Ş
+        "\xC3\xBC", "\xC3\x9C", // ü Ü
+    };
+    const uint32_t total_budget = max_vocab_size - BASE_VOCAB;
+    if (total_budget >= 48) {
+        for (const char* tr_ch : kTurkishUtf8) {
+            auto it = mb_freq.find(tr_ch);
+            if (it == mb_freq.end()) mb_freq.emplace(tr_ch, 1U);
+            else it->second += 1000U;
+        }
+    }
+
+    std::vector<std::pair<uint32_t, std::string>> mb_ranked;
+    mb_ranked.reserve(mb_freq.size());
+    for (const auto& kv : mb_freq) {
+        mb_ranked.emplace_back(kv.second, kv.first);
+    }
+    std::sort(mb_ranked.begin(), mb_ranked.end(),
+              [](const auto& a, const auto& b) {
+                  if (a.first != b.first) return a.first > b.first;
+                  return a.second < b.second;
+              });
+
+    const uint32_t utf8_merge_cap = std::max<uint32_t>(
+        std::min<uint32_t>(total_budget, 24U),
+        (total_budget * 45U) / 100U);
+    std::unordered_map<uint64_t, uint32_t> pre_pair_to_id;
+    std::unordered_map<std::string, uint32_t> utf8_cp_to_id;
+    pre_pair_to_id.reserve(512);
+    utf8_cp_to_id.reserve(512);
+
+    for (const auto& item : mb_ranked) {
+        if (merges_.size() >= utf8_merge_cap || id_to_bytes_.size() >= max_vocab_size) break;
+        const std::string& cp_bytes = item.second;
+        if (cp_bytes.size() < 2) continue;
+        // Ensure intermediate merges + final merge fit in remaining cap
+        if (merges_.size() + (cp_bytes.size() - 1) > utf8_merge_cap ||
+            id_to_bytes_.size() + (cp_bytes.size() - 1) > max_vocab_size) {
+            continue;
+        }
+        uint32_t cur = BYTE_OFFSET + static_cast<uint32_t>(static_cast<unsigned char>(cp_bytes[0]));
+        for (size_t k = 1; k < cp_bytes.size(); ++k) {
+            uint32_t rhs = BYTE_OFFSET + static_cast<uint32_t>(static_cast<unsigned char>(cp_bytes[k]));
+            uint64_t key = (static_cast<uint64_t>(cur) << 32) | static_cast<uint64_t>(rhs);
+            auto it = pre_pair_to_id.find(key);
+            if (it != pre_pair_to_id.end()) {
+                cur = it->second;
+            } else {
+                uint32_t nid = static_cast<uint32_t>(id_to_bytes_.size());
+                id_to_bytes_.push_back(id_to_bytes_[cur] + id_to_bytes_[rhs]);
+                merges_.push_back({cur, rhs, nid});
+                pre_pair_to_id.emplace(key, nid);
+                cur = nid;
+            }
+        }
+        utf8_cp_to_id.emplace(cp_bytes, cur);
+    }
+
+    // Step 2: Split corpus into word-like chunks (keeping leading space with word, GPT-2/Llama BPE style)
+    std::unordered_map<std::string, uint32_t> chunk_freq;
+    chunk_freq.reserve(std::min<size_t>(131072, corpus.size() * 4 + 256));
+    for (const auto& text : corpus) {
+        size_t i = 0;
+        while (i < text.size()) {
+            size_t start = i;
+            if (text[i] == ' ') {
+                ++i;
+                while (i < text.size() && text[i] != ' ' && text[i] != '\n') ++i;
+            } else if (text[i] == '\n') {
+                ++i;
+            } else {
+                while (i < text.size() && text[i] != ' ' && text[i] != '\n') ++i;
+            }
+            if (i - start >= 2 && i - start <= 64) {
+                chunk_freq[text.substr(start, i - start)] += 1;
+            }
+        }
+    }
+
+    std::vector<std::pair<uint32_t, std::string>> ranked;
+    ranked.reserve(chunk_freq.size());
+    for (auto& kv : chunk_freq) {
+        ranked.emplace_back(kv.second, kv.first);
+    }
+    constexpr size_t MAX_BPE_CHUNKS = 16384;
+    if (ranked.size() > MAX_BPE_CHUNKS) {
+        std::nth_element(
+            ranked.begin(),
+            ranked.begin() + static_cast<std::ptrdiff_t>(MAX_BPE_CHUNKS),
+            ranked.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+        ranked.resize(MAX_BPE_CHUNKS);
+    }
+
+    struct WordSeq {
+        std::vector<uint32_t> ids;
+        uint32_t freq = 1;
+    };
+    std::vector<WordSeq> seqs;
+    seqs.reserve(ranked.size());
+    for (const auto& item : ranked) {
+        WordSeq ws;
+        ws.freq = item.first;
+        const std::string& s = item.second;
+        ws.ids.reserve(s.size());
+        for (size_t i = 0; i < s.size();) {
+            unsigned char b0 = static_cast<unsigned char>(s[i]);
+            if (b0 >= 0x80U) {
+                size_t need = (b0 >= 0xC2U && b0 <= 0xDFU) ? 2 :
+                              (b0 >= 0xE0U && b0 <= 0xEFU) ? 3 :
+                              (b0 >= 0xF0U && b0 <= 0xF4U) ? 4 : 0;
+                if (need > 0 && i + need <= s.size()) {
+                    auto it = utf8_cp_to_id.find(s.substr(i, need));
+                    if (it != utf8_cp_to_id.end()) {
+                        ws.ids.push_back(it->second);
+                        i += need;
+                        continue;
+                    }
+                }
+            }
+            ws.ids.push_back(BYTE_OFFSET + static_cast<uint32_t>(b0));
+            ++i;
+        }
+        if (ws.ids.size() >= 2) {
+            seqs.push_back(std::move(ws));
+        }
+    }
+
+    std::unordered_map<uint64_t, uint64_t> pair_counts;
+    pair_counts.reserve(16384);
+    while (id_to_bytes_.size() < max_vocab_size) {
+        pair_counts.clear();
+        for (const auto& ws : seqs) {
+            if (ws.ids.size() < 2) continue;
+            for (size_t i = 0; i + 1 < ws.ids.size(); ++i) {
+                uint64_t key = (static_cast<uint64_t>(ws.ids[i]) << 32) | ws.ids[i + 1];
+                pair_counts[key] += ws.freq;
+            }
+        }
+        if (pair_counts.empty()) break;
+
+        uint64_t best_key = 0;
+        uint64_t best_cnt = 0;
+        for (const auto& kv : pair_counts) {
+            if (kv.second < 2 || kv.second <= best_cnt) continue;
+            uint32_t l = static_cast<uint32_t>(kv.first >> 32);
+            uint32_t r = static_cast<uint32_t>(kv.first & 0xFFFFFFFFU);
+            if (l < id_to_bytes_.size() && r < id_to_bytes_.size() &&
+                id_to_bytes_[l].size() + id_to_bytes_[r].size() <= 24) {
+                // Only merge tokens that form valid UTF-8 sequences (never split multi-byte Turkish chars)
+                if (!is_valid_utf8_bytes(id_to_bytes_[l] + id_to_bytes_[r])) continue;
+                best_cnt = kv.second;
+                best_key = kv.first;
+            }
+        }
+        if (best_cnt < 2) break;
+
+        uint32_t left = static_cast<uint32_t>(best_key >> 32);
+        uint32_t right = static_cast<uint32_t>(best_key & 0xFFFFFFFFU);
+        uint32_t new_id = static_cast<uint32_t>(id_to_bytes_.size());
+        std::string merged_bytes = id_to_bytes_[left] + id_to_bytes_[right];
+
+        id_to_bytes_.push_back(std::move(merged_bytes));
+        merges_.push_back({left, right, new_id});
+
+        for (auto& ws : seqs) {
+            if (ws.ids.size() < 2) continue;
+            bool has_pair = false;
+            for (size_t i = 0; i + 1 < ws.ids.size(); ++i) {
+                if (ws.ids[i] == left && ws.ids[i + 1] == right) {
+                    has_pair = true;
+                    break;
+                }
+            }
+            if (!has_pair) continue;
+            size_t w = 0;
+            size_t i = 0;
+            while (i < ws.ids.size()) {
+                if (i + 1 < ws.ids.size() && ws.ids[i] == left && ws.ids[i + 1] == right) {
+                    ws.ids[w++] = new_id;
+                    i += 2;
+                } else {
+                    ws.ids[w++] = ws.ids[i++];
+                }
+            }
+            ws.ids.resize(w);
+        }
+    }
+
+    rebuild_merge_lookup();
+}
+
+std::vector<uint32_t> BpeTokenizer::encode(const std::string& text) const {
+    return encode_cached(text, nullptr);
+}
+
+std::vector<uint32_t> BpeTokenizer::encode_cached(const std::string& text, void* chunk_cache_ptr) const {
+    std::vector<uint32_t> out;
+    if (text.empty()) return out;
+    out.reserve(text.size() / 2 + 4);
+
+    auto* cache = static_cast<std::unordered_map<std::string, std::vector<uint32_t>>*>(chunk_cache_ptr);
+    std::vector<uint32_t> chunk;
+    std::string key_buf;
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t start = pos;
+        if (text[pos] == ' ') {
+            ++pos;
+            while (pos < text.size() && text[pos] != ' ' && text[pos] != '\n') ++pos;
+        } else if (text[pos] == '\n') {
+            ++pos;
+        } else {
+            while (pos < text.size() && text[pos] != ' ' && text[pos] != '\n') ++pos;
+        }
+
+        const size_t clen = pos - start;
+        if (cache && clen <= 64) {
+            key_buf.assign(text, start, clen);
+            auto it = cache->find(key_buf);
+            if (it != cache->end()) {
+                out.insert(out.end(), it->second.begin(), it->second.end());
+                continue;
+            }
+        }
+
+        chunk.resize(clen);
+        for (size_t k = 0; k < clen; ++k) {
+            chunk[k] = BYTE_OFFSET + static_cast<uint32_t>(static_cast<unsigned char>(text[start + k]));
+        }
+
+        while (chunk.size() >= 2 && !merge_lookup_.empty()) {
+            uint32_t best_merged = std::numeric_limits<uint32_t>::max();
+            size_t best_idx = std::numeric_limits<size_t>::max();
+            for (size_t i = 0; i + 1 < chunk.size(); ++i) {
+                int64_t m = find_merge(chunk[i], chunk[i + 1]);
+                if (m >= 0 && static_cast<uint32_t>(m) < best_merged) {
+                    best_merged = static_cast<uint32_t>(m);
+                    best_idx = i;
+                }
+            }
+            if (best_idx == std::numeric_limits<size_t>::max()) break;
+            chunk[best_idx] = best_merged;
+            chunk.erase(chunk.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+        }
+
+        if (cache && clen <= 64 && cache->size() < 65536) {
+            cache->emplace(key_buf, chunk);
+        }
+        out.insert(out.end(), chunk.begin(), chunk.end());
+    }
+    return out;
+}
+
+std::vector<uint32_t> BpeTokenizer::encode_chat_sample(
+    const std::string& prompt,
+    const std::string& response,
+    size_t& prompt_len_out,
+    void* chunk_cache_ptr,
+    const std::string& system_prompt
+) const {
+    auto p_toks = encode_cached(prompt, chunk_cache_ptr);
+    auto r_toks = encode_cached(response, chunk_cache_ptr);
+    std::vector<uint32_t> s_toks;
+    if (!system_prompt.empty()) {
+        s_toks = encode_cached(system_prompt, chunk_cache_ptr);
+    }
+    std::vector<uint32_t> seq;
+    seq.reserve(p_toks.size() + r_toks.size() + s_toks.size() + 6);
+    seq.push_back(TOK_BOS);
+    if (!s_toks.empty()) {
+        seq.push_back(TOK_SEP);
+        seq.insert(seq.end(), s_toks.begin(), s_toks.end());
+        seq.push_back(TOK_SEP);
+    }
+    seq.push_back(TOK_USER);
+    seq.insert(seq.end(), p_toks.begin(), p_toks.end());
+    seq.push_back(TOK_BOT);
+    prompt_len_out = seq.size();
+    seq.insert(seq.end(), r_toks.begin(), r_toks.end());
+    seq.push_back(TOK_EOS);
+    return seq;
+}
+
+std::vector<uint32_t> BpeTokenizer::encode_multiturn_sample(
+    const std::vector<ChatTurn>& turns,
+    std::vector<uint8_t>& loss_mask_out,
+    size_t& prompt_len_out,
+    void* chunk_cache_ptr,
+    const std::string& fallback_system_prompt
+) const {
+    loss_mask_out.clear();
+    prompt_len_out = 0;
+
+    std::vector<ChatTurn> cleaned;
+    cleaned.reserve(turns.size());
+    bool has_explicit_system = false;
+    bool has_assistant = false;
+    for (const auto& t : turns) {
+        std::string c = trim_str(t.content);
+        if (c.empty()) continue;
+        std::string rl = to_lower_ascii(t.role);
+        if (rl == "system") has_explicit_system = true;
+        if (rl == "assistant" || rl == "bot" || rl == "model") has_assistant = true;
+        cleaned.push_back({std::move(rl), std::move(c)});
+    }
+    if (cleaned.empty() || !has_assistant) return {};
+
+    std::vector<uint32_t> seq;
+    seq.reserve(cleaned.size() * 24 + 8);
+    auto append_tok = [&](uint32_t tid, uint8_t mask) {
+        seq.push_back(tid);
+        loss_mask_out.push_back(mask);
+    };
+
+    append_tok(TOK_BOS, 0);
+    if (!has_explicit_system && !fallback_system_prompt.empty()) {
+        auto s_toks = encode_cached(fallback_system_prompt, chunk_cache_ptr);
+        if (!s_toks.empty()) {
+            append_tok(TOK_SEP, 0);
+            for (uint32_t tid : s_toks) append_tok(tid, 0);
+            append_tok(TOK_SEP, 0);
+        }
+    }
+
+    for (size_t i = 0; i < cleaned.size(); ++i) {
+        const auto& t = cleaned[i];
+        auto toks = encode_cached(t.content, chunk_cache_ptr);
+        if (t.role == "system") {
+            append_tok(TOK_SEP, 0);
+            for (uint32_t tid : toks) append_tok(tid, 0);
+            append_tok(TOK_SEP, 0);
+        } else if (t.role == "assistant" || t.role == "bot" || t.role == "model") {
+            append_tok(TOK_BOT, 0);
+            if (prompt_len_out == 0) {
+                prompt_len_out = seq.size();
+            }
+            for (uint32_t tid : toks) append_tok(tid, 1);
+            const bool is_last = (i + 1 == cleaned.size());
+            append_tok(is_last ? TOK_EOS : TOK_SEP, 1);
+        } else {
+            append_tok(TOK_USER, 0);
+            for (uint32_t tid : toks) append_tok(tid, 0);
+        }
+    }
+
+    if (prompt_len_out == 0) prompt_len_out = seq.size();
+    return seq;
+}
+
+std::vector<uint32_t> BpeTokenizer::encode_chat_prompt(
+    const std::string& prompt,
+    const std::string& system_prompt
+) const {
+    auto p_toks = encode(prompt);
+    std::vector<uint32_t> s_toks;
+    if (!system_prompt.empty()) {
+        s_toks = encode(system_prompt);
+    }
+    std::vector<uint32_t> seq;
+    seq.reserve(p_toks.size() + s_toks.size() + 5);
+    seq.push_back(TOK_BOS);
+    if (!s_toks.empty()) {
+        seq.push_back(TOK_SEP);
+        seq.insert(seq.end(), s_toks.begin(), s_toks.end());
+        seq.push_back(TOK_SEP);
+    }
+    seq.push_back(TOK_USER);
+    seq.insert(seq.end(), p_toks.begin(), p_toks.end());
+    seq.push_back(TOK_BOT);
+    return seq;
+}
+
+std::vector<uint32_t> BpeTokenizer::encode_conversation_prompt(
+    const std::vector<ChatTurn>& history,
+    uint32_t max_ctx_tokens,
+    const std::string& system_prompt
+) const {
+    std::vector<ChatTurn> cleaned;
+    cleaned.reserve(history.size() + 1);
+    bool has_explicit_system = false;
+    for (const auto& t : history) {
+        std::string c = trim_str(t.content);
+        if (!c.empty()) {
+            std::string rl = to_lower_ascii(t.role);
+            if (rl == "system") has_explicit_system = true;
+            cleaned.push_back({std::move(rl), std::move(c)});
+        }
+    }
+    if (cleaned.empty()) {
+        return encode_chat_prompt("", system_prompt);
+    }
+
+    std::vector<uint32_t> sys_prefix;
+    if (!has_explicit_system && !system_prompt.empty()) {
+        auto s_toks = encode(system_prompt);
+        if (!s_toks.empty()) {
+            sys_prefix.reserve(s_toks.size() + 2);
+            sys_prefix.push_back(TOK_SEP);
+            sys_prefix.insert(sys_prefix.end(), s_toks.begin(), s_toks.end());
+            sys_prefix.push_back(TOK_SEP);
+        }
+    }
+
+    // Encode each turn into its token block and pack from newest backwards within budget
+    std::vector<std::vector<uint32_t>> turn_blocks;
+    turn_blocks.reserve(cleaned.size());
+    for (size_t i = 0; i < cleaned.size(); ++i) {
+        const auto& t = cleaned[i];
+        auto toks = encode(t.content);
+        std::vector<uint32_t> blk;
+        blk.reserve(toks.size() + 3);
+        if (t.role == "assistant" || t.role == "bot" || t.role == "model") {
+            blk.push_back(TOK_BOT);
+            blk.insert(blk.end(), toks.begin(), toks.end());
+            if (i + 1 < cleaned.size()) blk.push_back(TOK_SEP);
+        } else if (t.role == "system") {
+            blk.push_back(TOK_SEP);
+            blk.insert(blk.end(), toks.begin(), toks.end());
+            blk.push_back(TOK_SEP);
+        } else {
+            blk.push_back(TOK_USER);
+            blk.insert(blk.end(), toks.begin(), toks.end());
+        }
+        turn_blocks.push_back(std::move(blk));
+    }
+
+    const size_t budget = std::max<size_t>(16, max_ctx_tokens);
+    std::vector<size_t> selected_rev;
+    size_t used = 2 + sys_prefix.size(); // BOS + sys_prefix + trailing BOT
+    for (size_t i = turn_blocks.size(); i-- > 0;) {
+        size_t sz = turn_blocks[i].size();
+        if (used + sz <= budget || selected_rev.empty()) {
+            selected_rev.push_back(i);
+            used += sz;
+        } else {
+            break;
+        }
+    }
+
+    std::vector<uint32_t> seq;
+    seq.reserve(std::min(budget + 4, used + 2));
+    seq.push_back(TOK_BOS);
+    if (!sys_prefix.empty() && sys_prefix.size() + 4 < budget) {
+        seq.insert(seq.end(), sys_prefix.begin(), sys_prefix.end());
+    }
+    for (size_t ri = selected_rev.size(); ri-- > 0;) {
+        const auto& blk = turn_blocks[selected_rev[ri]];
+        seq.insert(seq.end(), blk.begin(), blk.end());
+    }
+    if (seq.back() != TOK_BOT) {
+        seq.push_back(TOK_BOT);
+    }
+    if (seq.size() > budget) {
+        // Always keep BOS + the tail of the latest user turn ending with TOK_BOT
+        size_t keep = budget - 1;
+        std::vector<uint32_t> trimmed;
+        trimmed.reserve(budget);
+        trimmed.push_back(TOK_BOS);
+        trimmed.insert(trimmed.end(), seq.end() - static_cast<std::ptrdiff_t>(keep), seq.end());
+        seq.swap(trimmed);
+    }
+    return seq;
+}
+
+std::string BpeTokenizer::decode_token(uint32_t id) const {
+    if (id < NUM_SPECIAL || id >= id_to_bytes_.size()) return {};
+    return id_to_bytes_[id];
+}
+
+std::string BpeTokenizer::decode(const std::vector<uint32_t>& ids) const {
+    std::string out;
+    for (uint32_t id : ids) {
+        if (id >= NUM_SPECIAL && id < id_to_bytes_.size()) {
+            out += id_to_bytes_[id];
+        }
+    }
+    return sanitize_utf8(out);
+}
+
+bool BpeTokenizer::load_raw(std::vector<std::string> id_to_bytes, std::vector<MergePair> merges) {
+    if (id_to_bytes.size() < BASE_VOCAB || id_to_bytes.size() > (1U << 20)) {
+        return false;
+    }
+    for (uint32_t s = 0; s < NUM_SPECIAL; ++s) {
+        if (!id_to_bytes[s].empty()) return false;
+    }
+    for (uint32_t b = 0; b < 256; ++b) {
+        const std::string& entry = id_to_bytes[BYTE_OFFSET + b];
+        if (entry.size() != 1 || static_cast<unsigned char>(entry[0]) != static_cast<unsigned char>(b)) {
+            return false;
+        }
+    }
+    if (merges.size() > id_to_bytes.size()) {
+        return false;
+    }
+    for (const auto& m : merges) {
+        if (m.merged_id < BASE_VOCAB || m.merged_id >= id_to_bytes.size()) return false;
+        if (m.left >= m.merged_id || m.right >= m.merged_id) return false;
+        if (id_to_bytes[m.merged_id].size() != id_to_bytes[m.left].size() + id_to_bytes[m.right].size()) {
+            return false;
+        }
+        if (id_to_bytes[m.merged_id] != id_to_bytes[m.left] + id_to_bytes[m.right]) {
+            return false;
+        }
+    }
+    id_to_bytes_ = std::move(id_to_bytes);
+    merges_ = std::move(merges);
+    rebuild_merge_lookup();
+    return true;
+}
+
+// ============================================================================
+// Hardware Probing (Multi-core CPU + SIMD + Dynamic CUDA/OpenCL GPU Detection)
+// ============================================================================
+HardwareProfile LityxNeuralEngine::probe_hardware(const std::string& storage_probe_path) {
+    HardwareProfile hp;
+    unsigned tc = std::thread::hardware_concurrency();
+    hp.cpu_threads = tc > 0 ? static_cast<uint32_t>(tc) : 1;
+    hp.cpu_physical_cores = std::max<uint32_t>(1, hp.cpu_threads / 2);
+
+    const auto& sc = runtime_simd_caps();
+    hp.avx2_supported = sc.avx2;
+    hp.fma_supported = sc.fma;
+    hp.neon_supported = sc.neon;
+
+    std::error_code sp_ec;
+    std::filesystem::path probe_p(storage_probe_path.empty() ? "." : storage_probe_path);
+    if (!std::filesystem::exists(probe_p, sp_ec) && probe_p.has_parent_path()) {
+        probe_p = probe_p.parent_path();
+    }
+    auto sp = std::filesystem::space(probe_p, sp_ec);
+    if (!sp_ec && sp.available > 0) {
+        hp.storage_free_gb = static_cast<double>(sp.available) / static_cast<double>(1ULL << 30);
+    }
+
+#if defined(__linux__)
+    {
+        std::ifstream cpuinfo("/proc/cpuinfo");
+        std::string line;
+        std::set<std::pair<int, int>> phys_cores;
+        int cur_phys = 0;
+        int cur_core = -1;
+        double sum_mhz = 0.0;
+        int mhz_cnt = 0;
+        while (std::getline(cpuinfo, line)) {
+            auto colon = line.find(':');
+            if (colon == std::string::npos) {
+                if (cur_core >= 0) {
+                    phys_cores.emplace(cur_phys, cur_core);
+                    cur_core = -1;
+                }
+                continue;
+            }
+            std::string k = trim_str(line.substr(0, colon));
+            std::string v = trim_str(line.substr(colon + 1));
+            if (k == "model name" && hp.cpu_brand == "Generic CPU" && !v.empty() && v != "unknown" && v != "Unknown") {
+                hp.cpu_brand = v;
+            } else if (k == "vendor_id" && hp.cpu_brand == "Generic CPU" && !v.empty()) {
+                hp.cpu_brand = v + " CPU";
+            } else if (k == "physical id") {
+                cur_phys = std::atoi(v.c_str());
+            } else if (k == "core id") {
+                cur_core = std::atoi(v.c_str());
+            } else if (k == "cpu MHz") {
+                double m = std::strtod(v.c_str(), nullptr);
+                if (m > 0.0) { sum_mhz += m; ++mhz_cnt; }
+            }
+        }
+        if (cur_core >= 0) phys_cores.emplace(cur_phys, cur_core);
+        if (!phys_cores.empty()) {
+            hp.cpu_physical_cores = static_cast<uint32_t>(phys_cores.size());
+        }
+        double max_ghz = 0.0;
+        for (const char* fpath : {
+                 "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
+                 "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"}) {
+            std::ifstream ff(fpath);
+            uint64_t khz = 0;
+            if (ff && (ff >> khz) && khz > 0) {
+                max_ghz = static_cast<double>(khz) / 1e6;
+                break;
+            }
+        }
+        if (max_ghz > 0.0) {
+            hp.cpu_ghz = max_ghz;
+        } else if (mhz_cnt > 0) {
+            hp.cpu_ghz = (sum_mhz / mhz_cnt) / 1000.0;
+        }
+    }
+
+    {
+        std::error_code bec;
+        bool found_nvme = false, found_ssd = false;
+        for (const auto& entry : std::filesystem::directory_iterator("/sys/block", bec)) {
+            std::string dev = entry.path().filename().string();
+            if (dev.rfind("loop", 0) == 0 || dev.rfind("ram", 0) == 0) continue;
+            std::ifstream rf(entry.path().string() + "/queue/rotational");
+            int rot = 1;
+            if (rf && (rf >> rot) && rot == 0) {
+                if (dev.rfind("nvme", 0) == 0) found_nvme = true;
+                else found_ssd = true;
+            }
+        }
+        if (found_nvme) hp.storage_type = "NVMe SSD";
+        else if (found_ssd) hp.storage_type = "SSD";
+    }
+
+    struct sysinfo si {};
+    if (sysinfo(&si) == 0) {
+        hp.ram_total_mb = (static_cast<uint64_t>(si.totalram) * si.mem_unit) / (1024ULL * 1024ULL);
+        hp.ram_free_mb = (static_cast<uint64_t>(si.freeram) * si.mem_unit) / (1024ULL * 1024ULL);
+    }
+
+    if (void* cuda = dlopen("libcuda.so.1", RTLD_LAZY)) {
+        hp.cuda_lib_detected = true;
+        hp.gpu_detected = true;
+        dlclose(cuda);
+    } else if (void* cudart = dlopen("libcudart.so", RTLD_LAZY)) {
+        hp.cuda_lib_detected = true;
+        hp.gpu_detected = true;
+        dlclose(cudart);
+    }
+
+    if (void* ocl = dlopen("libOpenCL.so.1", RTLD_LAZY)) {
+        hp.opencl_lib_detected = true;
+        dlclose(ocl);
+    }
+
+    if (FILE* pipe = popen("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null", "r")) {
+        char buf[256] = {};
+        if (std::fgets(buf, sizeof(buf), pipe)) {
+            std::string line = trim_str(buf);
+            if (!line.empty()) {
+                auto comma = line.find(',');
+                if (comma != std::string::npos) {
+                    hp.gpu_name = trim_str(line.substr(0, comma));
+                    hp.gpu_vram_mb = static_cast<uint64_t>(std::strtoull(line.substr(comma + 1).c_str(), nullptr, 10));
+                } else {
+                    hp.gpu_name = line;
+                }
+                hp.gpu_detected = true;
+            }
+        }
+        pclose(pipe);
+    }
+
+    if (hp.gpu_name == "None") {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator("/sys/class/drm", ec)) {
+            std::ifstream vf(entry.path().string() + "/device/vendor");
+            std::ifstream df(entry.path().string() + "/device/device");
+            std::string v, d;
+            if (vf && df && std::getline(vf, v) && std::getline(df, d)) {
+                hp.gpu_name = "PCI GPU (" + trim_str(v) + ":" + trim_str(d) + ")";
+                hp.gpu_detected = true;
+                break;
+            }
+        }
+    }
+#elif defined(_WIN32)
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+                        "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                        0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        char brand[256] = {};
+        DWORD bsz = sizeof(brand);
+        if (RegQueryValueExA(hKey, "ProcessorNameString", nullptr, nullptr,
+                             reinterpret_cast<LPBYTE>(brand), &bsz) == ERROR_SUCCESS) {
+            std::string b = trim_str(brand);
+            if (!b.empty()) hp.cpu_brand = b;
+        }
+        DWORD mhz = 0;
+        DWORD msz = sizeof(mhz);
+        if (RegQueryValueExA(hKey, "~MHz", nullptr, nullptr,
+                             reinterpret_cast<LPBYTE>(&mhz), &msz) == ERROR_SUCCESS && mhz > 0) {
+            hp.cpu_ghz = static_cast<double>(mhz) / 1000.0;
+        }
+        RegCloseKey(hKey);
+    }
+
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0) {
+        std::vector<uint8_t> buf(len);
+        if (GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                &len)) {
+            uint32_t cores = 0;
+            size_t off = 0;
+            while (off < len) {
+                auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                if (info->Relationship == RelationProcessorCore) ++cores;
+                if (info->Size == 0) break;
+                off += info->Size;
+            }
+            if (cores > 0) hp.cpu_physical_cores = cores;
+        }
+    }
+
+    // Check SSD via Storage Device Seek Penalty on current/output drive
+    {
+        std::error_code absec;
+        auto abs_p = std::filesystem::absolute(probe_p, absec).string();
+        char root_drive[8] = "\\\\.\\C:";
+        if (abs_p.size() >= 2 && abs_p[1] == ':') root_drive[4] = abs_p[0];
+        HANDLE hDev = CreateFileA(root_drive, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hDev != INVALID_HANDLE_VALUE) {
+            STORAGE_PROPERTY_QUERY q{};
+            q.PropertyId = StorageDeviceSeekPenaltyProperty;
+            q.QueryType = PropertyStandardQuery;
+            DEVICE_SEEK_PENALTY_DESCRIPTOR desc{};
+            DWORD ret = 0;
+            if (DeviceIoControl(hDev, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q),
+                                &desc, sizeof(desc), &ret, nullptr)) {
+                hp.storage_type = desc.IncursSeekPenalty ? "HDD/Disk" : "SSD/NVMe";
+            }
+            CloseHandle(hDev);
+        }
+    }
+
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        hp.ram_total_mb = ms.ullTotalPhys / (1024ULL * 1024ULL);
+        hp.ram_free_mb = ms.ullAvailPhys / (1024ULL * 1024ULL);
+    }
+    if (HMODULE h = LoadLibraryA("nvcuda.dll")) {
+        hp.cuda_lib_detected = true;
+        hp.gpu_detected = true;
+        FreeLibrary(h);
+    }
+    if (HMODULE h = LoadLibraryA("OpenCL.dll")) {
+        hp.opencl_lib_detected = true;
+        FreeLibrary(h);
+    }
+#elif defined(__APPLE__)
+    {
+        char brand[256] = {};
+        size_t sz = sizeof(brand);
+        if (sysctlbyname("machdep.cpu.brand_string", brand, &sz, nullptr, 0) == 0) {
+            std::string b = trim_str(brand);
+            if (!b.empty()) hp.cpu_brand = b;
+        }
+        int pcores = 0;
+        size_t psz = sizeof(pcores);
+        if (sysctlbyname("hw.physicalcpu", &pcores, &psz, nullptr, 0) == 0 && pcores > 0) {
+            hp.cpu_physical_cores = static_cast<uint32_t>(pcores);
+        }
+        uint64_t freq = 0;
+        size_t fsz = sizeof(freq);
+        if (sysctlbyname("hw.cpufrequency_max", &freq, &fsz, nullptr, 0) == 0 && freq > 0) {
+            hp.cpu_ghz = static_cast<double>(freq) / 1e9;
+        }
+        hp.storage_type = "SSD";
+    }
+#endif
+    const auto& gpu_cluster = GpuCluster::instance();
+    if (gpu_cluster.cuda_lib_detected()) hp.cuda_lib_detected = true;
+    if (gpu_cluster.hip_lib_detected()) hp.hip_lib_detected = true;
+    if (gpu_cluster.opencl_lib_detected()) hp.opencl_lib_detected = true;
+    hp.gpus = gpu_cluster.summaries();
+    hp.gpu_count = static_cast<uint32_t>(hp.gpus.size());
+    hp.total_gpu_vram_mb = 0;
+    if (!hp.gpus.empty()) {
+        hp.gpu_detected = true;
+        hp.gpu_backend = gpu_cluster.summary_backend();
+        bool all_same_name = true;
+        for (const auto& g : hp.gpus) {
+            hp.total_gpu_vram_mb += g.vram_total_mb;
+            if (g.name != hp.gpus[0].name) all_same_name = false;
+        }
+        hp.gpu_vram_mb = hp.total_gpu_vram_mb;
+        if (hp.gpus.size() == 1) {
+            hp.gpu_name = hp.gpus[0].name;
+        } else if (all_same_name) {
+            hp.gpu_name = std::to_string(hp.gpus.size()) + "x " + hp.gpus[0].name;
+        } else {
+            std::string joined;
+            for (size_t gi = 0; gi < hp.gpus.size(); ++gi) {
+                if (gi > 0) joined += " + ";
+                joined += hp.gpus[gi].name;
+            }
+            hp.gpu_name = std::move(joined);
+        }
+    }
+
+    init_dynamic_cblas();
+    if (g_cblas_sgemm) {
+        hp.blas_backend = g_cblas_name + (hp.avx2_supported ? (hp.fma_supported ? " + AVX2+FMA" : " + AVX2") : "");
+    } else if (hp.avx2_supported) {
+        hp.blas_backend = hp.fma_supported ? "Lityx-GEMM 4x16 AVX2+FMA" : "Lityx-GEMM 4x16 AVX2";
+    } else if (hp.neon_supported) {
+        hp.blas_backend = "Lityx-GEMM NEON";
+    } else {
+        hp.blas_backend = "Lityx-GEMM Scalar";
+    }
+    return hp;
+}
+
+// ============================================================================
+// High-Speed Buffered Dataset Loader (.json / .jsonl) for 100K+ Rows
+// ============================================================================
+std::vector<TrainingExample> LityxNeuralEngine::load_dataset(const std::string& path, std::string& err_out) {
+    std::vector<TrainingExample> examples;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        err_out = "Dataset file not found: " + path;
+        return examples;
+    }
+
+    std::string ext = to_lower_ascii(std::filesystem::path(path).extension().string());
+    if (ext != ".json" && ext != ".jsonl") {
+        err_out = "Unsupported dataset format '" + ext + "'. Only .json and .jsonl are supported.";
+        return examples;
+    }
+
+    std::vector<char> io_buf(4ULL << 20);
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        err_out = "Failed to open dataset file: " + path;
+        return examples;
+    }
+    ifs.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
+
+    if (ext == ".jsonl") {
+        uint64_t fsz = std::filesystem::file_size(path, ec);
+        if (!ec && fsz > 0) {
+            examples.reserve(std::min<size_t>(2000000, static_cast<size_t>(fsz / 96 + 16)));
+        }
+        std::string line;
+        size_t line_no = 0;
+        while (std::getline(ifs, line)) {
+            ++line_no;
+            size_t b = 0;
+            while (b < line.size() && std::isspace(static_cast<unsigned char>(line[b]))) ++b;
+            size_t e = line.size();
+            while (e > b && std::isspace(static_cast<unsigned char>(line[e - 1]))) --e;
+            if (b >= e) continue;
+            if (b > 0 || e < line.size()) {
+                line = line.substr(b, e - b);
+            }
+            JsonVal val;
+            std::string jerr;
+            JsonParser parser(line);
+            if (!parser.parse(val, jerr)) {
+                err_out = "JSONL parse error at line " + std::to_string(line_no) + ": " + jerr;
+                examples.clear();
+                return examples;
+            }
+            extract_examples_from_json(val, examples);
+        }
+    } else {
+        uint64_t fsz = std::filesystem::file_size(path, ec);
+        std::string content;
+        if (!ec && fsz > 0) content.reserve(static_cast<size_t>(fsz));
+        content.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        JsonVal root;
+        std::string jerr;
+        JsonParser parser(content);
+        if (!parser.parse(root, jerr)) {
+            err_out = "JSON parse error in '" + path + "': " + jerr;
+            return examples;
+        }
+        extract_examples_from_json(root, examples);
+    }
+
+    if (examples.empty()) {
+        err_out = "Dataset '" + path + "' contained 0 valid conversational training samples.";
+    }
+    return examples;
+}
+
+// ============================================================================
+// LityxNeuralEngine Construction & Architecture Management
+// ============================================================================
+LityxNeuralEngine::LityxNeuralEngine(std::string name, std::string preset)
+    : LityxNeuralEngine(std::move(name), std::move(preset), true) {}
+
+LityxNeuralEngine::LityxNeuralEngine(std::string name, std::string preset, bool init_pool)
+    : name_(std::move(name)),
+      preset_(to_lower_ascii(std::move(preset))),
+      engine_uid_(g_next_engine_uid.fetch_add(1, std::memory_order_relaxed)) {
+    if (name_.empty()) name_ = "lityx-ai";
+    if (preset_.empty()) preset_ = "auto";
+    if (init_pool) {
+        hw_ = probe_hardware();
+        uint32_t pool_threads = std::max(hw_.cpu_threads, hw_.gpu_count);
+        pool_ = std::make_unique<ThreadPool>(pool_threads);
+    }
+}
+
+LityxNeuralEngine::~LityxNeuralEngine() {
+    if (engine_uid_ != 0) {
+        GpuCluster::instance().release_engine_cache(engine_uid_);
+    }
+}
+
+void LityxNeuralEngine::set_preset(const std::string& preset) {
+    preset_ = to_lower_ascii(trim_str(preset));
+    if (preset_.empty()) preset_ = "auto";
+}
+
+bool LityxNeuralEngine::validate_hyperparams(const TransformerConfig& c, std::string* err_out) {
+    auto fail_v = [&](const std::string& msg) {
+        if (err_out) *err_out = msg;
+        return false;
+    };
+    constexpr uint32_t MAX_VOCAB = 1U << 20;
+    constexpr uint32_t MAX_D = 16384U;
+    constexpr uint32_t MAX_L = 256U;
+    constexpr uint32_t MAX_FF = 65536U;
+    constexpr uint32_t MAX_SEQ = 1U << 16;
+
+    if (c.vocab_size < BpeTokenizer::BASE_VOCAB || c.vocab_size > MAX_VOCAB) {
+        return fail_v("Corrupt Transformer vocab_size in .lai");
+    }
+    if (c.d_model == 0 || c.d_model > MAX_D) {
+        return fail_v("Corrupt Transformer d_model in .lai");
+    }
+    if (c.n_layers == 0 || c.n_layers > MAX_L) {
+        return fail_v("Corrupt Transformer n_layers in .lai");
+    }
+    if (c.n_heads == 0 || (c.d_model % c.n_heads) != 0) {
+        return fail_v("Corrupt Transformer n_heads/d_model divisibility in .lai");
+    }
+    const uint32_t hd = c.d_model / c.n_heads;
+    if (hd == 0 || (hd & 1U) != 0) {
+        return fail_v("Corrupt Transformer head_dim (must be positive even number for RoPE) in .lai");
+    }
+    if (c.d_ff == 0 || c.d_ff > MAX_FF) {
+        return fail_v("Corrupt Transformer d_ff in .lai");
+    }
+    if (c.max_seq_len == 0 || c.max_seq_len > MAX_SEQ) {
+        return fail_v("Corrupt Transformer max_seq_len in .lai");
+    }
+    if (!std::isfinite(c.rope_theta) || c.rope_theta <= 0.0f ||
+        !std::isfinite(c.norm_eps) || c.norm_eps <= 0.0f) {
+        return fail_v("Corrupt Transformer RoPE/RMSNorm parameters in .lai");
+    }
+    return true;
+}
+
+uint64_t LityxNeuralEngine::compute_param_count_for(const TransformerConfig& c) {
+    uint64_t emb = static_cast<uint64_t>(c.vocab_size) * c.d_model;
+    uint64_t d = c.d_model;
+    uint64_t f = c.d_ff;
+    uint64_t per_layer = (2 * d) + (4 * d * d) + (3 * d * f);
+    return emb + static_cast<uint64_t>(c.n_layers) * per_layer + d;
+}
+
+uint64_t LityxNeuralEngine::compute_param_count() const {
+    return compute_param_count_for(cfg_);
+}
+
+void LityxNeuralEngine::allocate_weights() {
+    tok_emb_.assign(static_cast<size_t>(cfg_.vocab_size) * cfg_.d_model, 0.0f);
+    rms_final_.assign(cfg_.d_model, 1.0f);
+    layers_.resize(cfg_.n_layers);
+    for (auto& lw : layers_) {
+        lw.rms_att.assign(cfg_.d_model, 1.0f);
+        lw.wq.assign(static_cast<size_t>(cfg_.d_model) * cfg_.d_model, 0.0f);
+        lw.wk.assign(static_cast<size_t>(cfg_.d_model) * cfg_.d_model, 0.0f);
+        lw.wv.assign(static_cast<size_t>(cfg_.d_model) * cfg_.d_model, 0.0f);
+        lw.wo.assign(static_cast<size_t>(cfg_.d_model) * cfg_.d_model, 0.0f);
+        lw.rms_ffn.assign(cfg_.d_model, 1.0f);
+        lw.w_gate.assign(static_cast<size_t>(cfg_.d_ff) * cfg_.d_model, 0.0f);
+        lw.w_up.assign(static_cast<size_t>(cfg_.d_ff) * cfg_.d_model, 0.0f);
+        lw.w_down.assign(static_cast<size_t>(cfg_.d_model) * cfg_.d_ff, 0.0f);
+    }
+    build_rope_tables();
+}
+
+void LityxNeuralEngine::init_weights_xavier(uint64_t seed, float init_scale) {
+    allocate_weights();
+    std::mt19937_64 rng(seed);
+    const float sc = std::max(0.25f, std::min(2.5f, init_scale));
+
+    auto fill_normal = [&](std::vector<float>& w, float std_dev) {
+        std::normal_distribution<float> dist(0.0f, std_dev);
+        for (float& x : w) x = dist(rng);
+    };
+
+    float emb_std = 0.04f * sc;
+    fill_normal(tok_emb_, emb_std);
+
+    float attn_std = (1.0f / std::sqrt(static_cast<float>(cfg_.d_model))) * sc;
+    float res_std = attn_std / std::sqrt(2.0f * static_cast<float>(cfg_.n_layers));
+    float ffn_in_std = (1.0f / std::sqrt(static_cast<float>(cfg_.d_model))) * sc;
+    float ffn_out_std = ((1.0f / std::sqrt(static_cast<float>(cfg_.d_ff))) /
+                         std::sqrt(2.0f * static_cast<float>(cfg_.n_layers))) * sc;
+
+    for (auto& lw : layers_) {
+        std::fill(lw.rms_att.begin(), lw.rms_att.end(), 1.0f);
+        std::fill(lw.rms_ffn.begin(), lw.rms_ffn.end(), 1.0f);
+        fill_normal(lw.wq, attn_std);
+        fill_normal(lw.wk, attn_std);
+        fill_normal(lw.wv, attn_std);
+        fill_normal(lw.wo, res_std);
+        fill_normal(lw.w_gate, ffn_in_std);
+        fill_normal(lw.w_up, ffn_in_std);
+        fill_normal(lw.w_down, ffn_out_std);
+    }
+    std::fill(rms_final_.begin(), rms_final_.end(), 1.0f);
+    weights_initialized_ = true;
+    bump_weights_version();
+}
+
+void LityxNeuralEngine::build_rope_tables() {
+    uint32_t hd = cfg_.d_model / cfg_.n_heads;
+    uint32_t half = hd / 2;
+    rope_cos_.resize(static_cast<size_t>(cfg_.max_seq_len) * half);
+    rope_sin_.resize(static_cast<size_t>(cfg_.max_seq_len) * half);
+    for (uint32_t p = 0; p < cfg_.max_seq_len; ++p) {
+        for (uint32_t i = 0; i < half; ++i) {
+            double freq = 1.0 / std::pow(static_cast<double>(cfg_.rope_theta),
+                                         static_cast<double>(2 * i) / static_cast<double>(hd));
+            double angle = static_cast<double>(p) * freq;
+            rope_cos_[static_cast<size_t>(p) * half + i] = static_cast<float>(std::cos(angle));
+            rope_sin_[static_cast<size_t>(p) * half + i] = static_cast<float>(std::sin(angle));
+        }
+    }
+}
+
+// ============================================================================
+// Portable Runtime-Dispatched AVX2+FMA Intrinsics + SeqWorkspace Allocation
+// ============================================================================
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (LITYX_HAS_X86_TARGET_ATTR || defined(_MSC_VER) || (defined(__AVX2__) && defined(__FMA__)))
+static inline LITYX_TARGET_AVX2_FMA float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(lo);
+    __m128 sums = _mm_add_ps(lo, shuf);
+    shuf = _mm_movehl_ps(shuf, sums);
+    sums = _mm_add_ss(sums, shuf);
+    return _mm_cvtss_f32(sums);
+}
+
+static inline LITYX_TARGET_AVX2_FMA __m256 exp256_ps(__m256 x) {
+    const __m256 max_x = _mm256_set1_ps(88.3762626647949f);
+    const __m256 min_x = _mm256_set1_ps(-87.3365447504f);
+    x = _mm256_min_ps(x, max_x);
+    x = _mm256_max_ps(x, min_x);
+
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+
+    __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    x = _mm256_fnmadd_ps(fx, ln2_hi, x);
+    x = _mm256_fnmadd_ps(fx, ln2_lo, x);
+
+    __m256 z = _mm256_mul_ps(x, x);
+    __m256 y = _mm256_set1_ps(1.9875691500e-4f);
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.3981999507e-3f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(8.3334519073e-3f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(4.1665795894e-2f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.6666665459e-1f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(5.0000001201e-1f));
+    y = _mm256_fmadd_ps(y, z, x);
+    y = _mm256_add_ps(y, _mm256_set1_ps(1.0f));
+
+    __m256i emm0 = _mm256_cvtps_epi32(fx);
+    emm0 = _mm256_add_epi32(emm0, _mm256_set1_epi32(0x7f));
+    emm0 = _mm256_slli_epi32(emm0, 23);
+    return _mm256_mul_ps(y, _mm256_castsi256_ps(emm0));
+}
+#endif
+
+static inline uint64_t xorshift64(uint64_t& state) {
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    return state * 0x2545F4914F6CDD1DULL;
+}
+
+void SeqWorkspace::ensure(size_t T, size_t D, size_t H, size_t F, size_t V, size_t L) {
+    (void)H;
+    x.resize(T * D);
+    emb_drop_mask.resize(T * D);
+    if (acts.size() != L) acts.resize(L);
+    for (auto& ac : acts) {
+        ac.x_in.resize(T * D);
+        ac.x_norm1.resize(T * D);
+        ac.inv_rms1.resize(T);
+        ac.q.resize(T * D);
+        ac.k.resize(T * D);
+        ac.v.resize(T * D);
+        ac.attn_ctx.resize(T * D);
+        ac.x_mid.resize(T * D);
+        ac.x_norm2.resize(T * D);
+        ac.inv_rms2.resize(T);
+        ac.gate.resize(T * F);
+        ac.up.resize(T * F);
+        ac.silu_gate.resize(T * F);
+        ac.ffn_act.resize(T * F);
+        ac.drop_att.resize(T * D);
+        ac.drop_ffn.resize(T * D);
+    }
+    attn_row_probs.resize(T);
+    attn_proj.resize(T * D);
+    ffn_out.resize(T * D);
+    x_before_final.resize(T * D);
+    x_final.resize(T * D);
+    inv_rms_final.resize(T);
+    const size_t Tm1 = T > 1 ? (T - 1) : 1;
+    logits.resize(Tm1 * V);
+    pos_weights.resize(Tm1);
+    d_logits.resize(Tm1 * V);
+    dx_final.resize(T * D);
+    dx.resize(T * D);
+    d_ffn_act.resize(T * F);
+    d_gate.resize(T * F);
+    d_up.resize(T * F);
+    d_x_norm2.resize(T * D);
+    d_x_mid.resize(T * D);
+    d_ctx.resize(T * D);
+    d_q.resize(T * D);
+    d_k.resize(T * D);
+    d_v.resize(T * D);
+    d_x_norm1.resize(T * D);
+    d_probs.resize(T);
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (LITYX_HAS_X86_TARGET_ATTR || defined(_MSC_VER) || (defined(__AVX2__) && defined(__FMA__)))
+static LITYX_TARGET_AVX2_FMA void matmul_nn_worker_avx2(
+    const float* A, const float* B, float* C, size_t N, size_t K, size_t m_begin, size_t m_end
+) {
+    constexpr size_t KC = 128;
+    for (size_t k0 = 0; k0 < K; k0 += KC) {
+        const size_t kend = std::min(K, k0 + KC);
+        size_t m = m_begin;
+        for (; m + 3 < m_end; m += 4) {
+            const float* a0 = A + m * K;
+            const float* a1 = A + (m + 1) * K;
+            const float* a2 = A + (m + 2) * K;
+            const float* a3 = A + (m + 3) * K;
+            float* c0 = C + m * N;
+            float* c1 = C + (m + 1) * N;
+            float* c2 = C + (m + 2) * N;
+            float* c3 = C + (m + 3) * N;
+            size_t n = 0;
+            for (; n + 15 < N; n += 16) {
+                __m256 r00 = _mm256_loadu_ps(c0 + n), r01 = _mm256_loadu_ps(c0 + n + 8);
+                __m256 r10 = _mm256_loadu_ps(c1 + n), r11 = _mm256_loadu_ps(c1 + n + 8);
+                __m256 r20 = _mm256_loadu_ps(c2 + n), r21 = _mm256_loadu_ps(c2 + n + 8);
+                __m256 r30 = _mm256_loadu_ps(c3 + n), r31 = _mm256_loadu_ps(c3 + n + 8);
+                for (size_t k = k0; k < kend; ++k) {
+                    const float* br = B + k * N + n;
+                    __m256 vb0 = _mm256_loadu_ps(br);
+                    __m256 vb1 = _mm256_loadu_ps(br + 8);
+                    __m256 va0 = _mm256_set1_ps(a0[k]);
+                    __m256 va1 = _mm256_set1_ps(a1[k]);
+                    __m256 va2 = _mm256_set1_ps(a2[k]);
+                    __m256 va3 = _mm256_set1_ps(a3[k]);
+                    r00 = _mm256_fmadd_ps(va0, vb0, r00); r01 = _mm256_fmadd_ps(va0, vb1, r01);
+                    r10 = _mm256_fmadd_ps(va1, vb0, r10); r11 = _mm256_fmadd_ps(va1, vb1, r11);
+                    r20 = _mm256_fmadd_ps(va2, vb0, r20); r21 = _mm256_fmadd_ps(va2, vb1, r21);
+                    r30 = _mm256_fmadd_ps(va3, vb0, r30); r31 = _mm256_fmadd_ps(va3, vb1, r31);
+                }
+                _mm256_storeu_ps(c0 + n, r00); _mm256_storeu_ps(c0 + n + 8, r01);
+                _mm256_storeu_ps(c1 + n, r10); _mm256_storeu_ps(c1 + n + 8, r11);
+                _mm256_storeu_ps(c2 + n, r20); _mm256_storeu_ps(c2 + n + 8, r21);
+                _mm256_storeu_ps(c3 + n, r30); _mm256_storeu_ps(c3 + n + 8, r31);
+            }
+            for (; n + 7 < N; n += 8) {
+                __m256 r0 = _mm256_loadu_ps(c0 + n), r1 = _mm256_loadu_ps(c1 + n);
+                __m256 r2 = _mm256_loadu_ps(c2 + n), r3 = _mm256_loadu_ps(c3 + n);
+                for (size_t k = k0; k < kend; ++k) {
+                    __m256 vb = _mm256_loadu_ps(B + k * N + n);
+                    r0 = _mm256_fmadd_ps(_mm256_set1_ps(a0[k]), vb, r0);
+                    r1 = _mm256_fmadd_ps(_mm256_set1_ps(a1[k]), vb, r1);
+                    r2 = _mm256_fmadd_ps(_mm256_set1_ps(a2[k]), vb, r2);
+                    r3 = _mm256_fmadd_ps(_mm256_set1_ps(a3[k]), vb, r3);
+                }
+                _mm256_storeu_ps(c0 + n, r0); _mm256_storeu_ps(c1 + n, r1);
+                _mm256_storeu_ps(c2 + n, r2); _mm256_storeu_ps(c3 + n, r3);
+            }
+            for (; n < N; ++n) {
+                float s0 = c0[n], s1 = c1[n], s2 = c2[n], s3 = c3[n];
+                for (size_t k = k0; k < kend; ++k) {
+                    float bn = B[k * N + n];
+                    s0 += a0[k] * bn; s1 += a1[k] * bn; s2 += a2[k] * bn; s3 += a3[k] * bn;
+                }
+                c0[n] = s0; c1[n] = s1; c2[n] = s2; c3[n] = s3;
+            }
+        }
+        for (; m < m_end; ++m) {
+            const float* a_row = A + m * K;
+            float* c_row = C + m * N;
+            size_t n = 0;
+            for (; n + 15 < N; n += 16) {
+                __m256 r0 = _mm256_loadu_ps(c_row + n), r1 = _mm256_loadu_ps(c_row + n + 8);
+                for (size_t k = k0; k < kend; ++k) {
+                    __m256 va = _mm256_set1_ps(a_row[k]);
+                    const float* br = B + k * N + n;
+                    r0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(br), r0);
+                    r1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(br + 8), r1);
+                }
+                _mm256_storeu_ps(c_row + n, r0);
+                _mm256_storeu_ps(c_row + n + 8, r1);
+            }
+            for (; n + 7 < N; n += 8) {
+                __m256 r0 = _mm256_loadu_ps(c_row + n);
+                for (size_t k = k0; k < kend; ++k) {
+                    r0 = _mm256_fmadd_ps(_mm256_set1_ps(a_row[k]), _mm256_loadu_ps(B + k * N + n), r0);
+                }
+                _mm256_storeu_ps(c_row + n, r0);
+            }
+            for (; n < N; ++n) {
+                float acc = c_row[n];
+                for (size_t k = k0; k < kend; ++k) acc += a_row[k] * B[k * N + n];
+                c_row[n] = acc;
+            }
+        }
+    }
+}
+
+static LITYX_TARGET_AVX2_FMA void matmul_nt_worker_avx2(
+    const float* A, const float* B, float* C, size_t N, size_t K, bool accumulate, size_t m_begin, size_t m_end
+) {
+    size_t m = m_begin;
+    for (; m + 1 < m_end; m += 2) {
+        const float* a0 = A + m * K;
+        const float* a1 = A + (m + 1) * K;
+        float* c0 = C + m * N;
+        float* c1 = C + (m + 1) * N;
+        size_t n = 0;
+        for (; n + 3 < N; n += 4) {
+            const float* b0 = B + n * K;
+            const float* b1 = B + (n + 1) * K;
+            const float* b2 = B + (n + 2) * K;
+            const float* b3 = B + (n + 3) * K;
+            __m256 v00 = _mm256_setzero_ps(), v01 = _mm256_setzero_ps(),
+                   v02 = _mm256_setzero_ps(), v03 = _mm256_setzero_ps();
+            __m256 v10 = _mm256_setzero_ps(), v11 = _mm256_setzero_ps(),
+                   v12 = _mm256_setzero_ps(), v13 = _mm256_setzero_ps();
+            size_t k = 0;
+            for (; k + 7 < K; k += 8) {
+                __m256 va0 = _mm256_loadu_ps(a0 + k);
+                __m256 va1 = _mm256_loadu_ps(a1 + k);
+                __m256 vb0 = _mm256_loadu_ps(b0 + k);
+                v00 = _mm256_fmadd_ps(va0, vb0, v00); v10 = _mm256_fmadd_ps(va1, vb0, v10);
+                __m256 vb1 = _mm256_loadu_ps(b1 + k);
+                v01 = _mm256_fmadd_ps(va0, vb1, v01); v11 = _mm256_fmadd_ps(va1, vb1, v11);
+                __m256 vb2 = _mm256_loadu_ps(b2 + k);
+                v02 = _mm256_fmadd_ps(va0, vb2, v02); v12 = _mm256_fmadd_ps(va1, vb2, v12);
+                __m256 vb3 = _mm256_loadu_ps(b3 + k);
+                v03 = _mm256_fmadd_ps(va0, vb3, v03); v13 = _mm256_fmadd_ps(va1, vb3, v13);
+            }
+            float s00 = (accumulate ? c0[n] : 0.0f) + hsum256_ps(v00);
+            float s01 = (accumulate ? c0[n + 1] : 0.0f) + hsum256_ps(v01);
+            float s02 = (accumulate ? c0[n + 2] : 0.0f) + hsum256_ps(v02);
+            float s03 = (accumulate ? c0[n + 3] : 0.0f) + hsum256_ps(v03);
+            float s10 = (accumulate ? c1[n] : 0.0f) + hsum256_ps(v10);
+            float s11 = (accumulate ? c1[n + 1] : 0.0f) + hsum256_ps(v11);
+            float s12 = (accumulate ? c1[n + 2] : 0.0f) + hsum256_ps(v12);
+            float s13 = (accumulate ? c1[n + 3] : 0.0f) + hsum256_ps(v13);
+            for (; k < K; ++k) {
+                const float ak0 = a0[k], ak1 = a1[k];
+                const float bk0 = b0[k], bk1 = b1[k], bk2 = b2[k], bk3 = b3[k];
+                s00 += ak0 * bk0; s01 += ak0 * bk1; s02 += ak0 * bk2; s03 += ak0 * bk3;
+                s10 += ak1 * bk0; s11 += ak1 * bk1; s12 += ak1 * bk2; s13 += ak1 * bk3;
+            }
+            c0[n] = s00; c0[n + 1] = s01; c0[n + 2] = s02; c0[n + 3] = s03;
+            c1[n] = s10; c1[n + 1] = s11; c1[n + 2] = s12; c1[n + 3] = s13;
+        }
+        for (; n < N; ++n) {
+            const float* b_row = B + n * K;
+            __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+            size_t k = 0;
+            for (; k + 7 < K; k += 8) {
+                __m256 vb = _mm256_loadu_ps(b_row + k);
+                v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + k), vb, v0);
+                v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + k), vb, v1);
+            }
+            float s0 = (accumulate ? c0[n] : 0.0f) + hsum256_ps(v0);
+            float s1 = (accumulate ? c1[n] : 0.0f) + hsum256_ps(v1);
+            for (; k < K; ++k) { s0 += a0[k] * b_row[k]; s1 += a1[k] * b_row[k]; }
+            c0[n] = s0; c1[n] = s1;
+        }
+    }
+    for (; m < m_end; ++m) {
+        const float* a_row = A + m * K;
+        float* c_row = C + m * N;
+        size_t n = 0;
+        for (; n + 3 < N; n += 4) {
+            const float* b0 = B + n * K;
+            const float* b1 = B + (n + 1) * K;
+            const float* b2 = B + (n + 2) * K;
+            const float* b3 = B + (n + 3) * K;
+            __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps(),
+                   v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
+            size_t k = 0;
+            for (; k + 7 < K; k += 8) {
+                __m256 va = _mm256_loadu_ps(a_row + k);
+                v0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b0 + k), v0);
+                v1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b1 + k), v1);
+                v2 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b2 + k), v2);
+                v3 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b3 + k), v3);
+            }
+            float s0 = (accumulate ? c_row[n] : 0.0f) + hsum256_ps(v0);
+            float s1 = (accumulate ? c_row[n + 1] : 0.0f) + hsum256_ps(v1);
+            float s2 = (accumulate ? c_row[n + 2] : 0.0f) + hsum256_ps(v2);
+            float s3 = (accumulate ? c_row[n + 3] : 0.0f) + hsum256_ps(v3);
+            for (; k < K; ++k) {
+                const float ak = a_row[k];
+                s0 += ak * b0[k]; s1 += ak * b1[k]; s2 += ak * b2[k]; s3 += ak * b3[k];
+            }
+            c_row[n] = s0; c_row[n + 1] = s1; c_row[n + 2] = s2; c_row[n + 3] = s3;
+        }
+        for (; n < N; ++n) {
+            const float* b_row = B + n * K;
+            __m256 vacc = _mm256_setzero_ps();
+            size_t k = 0;
+            for (; k + 7 < K; k += 8) {
+                vacc = _mm256_fmadd_ps(_mm256_loadu_ps(a_row + k), _mm256_loadu_ps(b_row + k), vacc);
+            }
+            float acc = (accumulate ? c_row[n] : 0.0f) + hsum256_ps(vacc);
+            for (; k < K; ++k) acc += a_row[k] * b_row[k];
+            c_row[n] = acc;
+        }
+    }
+}
+
+static LITYX_TARGET_AVX2_FMA void matmul_tn_worker_avx2(
+    const float* A, const float* B, float* C, size_t M, size_t N, size_t K, size_t m_begin, size_t m_end
+) {
+    constexpr size_t KC = 128;
+    for (size_t k0 = 0; k0 < K; k0 += KC) {
+        const size_t kend = std::min(K, k0 + KC);
+        size_t m = m_begin;
+        for (; m + 3 < m_end; m += 4) {
+            float* c0 = C + m * N;
+            float* c1 = C + (m + 1) * N;
+            float* c2 = C + (m + 2) * N;
+            float* c3 = C + (m + 3) * N;
+            size_t n = 0;
+            for (; n + 15 < N; n += 16) {
+                __m256 r00 = _mm256_loadu_ps(c0 + n), r01 = _mm256_loadu_ps(c0 + n + 8);
+                __m256 r10 = _mm256_loadu_ps(c1 + n), r11 = _mm256_loadu_ps(c1 + n + 8);
+                __m256 r20 = _mm256_loadu_ps(c2 + n), r21 = _mm256_loadu_ps(c2 + n + 8);
+                __m256 r30 = _mm256_loadu_ps(c3 + n), r31 = _mm256_loadu_ps(c3 + n + 8);
+                for (size_t k = k0; k < kend; ++k) {
+                    const float* ar = A + k * M + m;
+                    const float* br = B + k * N + n;
+                    __m256 vb0 = _mm256_loadu_ps(br);
+                    __m256 vb1 = _mm256_loadu_ps(br + 8);
+                    __m256 va0 = _mm256_set1_ps(ar[0]);
+                    __m256 va1 = _mm256_set1_ps(ar[1]);
+                    __m256 va2 = _mm256_set1_ps(ar[2]);
+                    __m256 va3 = _mm256_set1_ps(ar[3]);
+                    r00 = _mm256_fmadd_ps(va0, vb0, r00); r01 = _mm256_fmadd_ps(va0, vb1, r01);
+                    r10 = _mm256_fmadd_ps(va1, vb0, r10); r11 = _mm256_fmadd_ps(va1, vb1, r11);
+                    r20 = _mm256_fmadd_ps(va2, vb0, r20); r21 = _mm256_fmadd_ps(va2, vb1, r21);
+                    r30 = _mm256_fmadd_ps(va3, vb0, r30); r31 = _mm256_fmadd_ps(va3, vb1, r31);
+                }
+                _mm256_storeu_ps(c0 + n, r00); _mm256_storeu_ps(c0 + n + 8, r01);
+                _mm256_storeu_ps(c1 + n, r10); _mm256_storeu_ps(c1 + n + 8, r11);
+                _mm256_storeu_ps(c2 + n, r20); _mm256_storeu_ps(c2 + n + 8, r21);
+                _mm256_storeu_ps(c3 + n, r30); _mm256_storeu_ps(c3 + n + 8, r31);
+            }
+            for (; n + 7 < N; n += 8) {
+                __m256 r0 = _mm256_loadu_ps(c0 + n), r1 = _mm256_loadu_ps(c1 + n);
+                __m256 r2 = _mm256_loadu_ps(c2 + n), r3 = _mm256_loadu_ps(c3 + n);
+                for (size_t k = k0; k < kend; ++k) {
+                    const float* ar = A + k * M + m;
+                    __m256 vb = _mm256_loadu_ps(B + k * N + n);
+                    r0 = _mm256_fmadd_ps(_mm256_set1_ps(ar[0]), vb, r0);
+                    r1 = _mm256_fmadd_ps(_mm256_set1_ps(ar[1]), vb, r1);
+                    r2 = _mm256_fmadd_ps(_mm256_set1_ps(ar[2]), vb, r2);
+                    r3 = _mm256_fmadd_ps(_mm256_set1_ps(ar[3]), vb, r3);
+                }
+                _mm256_storeu_ps(c0 + n, r0); _mm256_storeu_ps(c1 + n, r1);
+                _mm256_storeu_ps(c2 + n, r2); _mm256_storeu_ps(c3 + n, r3);
+            }
+            for (; n < N; ++n) {
+                float s0 = c0[n], s1 = c1[n], s2 = c2[n], s3 = c3[n];
+                for (size_t k = k0; k < kend; ++k) {
+                    const float* ar = A + k * M + m;
+                    float bn = B[k * N + n];
+                    s0 += ar[0] * bn; s1 += ar[1] * bn; s2 += ar[2] * bn; s3 += ar[3] * bn;
+                }
+                c0[n] = s0; c1[n] = s1; c2[n] = s2; c3[n] = s3;
+            }
+        }
+        for (; m < m_end; ++m) {
+            float* c_row = C + m * N;
+            size_t n = 0;
+            for (; n + 15 < N; n += 16) {
+                __m256 r0 = _mm256_loadu_ps(c_row + n), r1 = _mm256_loadu_ps(c_row + n + 8);
+                for (size_t k = k0; k < kend; ++k) {
+                    __m256 va = _mm256_set1_ps(A[k * M + m]);
+                    const float* br = B + k * N + n;
+                    r0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(br), r0);
+                    r1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(br + 8), r1);
+                }
+                _mm256_storeu_ps(c_row + n, r0);
+                _mm256_storeu_ps(c_row + n + 8, r1);
+            }
+            for (; n + 7 < N; n += 8) {
+                __m256 r0 = _mm256_loadu_ps(c_row + n);
+                for (size_t k = k0; k < kend; ++k) {
+                    r0 = _mm256_fmadd_ps(_mm256_set1_ps(A[k * M + m]), _mm256_loadu_ps(B + k * N + n), r0);
+                }
+                _mm256_storeu_ps(c_row + n, r0);
+            }
+            for (; n < N; ++n) {
+                float acc = c_row[n];
+                for (size_t k = k0; k < kend; ++k) acc += A[k * M + m] * B[k * N + n];
+                c_row[n] = acc;
+            }
+        }
+    }
+}
+#endif
+
+static bool try_gpu_gemm_dispatch(
+    int op, const float* A, const float* B, float* C,
+    size_t M, size_t N, size_t K, bool accumulate, bool use_pool,
+    uint64_t engine_uid, uint64_t weights_version, bool cache_b
+) {
+    auto& cluster = GpuCluster::instance();
+    if (cluster.device_count() == 0) return false;
+    GpuCluster::GpuDevice* dev = g_tls_gpu_ctx.device;
+    bool via_tls = (dev != nullptr && g_tls_gpu_ctx.engine_uid == engine_uid);
+    if (!via_tls) {
+        if (!use_pool || M < 8) return false;
+        dev = cluster.device_at(0);
+    }
+    if (!dev || M < 4 || N < 8 || K < 8) return false;
+    const uint64_t default_min = (dev->kind == GpuCluster::BackendKind::OpenCL) ? 1048576ULL : 524288ULL;
+    const uint64_t min_ops = parse_env_u64("LITYX_GPU_MIN_OPS", via_tls ? default_min : default_min * 2ULL);
+    const uint64_t ops = static_cast<uint64_t>(M) * static_cast<uint64_t>(N) * static_cast<uint64_t>(K);
+    if (ops < min_ops) return false;
+    return cluster.gemm(*dev, op, A, B, C, M, N, K, accumulate, engine_uid, weights_version, cache_b);
+}
+
+void LityxNeuralEngine::matmul_nn(const float* A, const float* B, float* C,
+                                  size_t M, size_t N, size_t K, bool accumulate, bool use_pool, bool use_blas, bool cache_b) {
+    if (try_gpu_gemm_dispatch(0, A, B, C, M, N, K, accumulate, use_pool,
+                              engine_uid_, weights_version_.load(std::memory_order_relaxed), cache_b)) {
+        return;
+    }
+    if (use_blas && g_cblas_sgemm && (M * N * K >= 262144ULL)) {
+        g_cblas_sgemm(101, 111, 111,
+                      static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                      1.0f, A, static_cast<int>(K), B, static_cast<int>(N),
+                      accumulate ? 1.0f : 0.0f, C, static_cast<int>(N));
+        return;
+    }
+    if (!accumulate) {
+        std::fill(C, C + M * N, 0.0f);
+    }
+    const auto& sc = runtime_simd_caps();
+    const bool use_avx2 = sc.avx2 && sc.fma;
+    constexpr size_t KC = 128;
+    auto worker = [&](size_t m_begin, size_t m_end) {
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (LITYX_HAS_X86_TARGET_ATTR || defined(_MSC_VER) || (defined(__AVX2__) && defined(__FMA__)))
+        if (use_avx2) {
+            matmul_nn_worker_avx2(A, B, C, N, K, m_begin, m_end);
+            return;
+        }
+#else
+        (void)use_avx2;
+#endif
+        for (size_t k0 = 0; k0 < K; k0 += KC) {
+            const size_t kend = std::min(K, k0 + KC);
+            for (size_t m = m_begin; m < m_end; ++m) {
+                const float* a_row = A + m * K;
+                float* c_row = C + m * N;
+                for (size_t k = k0; k < kend; ++k) {
+                    const float ak = a_row[k];
+                    const float* b_row = B + k * N;
+                    for (size_t n = 0; n < N; ++n) c_row[n] += ak * b_row[n];
+                }
+            }
+        }
+    };
+    if (use_pool && pool_ && M * N * K >= 131072 && M >= 2) {
+        pool_->parallel_for(M, worker);
+    } else {
+        worker(0, M);
+    }
+}
+
+void LityxNeuralEngine::matmul_nt(const float* A, const float* B, float* C,
+                                  size_t M, size_t N, size_t K, bool accumulate, bool use_pool, bool use_blas, bool cache_b) {
+    if (try_gpu_gemm_dispatch(1, A, B, C, M, N, K, accumulate, use_pool,
+                              engine_uid_, weights_version_.load(std::memory_order_relaxed), cache_b)) {
+        return;
+    }
+    if (use_blas && g_cblas_sgemm && (M * N * K >= 262144ULL)) {
+        g_cblas_sgemm(101, 111, 112,
+                      static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                      1.0f, A, static_cast<int>(K), B, static_cast<int>(K),
+                      accumulate ? 1.0f : 0.0f, C, static_cast<int>(N));
+        return;
+    }
+    const auto& sc = runtime_simd_caps();
+    const bool use_avx2 = sc.avx2 && sc.fma;
+    auto worker = [&](size_t m_begin, size_t m_end) {
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (LITYX_HAS_X86_TARGET_ATTR || defined(_MSC_VER) || (defined(__AVX2__) && defined(__FMA__)))
+        if (use_avx2) {
+            matmul_nt_worker_avx2(A, B, C, N, K, accumulate, m_begin, m_end);
+            return;
+        }
+#else
+        (void)use_avx2;
+#endif
+        for (size_t m = m_begin; m < m_end; ++m) {
+            const float* a_row = A + m * K;
+            float* c_row = C + m * N;
+            for (size_t n = 0; n < N; ++n) {
+                const float* b_row = B + n * K;
+                float acc = accumulate ? c_row[n] : 0.0f;
+                for (size_t k = 0; k < K; ++k) acc += a_row[k] * b_row[k];
+                c_row[n] = acc;
+            }
+        }
+    };
+    if (use_pool && pool_ && M * N * K >= 131072 && M >= 2) {
+        pool_->parallel_for(M, worker);
+    } else {
+        worker(0, M);
+    }
+}
+
+void LityxNeuralEngine::matmul_tn(const float* A, const float* B, float* C,
+                                  size_t M, size_t N, size_t K, bool accumulate, bool use_pool, bool use_blas, bool cache_b) {
+    if (try_gpu_gemm_dispatch(2, A, B, C, M, N, K, accumulate, use_pool,
+                              engine_uid_, weights_version_.load(std::memory_order_relaxed), cache_b)) {
+        return;
+    }
+    if (use_blas && g_cblas_sgemm && (M * N * K >= 262144ULL)) {
+        g_cblas_sgemm(101, 112, 111,
+                      static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                      1.0f, A, static_cast<int>(M), B, static_cast<int>(N),
+                      accumulate ? 1.0f : 0.0f, C, static_cast<int>(N));
+        return;
+    }
+    if (!accumulate) {
+        std::fill(C, C + M * N, 0.0f);
+    }
+    const auto& sc = runtime_simd_caps();
+    const bool use_avx2 = sc.avx2 && sc.fma;
+    constexpr size_t KC = 128;
+    auto worker = [&](size_t m_begin, size_t m_end) {
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (LITYX_HAS_X86_TARGET_ATTR || defined(_MSC_VER) || (defined(__AVX2__) && defined(__FMA__)))
+        if (use_avx2) {
+            matmul_tn_worker_avx2(A, B, C, M, N, K, m_begin, m_end);
+            return;
+        }
+#else
+        (void)use_avx2;
+#endif
+        for (size_t k0 = 0; k0 < K; k0 += KC) {
+            const size_t kend = std::min(K, k0 + KC);
+            for (size_t m = m_begin; m < m_end; ++m) {
+                float* c_row = C + m * N;
+                for (size_t k = k0; k < kend; ++k) {
+                    const float ak = A[k * M + m];
+                    const float* b_row = B + k * N;
+                    for (size_t n = 0; n < N; ++n) c_row[n] += ak * b_row[n];
+                }
+            }
+        }
+    };
+    if (use_pool && pool_ && M * N * K >= 131072 && M >= 2) {
+        pool_->parallel_for(M, worker);
+    } else {
+        worker(0, M);
+    }
+}
+
+// ============================================================================
+// Runtime-Dispatched SIMD Vector & Optimizer Helpers (AVX2+FMA / Scalar)
+// ============================================================================
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (LITYX_HAS_X86_TARGET_ATTR || defined(_MSC_VER) || (defined(__AVX2__) && defined(__FMA__)))
+#define LITYX_ENABLE_AVX2_FMA_KERNELS 1
+#else
+#define LITYX_ENABLE_AVX2_FMA_KERNELS 0
+#endif
+
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+static LITYX_TARGET_AVX2_FMA void rmsnorm_fwd_row_avx2(
+    const float* xr, const float* w, float* nr, size_t D, float eps, float& inv_out
+) {
+    __m256 vsq = _mm256_setzero_ps();
+    size_t d = 0;
+    for (; d + 7 < D; d += 8) {
+        __m256 vx = _mm256_loadu_ps(xr + d);
+        vsq = _mm256_fmadd_ps(vx, vx, vsq);
+    }
+    float sq = hsum256_ps(vsq);
+    for (; d < D; ++d) sq += xr[d] * xr[d];
+    float inv = 1.0f / std::sqrt(sq / static_cast<float>(D) + eps);
+    inv_out = inv;
+    __m256 vinv = _mm256_set1_ps(inv);
+    d = 0;
+    for (; d + 7 < D; d += 8) {
+        _mm256_storeu_ps(nr + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xr + d), vinv), _mm256_loadu_ps(w + d)));
+    }
+    for (; d < D; ++d) nr[d] = xr[d] * inv * w[d];
+}
+
+static LITYX_TARGET_AVX2_FMA void rmsnorm_bwd_row_avx2(
+    const float* xr, const float* dy, const float* w,
+    float* dw, float* dxr, size_t D, float inv, bool accum_dx
+) {
+    __m256 vinv = _mm256_set1_ps(inv);
+    __m256 vdot = _mm256_setzero_ps();
+    size_t d = 0;
+    for (; d + 7 < D; d += 8) {
+        __m256 vx = _mm256_loadu_ps(xr + d);
+        __m256 vdy = _mm256_loadu_ps(dy + d);
+        __m256 vw = _mm256_loadu_ps(w + d);
+        __m256 vdw = _mm256_loadu_ps(dw + d);
+        vdw = _mm256_fmadd_ps(_mm256_mul_ps(vdy, vx), vinv, vdw);
+        _mm256_storeu_ps(dw + d, vdw);
+        vdot = _mm256_fmadd_ps(_mm256_mul_ps(vdy, vw), vx, vdot);
+    }
+    float dot = hsum256_ps(vdot);
+    for (; d < D; ++d) {
+        dw[d] += dy[d] * xr[d] * inv;
+        dot += (dy[d] * w[d]) * xr[d];
+    }
+    float coeff = dot * inv * inv / static_cast<float>(D);
+    __m256 vcoeff = _mm256_set1_ps(coeff);
+    d = 0;
+    if (accum_dx) {
+        for (; d + 7 < D; d += 8) {
+            __m256 vdx = _mm256_loadu_ps(dxr + d);
+            __m256 term = _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(dy + d), _mm256_loadu_ps(w + d)),
+                                        _mm256_mul_ps(_mm256_loadu_ps(xr + d), vcoeff));
+            _mm256_storeu_ps(dxr + d, _mm256_fmadd_ps(vinv, term, vdx));
+        }
+        for (; d < D; ++d) dxr[d] += inv * (dy[d] * w[d] - xr[d] * coeff);
+    } else {
+        for (; d + 7 < D; d += 8) {
+            __m256 term = _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(dy + d), _mm256_loadu_ps(w + d)),
+                                        _mm256_mul_ps(_mm256_loadu_ps(xr + d), vcoeff));
+            _mm256_storeu_ps(dxr + d, _mm256_mul_ps(vinv, term));
+        }
+        for (; d < D; ++d) dxr[d] = inv * (dy[d] * w[d] - xr[d] * coeff);
+    }
+}
+
+static LITYX_TARGET_AVX2_FMA float vec_dot_avx2(const float* a, const float* b, size_t len) {
+    __m256 v = _mm256_setzero_ps();
+    size_t d = 0;
+    for (; d + 7 < len; d += 8) {
+        v = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), v);
+    }
+    float dot = hsum256_ps(v);
+    for (; d < len; ++d) dot += a[d] * b[d];
+    return dot;
+}
+
+static LITYX_TARGET_AVX2_FMA void vec_fmadd_scalar_avx2(float* dst, const float* src, float alpha, size_t len) {
+    __m256 va = _mm256_set1_ps(alpha);
+    size_t d = 0;
+    for (; d + 7 < len; d += 8) {
+        _mm256_storeu_ps(dst + d, _mm256_fmadd_ps(va, _mm256_loadu_ps(src + d), _mm256_loadu_ps(dst + d)));
+    }
+    for (; d < len; ++d) dst[d] += alpha * src[d];
+}
+
+static LITYX_TARGET_AVX2_FMA void vec_add_avx2(float* dst, const float* a, const float* b, size_t n) {
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+    }
+    for (; i < n; ++i) dst[i] = a[i] + b[i];
+}
+
+static LITYX_TARGET_AVX2_FMA void vec_accum_avx2(float* dst, const float* src, size_t n) {
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i)));
+    }
+    for (; i < n; ++i) dst[i] += src[i];
+}
+
+static LITYX_TARGET_AVX2_FMA void vec_accum_scaled_avx2(float* dst, const float* src, const float* scale_arr, size_t n) {
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(_mm256_loadu_ps(src + i), _mm256_loadu_ps(scale_arr + i), _mm256_loadu_ps(dst + i)));
+    }
+    for (; i < n; ++i) dst[i] += src[i] * scale_arr[i];
+}
+
+static LITYX_TARGET_AVX2_FMA double vec_scale_norm_sq_avx2(float* dst, float scale, size_t n) {
+    __m256 vsc = _mm256_set1_ps(scale);
+    __m256d vacc = _mm256_setzero_pd();
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 vd = _mm256_mul_ps(_mm256_loadu_ps(dst + i), vsc);
+        _mm256_storeu_ps(dst + i, vd);
+        __m256d lo = _mm256_cvtps_pd(_mm256_castps256_ps128(vd));
+        __m256d hi = _mm256_cvtps_pd(_mm256_extractf128_ps(vd, 1));
+        vacc = _mm256_fmadd_pd(lo, lo, vacc);
+        vacc = _mm256_fmadd_pd(hi, hi, vacc);
+    }
+    alignas(32) double tmp[4];
+    _mm256_storeu_pd(tmp, vacc);
+    double sum_sq = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    for (; i < n; ++i) {
+        float v = dst[i] * scale;
+        dst[i] = v;
+        sum_sq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    return sum_sq;
+}
+
+static LITYX_TARGET_AVX2_FMA void softmax_probs_row_avx2(float* pr, size_t n) {
+    float max_s = pr[0];
+    size_t i = 1;
+    if (n >= 8) {
+        __m256 vmax = _mm256_loadu_ps(pr);
+        for (i = 8; i + 7 < n; i += 8) vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(pr + i));
+        alignas(32) float tmp[8];
+        _mm256_storeu_ps(tmp, vmax);
+        max_s = tmp[0];
+        for (int j = 1; j < 8; ++j) if (tmp[j] > max_s) max_s = tmp[j];
+    }
+    for (; i < n; ++i) if (pr[i] > max_s) max_s = pr[i];
+
+    __m256 vmax_s = _mm256_set1_ps(max_s);
+    __m256 vsum = _mm256_setzero_ps();
+    i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 ve = exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(pr + i), vmax_s));
+        _mm256_storeu_ps(pr + i, ve);
+        vsum = _mm256_add_ps(vsum, ve);
+    }
+    float sum_e = hsum256_ps(vsum);
+    for (; i < n; ++i) {
+        float e = std::exp(pr[i] - max_s);
+        pr[i] = e;
+        sum_e += e;
+    }
+    float inv_sum = 1.0f / (sum_e + 1e-12f);
+    __m256 vinv = _mm256_set1_ps(inv_sum);
+    i = 0;
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_ps(pr + i, _mm256_mul_ps(_mm256_loadu_ps(pr + i), vinv));
+    }
+    for (; i < n; ++i) pr[i] *= inv_sum;
+}
+
+static LITYX_TARGET_AVX2_FMA void swiglu_fwd_avx2(
+    const float* gate, const float* up, float* silu_gate_out, float* ffn_act_out, size_t n
+) {
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    const __m256 vneg = _mm256_set1_ps(-30.0f);
+    const __m256 vpos = _mm256_set1_ps(30.0f);
+    const __m256 vzero = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 vg = _mm256_loadu_ps(gate + i);
+        __m256 vc = _mm256_max_ps(vneg, _mm256_min_ps(vpos, vg));
+        __m256 vsig = _mm256_div_ps(vone, _mm256_add_ps(vone, exp256_ps(_mm256_sub_ps(vzero, vc))));
+        __m256 vsg = _mm256_mul_ps(vg, vsig);
+        if (silu_gate_out) _mm256_storeu_ps(silu_gate_out + i, vsg);
+        _mm256_storeu_ps(ffn_act_out + i, _mm256_mul_ps(vsg, _mm256_loadu_ps(up + i)));
+    }
+    for (; i < n; ++i) {
+        float g = gate[i];
+        float sig = 1.0f / (1.0f + std::exp(-std::max(-30.0f, std::min(30.0f, g))));
+        float sg = g * sig;
+        if (silu_gate_out) silu_gate_out[i] = sg;
+        ffn_act_out[i] = sg * up[i];
+    }
+}
+
+static LITYX_TARGET_AVX2_FMA void swiglu_bwd_avx2(
+    const float* gate, const float* up, const float* silu_gate,
+    const float* d_ffn_act, float* d_gate, float* d_up, size_t n
+) {
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    const __m256 vneg = _mm256_set1_ps(-30.0f);
+    const __m256 vpos = _mm256_set1_ps(30.0f);
+    const __m256 vzero = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 vg = _mm256_loadu_ps(gate + i);
+        __m256 vc = _mm256_max_ps(vneg, _mm256_min_ps(vpos, vg));
+        __m256 vsig = _mm256_div_ps(vone, _mm256_add_ps(vone, exp256_ps(_mm256_sub_ps(vzero, vc))));
+        __m256 vdsilu = _mm256_mul_ps(vsig, _mm256_fmadd_ps(vg, _mm256_sub_ps(vone, vsig), vone));
+        __m256 vdf = _mm256_loadu_ps(d_ffn_act + i);
+        _mm256_storeu_ps(d_up + i, _mm256_mul_ps(vdf, _mm256_loadu_ps(silu_gate + i)));
+        _mm256_storeu_ps(d_gate + i, _mm256_mul_ps(_mm256_mul_ps(vdf, _mm256_loadu_ps(up + i)), vdsilu));
+    }
+    for (; i < n; ++i) {
+        float g = gate[i];
+        float sig = 1.0f / (1.0f + std::exp(-std::max(-30.0f, std::min(30.0f, g))));
+        float dsilu_dg = sig * (1.0f + g * (1.0f - sig));
+        float df = d_ffn_act[i];
+        d_up[i] = df * silu_gate[i];
+        d_gate[i] = (df * up[i]) * dsilu_dg;
+    }
+}
+
+static LITYX_TARGET_AVX2_FMA void cross_entropy_row_stats_avx2(
+    const float* lr, size_t V, float& out_max_l, float& out_sum_e, float& out_sum_sh, float* out_dlr
+) {
+    float max_l = lr[0];
+    size_t v = 1;
+    if (V >= 8) {
+        __m256 vmax = _mm256_loadu_ps(lr);
+        for (v = 8; v + 7 < V; v += 8) vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(lr + v));
+        alignas(32) float tmp[8];
+        _mm256_storeu_ps(tmp, vmax);
+        max_l = tmp[0];
+        for (int j = 1; j < 8; ++j) if (tmp[j] > max_l) max_l = tmp[j];
+    }
+    for (; v < V; ++v) if (lr[v] > max_l) max_l = lr[v];
+
+    __m256 vmaxl = _mm256_set1_ps(max_l);
+    __m256 vsum_e = _mm256_setzero_ps();
+    __m256 vsum_sh = _mm256_setzero_ps();
+    v = 0;
+    for (; v + 7 < V; v += 8) {
+        __m256 vsh = _mm256_sub_ps(_mm256_loadu_ps(lr + v), vmaxl);
+        __m256 ve = exp256_ps(vsh);
+        if (out_dlr) _mm256_storeu_ps(out_dlr + v, ve);
+        vsum_sh = _mm256_add_ps(vsum_sh, vsh);
+        vsum_e = _mm256_add_ps(vsum_e, ve);
+    }
+    float sum_e = hsum256_ps(vsum_e);
+    float sum_sh = hsum256_ps(vsum_sh);
+    for (; v < V; ++v) {
+        float sh = lr[v] - max_l;
+        sum_sh += sh;
+        float e = std::exp(sh);
+        if (out_dlr) out_dlr[v] = e;
+        sum_e += e;
+    }
+    out_max_l = max_l;
+    out_sum_e = sum_e;
+    out_sum_sh = sum_sh;
+}
+
+static LITYX_TARGET_AVX2_FMA void scale_bias_row_avx2(float* dlr, size_t V, float scale, float neg_bias) {
+    __m256 vsc = _mm256_set1_ps(scale);
+    __m256 vbneg = _mm256_set1_ps(neg_bias);
+    size_t v = 0;
+    for (; v + 7 < V; v += 8) {
+        _mm256_storeu_ps(dlr + v, _mm256_sub_ps(_mm256_mul_ps(_mm256_loadu_ps(dlr + v), vsc), vbneg));
+    }
+    for (; v < V; ++v) dlr[v] = dlr[v] * scale - neg_bias;
+}
+
+static LITYX_TARGET_AVX2_FMA void adamw_ema_update_avx2(
+    float* w, const float* g, float* m, float* v, float* ema_w, size_t n,
+    float clip_scale, float beta1, float beta2, float inv_bc1, float inv_bc2,
+    float lr, float wd, float eps, float ema_decay
+) {
+    const __m256 vclip = _mm256_set1_ps(clip_scale);
+    const __m256 vb1 = _mm256_set1_ps(beta1);
+    const __m256 vb1c = _mm256_set1_ps(1.0f - beta1);
+    const __m256 vb2 = _mm256_set1_ps(beta2);
+    const __m256 vb2c = _mm256_set1_ps(1.0f - beta2);
+    const __m256 vibc1 = _mm256_set1_ps(inv_bc1);
+    const __m256 vibc2 = _mm256_set1_ps(inv_bc2);
+    const __m256 vlr = _mm256_set1_ps(lr);
+    const __m256 vwd_f = _mm256_set1_ps(1.0f - lr * wd);
+    const __m256 veps = _mm256_set1_ps(eps);
+    const __m256 vema = _mm256_set1_ps(ema_decay);
+    const __m256 vemac = _mm256_set1_ps(1.0f - ema_decay);
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 gk = _mm256_mul_ps(_mm256_loadu_ps(g + i), vclip);
+        __m256 mk = _mm256_fmadd_ps(vb1, _mm256_loadu_ps(m + i), _mm256_mul_ps(vb1c, gk));
+        __m256 vk = _mm256_fmadd_ps(vb2, _mm256_loadu_ps(v + i), _mm256_mul_ps(vb2c, _mm256_mul_ps(gk, gk)));
+        _mm256_storeu_ps(m + i, mk);
+        _mm256_storeu_ps(v + i, vk);
+        __m256 m_hat = _mm256_mul_ps(mk, vibc1);
+        __m256 v_hat = _mm256_mul_ps(vk, vibc2);
+        __m256 denom = _mm256_add_ps(_mm256_sqrt_ps(v_hat), veps);
+        __m256 wk = _mm256_fnmadd_ps(vlr, _mm256_div_ps(m_hat, denom), _mm256_mul_ps(_mm256_loadu_ps(w + i), vwd_f));
+        _mm256_storeu_ps(w + i, wk);
+        if (ema_w) {
+            __m256 ek = _mm256_fmadd_ps(vema, _mm256_loadu_ps(ema_w + i), _mm256_mul_ps(vemac, wk));
+            _mm256_storeu_ps(ema_w + i, ek);
+        }
+    }
+    const float one_b1 = 1.0f - beta1;
+    const float one_b2 = 1.0f - beta2;
+    const float wd_f = 1.0f - lr * wd;
+    const float ema_c = 1.0f - ema_decay;
+    for (; i < n; ++i) {
+        float gk = g[i] * clip_scale;
+        float mk = beta1 * m[i] + one_b1 * gk;
+        float vk = beta2 * v[i] + one_b2 * gk * gk;
+        m[i] = mk;
+        v[i] = vk;
+        float m_hat = mk * inv_bc1;
+        float v_hat = vk * inv_bc2;
+        float wk = w[i] * wd_f - lr * (m_hat / (std::sqrt(v_hat) + eps));
+        w[i] = wk;
+        if (ema_w) ema_w[i] = ema_decay * ema_w[i] + ema_c * wk;
+    }
+}
+#endif
+
+static inline bool use_avx2_fma_runtime() {
+    const auto& c = runtime_simd_caps();
+    return c.avx2 && c.fma;
+}
+
+static inline void rmsnorm_fwd_row(const float* xr, const float* w, float* nr, size_t D, float eps, float& inv_out) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) {
+        rmsnorm_fwd_row_avx2(xr, w, nr, D, eps, inv_out);
+        return;
+    }
+#endif
+    float sq = 0.0f;
+    for (size_t d = 0; d < D; ++d) sq += xr[d] * xr[d];
+    float inv = 1.0f / std::sqrt(sq / static_cast<float>(D) + eps);
+    inv_out = inv;
+    for (size_t d = 0; d < D; ++d) nr[d] = xr[d] * inv * w[d];
+}
+
+static inline void rmsnorm_bwd_row(const float* xr, const float* dy, const float* w,
+                                   float* dw, float* dxr, size_t D, float inv, bool accum_dx) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) {
+        rmsnorm_bwd_row_avx2(xr, dy, w, dw, dxr, D, inv, accum_dx);
+        return;
+    }
+#endif
+    float dot = 0.0f;
+    for (size_t d = 0; d < D; ++d) {
+        dw[d] += dy[d] * xr[d] * inv;
+        dot += (dy[d] * w[d]) * xr[d];
+    }
+    float coeff = dot * inv * inv / static_cast<float>(D);
+    if (accum_dx) {
+        for (size_t d = 0; d < D; ++d) dxr[d] += inv * (dy[d] * w[d] - xr[d] * coeff);
+    } else {
+        for (size_t d = 0; d < D; ++d) dxr[d] = inv * (dy[d] * w[d] - xr[d] * coeff);
+    }
+}
+
+static inline float vec_dot_ps(const float* a, const float* b, size_t len) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) return vec_dot_avx2(a, b, len);
+#endif
+    float dot = 0.0f;
+    for (size_t d = 0; d < len; ++d) dot += a[d] * b[d];
+    return dot;
+}
+
+static inline void vec_fmadd_scalar_ps(float* dst, const float* src, float alpha, size_t len) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) { vec_fmadd_scalar_avx2(dst, src, alpha, len); return; }
+#endif
+    for (size_t d = 0; d < len; ++d) dst[d] += alpha * src[d];
+}
+
+static inline void vec_add_ps(float* dst, const float* a, const float* b, size_t n) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) { vec_add_avx2(dst, a, b, n); return; }
+#endif
+    for (size_t i = 0; i < n; ++i) dst[i] = a[i] + b[i];
+}
+
+static inline void vec_accum_ps(float* dst, const float* src, size_t n) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) { vec_accum_avx2(dst, src, n); return; }
+#endif
+    for (size_t i = 0; i < n; ++i) dst[i] += src[i];
+}
+
+static inline void vec_accum_scaled_ps(float* dst, const float* src, const float* scale_arr, size_t n) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) { vec_accum_scaled_avx2(dst, src, scale_arr, n); return; }
+#endif
+    for (size_t i = 0; i < n; ++i) dst[i] += src[i] * scale_arr[i];
+}
+
+static inline double vec_scale_norm_sq_ps(float* dst, float scale, size_t n) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) return vec_scale_norm_sq_avx2(dst, scale, n);
+#endif
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        float v = dst[i] * scale;
+        dst[i] = v;
+        sum_sq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    return sum_sq;
+}
+
+static inline void softmax_probs_row(float* pr, size_t n) {
+    if (n == 0) return;
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) { softmax_probs_row_avx2(pr, n); return; }
+#endif
+    float max_s = pr[0];
+    for (size_t i = 1; i < n; ++i) if (pr[i] > max_s) max_s = pr[i];
+    float sum_e = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        float e = std::exp(pr[i] - max_s);
+        pr[i] = e;
+        sum_e += e;
+    }
+    float inv_sum = 1.0f / (sum_e + 1e-12f);
+    for (size_t i = 0; i < n; ++i) pr[i] *= inv_sum;
+}
+
+static inline void swiglu_fwd_vec(const float* gate, const float* up, float* silu_gate_out, float* ffn_act_out, size_t n) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) { swiglu_fwd_avx2(gate, up, silu_gate_out, ffn_act_out, n); return; }
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        float g = gate[i];
+        float sig = 1.0f / (1.0f + std::exp(-std::max(-30.0f, std::min(30.0f, g))));
+        float sg = g * sig;
+        if (silu_gate_out) silu_gate_out[i] = sg;
+        ffn_act_out[i] = sg * up[i];
+    }
+}
+
+static inline void swiglu_bwd_vec(const float* gate, const float* up, const float* silu_gate,
+                                  const float* d_ffn_act, float* d_gate, float* d_up, size_t n) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) { swiglu_bwd_avx2(gate, up, silu_gate, d_ffn_act, d_gate, d_up, n); return; }
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        float g = gate[i];
+        float sig = 1.0f / (1.0f + std::exp(-std::max(-30.0f, std::min(30.0f, g))));
+        float dsilu_dg = sig * (1.0f + g * (1.0f - sig));
+        float df = d_ffn_act[i];
+        d_up[i] = df * silu_gate[i];
+        d_gate[i] = (df * up[i]) * dsilu_dg;
+    }
+}
+
+static inline void cross_entropy_row_stats(const float* lr, size_t V,
+                                           float& out_max_l, float& out_sum_e, float& out_sum_sh, float* out_dlr) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) { cross_entropy_row_stats_avx2(lr, V, out_max_l, out_sum_e, out_sum_sh, out_dlr); return; }
+#endif
+    float max_l = lr[0];
+    for (size_t v = 1; v < V; ++v) if (lr[v] > max_l) max_l = lr[v];
+    float sum_e = 0.0f, sum_sh = 0.0f;
+    for (size_t v = 0; v < V; ++v) {
+        float sh = lr[v] - max_l;
+        sum_sh += sh;
+        float e = std::exp(sh);
+        if (out_dlr) out_dlr[v] = e;
+        sum_e += e;
+    }
+    out_max_l = max_l;
+    out_sum_e = sum_e;
+    out_sum_sh = sum_sh;
+}
+
+static inline void scale_bias_row_ps(float* dlr, size_t V, float scale, float neg_bias) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) { scale_bias_row_avx2(dlr, V, scale, neg_bias); return; }
+#endif
+    for (size_t v = 0; v < V; ++v) dlr[v] = dlr[v] * scale - neg_bias;
+}
+
+static inline void adamw_ema_update_array(
+    float* w, const float* g, float* m, float* v, float* ema_w, size_t n,
+    float clip_scale, float beta1, float beta2, float inv_bc1, float inv_bc2,
+    float lr, float wd, float eps, float ema_decay
+) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) {
+        adamw_ema_update_avx2(w, g, m, v, ema_w, n, clip_scale, beta1, beta2, inv_bc1, inv_bc2, lr, wd, eps, ema_decay);
+        return;
+    }
+#endif
+    const float one_b1 = 1.0f - beta1;
+    const float one_b2 = 1.0f - beta2;
+    const float wd_f = 1.0f - lr * wd;
+    const float ema_c = 1.0f - ema_decay;
+    for (size_t i = 0; i < n; ++i) {
+        float gk = g[i] * clip_scale;
+        float mk = beta1 * m[i] + one_b1 * gk;
+        float vk = beta2 * v[i] + one_b2 * gk * gk;
+        m[i] = mk;
+        v[i] = vk;
+        float m_hat = mk * inv_bc1;
+        float v_hat = vk * inv_bc2;
+        float wk = w[i] * wd_f - lr * (m_hat / (std::sqrt(v_hat) + eps));
+        w[i] = wk;
+        if (ema_w) ema_w[i] = ema_decay * ema_w[i] + ema_c * wk;
+    }
+}
+
+double LityxNeuralEngine::forward_backward_seq(
+    const std::vector<uint32_t>& tokens,
+    size_t prompt_len,
+    SeqWorkspace& ws,
+    std::vector<float>& d_tok_emb,
+    std::vector<LayerGrads>& d_layers,
+    std::vector<float>& d_rms_final,
+    float label_smoothing,
+    float dropout_rate,
+    uint64_t drop_seed,
+    bool use_pool,
+    const std::vector<uint8_t>* loss_mask
+) {
+    const size_t T = std::min<size_t>(tokens.size(), cfg_.max_seq_len);
+    if (T < 2) return 0.0;
+    const size_t D = cfg_.d_model;
+    const size_t H = cfg_.n_heads;
+    const size_t HD = D / H;
+    const size_t HALF = HD / 2;
+    const size_t F = cfg_.d_ff;
+    const size_t V = cfg_.vocab_size;
+    const size_t L = cfg_.n_layers;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    const bool has_loss_mask = (loss_mask != nullptr && !loss_mask->empty());
+
+    ws.ensure(T, D, H, F, V, L);
+    const bool use_drop = (dropout_rate > 0.001f);
+    const float keep_p = 1.0f - std::min(0.45f, dropout_rate);
+    const float inv_keep = 1.0f / keep_p;
+    const uint64_t drop_thresh = static_cast<uint64_t>(keep_p * static_cast<double>(0xFFFFFFFFU));
+    uint64_t rng_st = drop_seed ^ 0x9E3779B97F4A7C15ULL;
+
+    // 1. Embedding lookup + optional inverted dropout
+    for (size_t t = 0; t < T; ++t) {
+        uint32_t tid = tokens[t] < V ? tokens[t] : 0;
+        const float* src = tok_emb_.data() + static_cast<size_t>(tid) * D;
+        float* dst = ws.x.data() + t * D;
+        if (use_drop) {
+            float* dm = ws.emb_drop_mask.data() + t * D;
+            for (size_t d = 0; d < D; ++d) {
+                float m = ((xorshift64(rng_st) & 0xFFFFFFFFU) < drop_thresh) ? inv_keep : 0.0f;
+                dm[d] = m;
+                dst[d] = src[d] * m;
+            }
+        } else {
+            std::memcpy(dst, src, D * sizeof(float));
+        }
+    }
+
+    // 2. Transformer layers forward
+    for (size_t l = 0; l < L; ++l) {
+        const auto& lw = layers_[l];
+        auto& ac = ws.acts[l];
+        std::memcpy(ac.x_in.data(), ws.x.data(), T * D * sizeof(float));
+
+        for (size_t t = 0; t < T; ++t) {
+            rmsnorm_fwd_row(ac.x_in.data() + t * D, lw.rms_att.data(),
+                            ac.x_norm1.data() + t * D, D, cfg_.norm_eps, ac.inv_rms1[t]);
+        }
+
+        matmul_nt(ac.x_norm1.data(), lw.wq.data(), ac.q.data(), T, D, D, false, use_pool, true, true);
+        matmul_nt(ac.x_norm1.data(), lw.wk.data(), ac.k.data(), T, D, D, false, use_pool, true, true);
+        matmul_nt(ac.x_norm1.data(), lw.wv.data(), ac.v.data(), T, D, D, false, use_pool, true, true);
+
+        // RoPE on Q & K
+        for (size_t t = 0; t < T; ++t) {
+            const float* cs = rope_cos_.data() + t * HALF;
+            const float* sn = rope_sin_.data() + t * HALF;
+            for (size_t h = 0; h < H; ++h) {
+                float* qh = ac.q.data() + t * D + h * HD;
+                float* kh = ac.k.data() + t * D + h * HD;
+                for (size_t i = 0; i < HALF; ++i) {
+                    float c = cs[i], s = sn[i];
+                    float q0 = qh[2 * i], q1 = qh[2 * i + 1];
+                    qh[2 * i] = q0 * c - q1 * s;
+                    qh[2 * i + 1] = q0 * s + q1 * c;
+                    float k0 = kh[2 * i], k1 = kh[2 * i + 1];
+                    kh[2 * i] = k0 * c - k1 * s;
+                    kh[2 * i + 1] = k0 * s + k1 * c;
+                }
+            }
+        }
+
+        // Vectorized Causal Multi-Head Self-Attention (O(T) row buffer)
+        std::memset(ac.attn_ctx.data(), 0, T * D * sizeof(float));
+        for (size_t h = 0; h < H; ++h) {
+            for (size_t t = 0; t < T; ++t) {
+                const float* qh = ac.q.data() + t * D + h * HD;
+                float* pr = ws.attn_row_probs.data();
+                for (size_t s = 0; s <= t; ++s) {
+                    pr[s] = vec_dot_ps(qh, ac.k.data() + s * D + h * HD, HD) * attn_scale;
+                }
+                softmax_probs_row(pr, t + 1);
+                float* out_h = ac.attn_ctx.data() + t * D + h * HD;
+                for (size_t sp = 0; sp <= t; ++sp) {
+                    vec_fmadd_scalar_ps(out_h, ac.v.data() + sp * D + h * HD, pr[sp], HD);
+                }
+            }
+        }
+
+        // Output projection + Residual Dropout
+        matmul_nt(ac.attn_ctx.data(), lw.wo.data(), ws.attn_proj.data(), T, D, D, false, use_pool, true, true);
+        if (use_drop) {
+            for (size_t i = 0; i < T * D; ++i) {
+                float m = ((xorshift64(rng_st) & 0xFFFFFFFFU) < drop_thresh) ? inv_keep : 0.0f;
+                ac.drop_att[i] = m;
+                ac.x_mid[i] = ac.x_in[i] + ws.attn_proj[i] * m;
+            }
+        } else {
+            vec_add_ps(ac.x_mid.data(), ac.x_in.data(), ws.attn_proj.data(), T * D);
+        }
+
+        // Pre-FFN RMSNorm
+        for (size_t t = 0; t < T; ++t) {
+            rmsnorm_fwd_row(ac.x_mid.data() + t * D, lw.rms_ffn.data(),
+                            ac.x_norm2.data() + t * D, D, cfg_.norm_eps, ac.inv_rms2[t]);
+        }
+
+        // Runtime-SIMD SwiGLU FFN
+        matmul_nt(ac.x_norm2.data(), lw.w_gate.data(), ac.gate.data(), T, F, D, false, use_pool, true, true);
+        matmul_nt(ac.x_norm2.data(), lw.w_up.data(), ac.up.data(), T, F, D, false, use_pool, true, true);
+        swiglu_fwd_vec(ac.gate.data(), ac.up.data(), ac.silu_gate.data(), ac.ffn_act.data(), T * F);
+        matmul_nt(ac.ffn_act.data(), lw.w_down.data(), ws.ffn_out.data(), T, D, F, false, use_pool, true, true);
+
+        if (use_drop) {
+            for (size_t i = 0; i < T * D; ++i) {
+                float m = ((xorshift64(rng_st) & 0xFFFFFFFFU) < drop_thresh) ? inv_keep : 0.0f;
+                ac.drop_ffn[i] = m;
+                ws.x[i] = ac.x_mid[i] + ws.ffn_out[i] * m;
+            }
+        } else {
+            vec_add_ps(ws.x.data(), ac.x_mid.data(), ws.ffn_out.data(), T * D);
+        }
+    }
+
+    // 3. Final RMSNorm
+    std::memcpy(ws.x_before_final.data(), ws.x.data(), T * D * sizeof(float));
+    for (size_t t = 0; t < T; ++t) {
+        rmsnorm_fwd_row(ws.x_before_final.data() + t * D, rms_final_.data(),
+                        ws.x_final.data() + t * D, D, cfg_.norm_eps, ws.inv_rms_final[t]);
+    }
+
+    // 4. Tied LM Head Logits & Exact Vectorized 1-log Weighted Cross-Entropy Loss
+    const size_t Tm1 = T - 1;
+    matmul_nt(ws.x_final.data(), tok_emb_.data(), ws.logits.data(), Tm1, V, D, false, use_pool, true, true);
+
+    float total_w = 0.0f;
+    for (size_t t = 0; t < Tm1; ++t) {
+        uint32_t target = tokens[t + 1];
+        if (target == BpeTokenizer::TOK_PAD) {
+            ws.pos_weights[t] = 0.0f;
+        } else if (has_loss_mask && (t + 1) < loss_mask->size()) {
+            ws.pos_weights[t] = ((*loss_mask)[t + 1] != 0) ? 1.0f : 0.0f;
+        } else if (t + 1 < prompt_len) {
+            ws.pos_weights[t] = 0.12f;
+        } else {
+            ws.pos_weights[t] = 1.0f;
+        }
+        total_w += ws.pos_weights[t];
+    }
+    if (total_w <= 0.0f) return 0.0;
+
+    double seq_loss = 0.0;
+    const float ls_other = label_smoothing / static_cast<float>(V);
+    const float ls_target = 1.0f - label_smoothing + ls_other;
+
+    for (size_t t = 0; t < Tm1; ++t) {
+        float w = ws.pos_weights[t] / total_w;
+        float* dlr = ws.d_logits.data() + t * V;
+        if (w <= 0.0f) {
+            std::memset(dlr, 0, V * sizeof(float));
+            continue;
+        }
+        const float* lr = ws.logits.data() + t * V;
+        float max_l = 0.0f, sum_e = 0.0f, sum_shifted = 0.0f;
+        cross_entropy_row_stats(lr, V, max_l, sum_e, sum_shifted, dlr);
+
+        float inv_s = 1.0f / (sum_e + 1e-12f);
+        uint32_t target = tokens[t + 1] < V ? tokens[t + 1] : 0;
+
+        float log_z = std::log(sum_e + 1e-12f);
+        float log_z_full = max_l + log_z;
+        float tgt_sh = lr[target] - max_l;
+        float mean_sh = sum_shifted / static_cast<float>(V);
+        double nll = static_cast<double>(log_z) -
+                     (1.0 - static_cast<double>(label_smoothing)) * static_cast<double>(tgt_sh) -
+                     static_cast<double>(label_smoothing) * static_cast<double>(mean_sh);
+        if (nll < 0.0) nll = 0.0;
+
+        // Logit Z-loss regularization (1e-4 * (log Z)^2) prevents logit drift & improves f16 stability
+        constexpr float Z_LOSS_COEFF = 1.0e-4f;
+        const float z_grad_factor = 1.0f + 2.0f * Z_LOSS_COEFF * std::max(-15.0f, std::min(15.0f, log_z_full));
+        const float base_neg = w * ls_other;
+        const float w_inv_s = w * inv_s * z_grad_factor;
+        scale_bias_row_ps(dlr, V, w_inv_s, base_neg);
+        dlr[target] -= w * (ls_target - ls_other);
+        seq_loss += static_cast<double>(w) * nll;
+    }
+
+    // 5. LM Head Backward
+    std::memset(ws.dx_final.data(), 0, T * D * sizeof(float));
+    matmul_nn(ws.d_logits.data(), tok_emb_.data(), ws.dx_final.data(), Tm1, D, V, false, use_pool, true, true);
+    matmul_tn(ws.d_logits.data(), ws.x_final.data(), d_tok_emb.data(), V, D, Tm1, true, use_pool, true, false);
+
+    // 6. Final RMSNorm Backward
+    for (size_t t = 0; t < T; ++t) {
+        rmsnorm_bwd_row(ws.x_before_final.data() + t * D, ws.dx_final.data() + t * D,
+                        rms_final_.data(), d_rms_final.data(), ws.dx.data() + t * D,
+                        D, ws.inv_rms_final[t], false);
+    }
+
+    // 7. Reverse Transformer Layers Backward
+    for (size_t li = L; li-- > 0;) {
+        const auto& lw = layers_[li];
+        auto& gl = d_layers[li];
+        const auto& ac = ws.acts[li];
+
+        std::memcpy(ws.d_x_mid.data(), ws.dx.data(), T * D * sizeof(float));
+        if (use_drop) {
+            for (size_t i = 0; i < T * D; ++i) ws.dx[i] *= ac.drop_ffn[i];
+        }
+
+        // FFN down backward
+        matmul_nn(ws.dx.data(), lw.w_down.data(), ws.d_ffn_act.data(), T, F, D, false, use_pool, true, true);
+        matmul_tn(ws.dx.data(), ac.ffn_act.data(), gl.w_down.data(), D, F, T, true, use_pool, true, false);
+
+        // Runtime-SIMD SwiGLU backward
+        swiglu_bwd_vec(ac.gate.data(), ac.up.data(), ac.silu_gate.data(),
+                       ws.d_ffn_act.data(), ws.d_gate.data(), ws.d_up.data(), T * F);
+
+        matmul_tn(ws.d_gate.data(), ac.x_norm2.data(), gl.w_gate.data(), F, D, T, true, use_pool, true, false);
+        matmul_tn(ws.d_up.data(), ac.x_norm2.data(), gl.w_up.data(), F, D, T, true, use_pool, true, false);
+        matmul_nn(ws.d_gate.data(), lw.w_gate.data(), ws.d_x_norm2.data(), T, D, F, false, use_pool, true, true);
+        matmul_nn(ws.d_up.data(), lw.w_up.data(), ws.d_x_norm2.data(), T, D, F, true, use_pool, true, true);
+
+        for (size_t t = 0; t < T; ++t) {
+            rmsnorm_bwd_row(ac.x_mid.data() + t * D, ws.d_x_norm2.data() + t * D,
+                            lw.rms_ffn.data(), gl.rms_ffn.data(), ws.d_x_mid.data() + t * D,
+                            D, ac.inv_rms2[t], true);
+        }
+
+        // Residual around Attn
+        std::memcpy(ws.dx.data(), ws.d_x_mid.data(), T * D * sizeof(float));
+        if (use_drop) {
+            for (size_t i = 0; i < T * D; ++i) ws.d_x_mid[i] *= ac.drop_att[i];
+        }
+
+        matmul_nn(ws.d_x_mid.data(), lw.wo.data(), ws.d_ctx.data(), T, D, D, false, use_pool, true, true);
+        matmul_tn(ws.d_x_mid.data(), ac.attn_ctx.data(), gl.wo.data(), D, D, T, true, use_pool, true, false);
+
+        std::memset(ws.d_q.data(), 0, T * D * sizeof(float));
+        std::memset(ws.d_k.data(), 0, T * D * sizeof(float));
+        std::memset(ws.d_v.data(), 0, T * D * sizeof(float));
+
+        // Recompute attention probabilities on the fly per (h, t) row (O(T) scratch memory)
+        for (size_t h = 0; h < H; ++h) {
+            for (size_t t = 0; t < T; ++t) {
+                const float* d_outh = ws.d_ctx.data() + t * D + h * HD;
+                const float* qh = ac.q.data() + t * D + h * HD;
+                float* dqh = ws.d_q.data() + t * D + h * HD;
+                float* pr = ws.attn_row_probs.data();
+
+                for (size_t s = 0; s <= t; ++s) {
+                    pr[s] = vec_dot_ps(qh, ac.k.data() + s * D + h * HD, HD) * attn_scale;
+                }
+                softmax_probs_row(pr, t + 1);
+
+                float row_dot = 0.0f;
+                for (size_t s = 0; s <= t; ++s) {
+                    const float* vh = ac.v.data() + s * D + h * HD;
+                    float* dvh = ws.d_v.data() + s * D + h * HD;
+                    float p = pr[s];
+                    float dp = vec_dot_ps(d_outh, vh, HD);
+                    vec_fmadd_scalar_ps(dvh, d_outh, p, HD);
+                    ws.d_probs[s] = dp;
+                    row_dot += p * dp;
+                }
+
+                for (size_t s = 0; s <= t; ++s) {
+                    float dscore = pr[s] * (ws.d_probs[s] - row_dot) * attn_scale;
+                    vec_fmadd_scalar_ps(dqh, ac.k.data() + s * D + h * HD, dscore, HD);
+                    vec_fmadd_scalar_ps(ws.d_k.data() + s * D + h * HD, qh, dscore, HD);
+                }
+            }
+        }
+
+        // RoPE inverse rotation backward
+        for (size_t t = 0; t < T; ++t) {
+            const float* cs = rope_cos_.data() + t * HALF;
+            const float* sn = rope_sin_.data() + t * HALF;
+            for (size_t h = 0; h < H; ++h) {
+                float* dqh = ws.d_q.data() + t * D + h * HD;
+                float* dkh = ws.d_k.data() + t * D + h * HD;
+                for (size_t i = 0; i < HALF; ++i) {
+                    float c = cs[i], s = sn[i];
+                    float dq0p = dqh[2 * i], dq1p = dqh[2 * i + 1];
+                    dqh[2 * i] = dq0p * c + dq1p * s;
+                    dqh[2 * i + 1] = -dq0p * s + dq1p * c;
+                    float dk0p = dkh[2 * i], dk1p = dkh[2 * i + 1];
+                    dkh[2 * i] = dk0p * c + dk1p * s;
+                    dkh[2 * i + 1] = -dk0p * s + dk1p * c;
+                }
+            }
+        }
+
+        matmul_tn(ws.d_q.data(), ac.x_norm1.data(), gl.wq.data(), D, D, T, true, use_pool, true, false);
+        matmul_tn(ws.d_k.data(), ac.x_norm1.data(), gl.wk.data(), D, D, T, true, use_pool, true, false);
+        matmul_tn(ws.d_v.data(), ac.x_norm1.data(), gl.wv.data(), D, D, T, true, use_pool, true, false);
+
+        matmul_nn(ws.d_q.data(), lw.wq.data(), ws.d_x_norm1.data(), T, D, D, false, use_pool, true, true);
+        matmul_nn(ws.d_k.data(), lw.wk.data(), ws.d_x_norm1.data(), T, D, D, true, use_pool, true, true);
+        matmul_nn(ws.d_v.data(), lw.wv.data(), ws.d_x_norm1.data(), T, D, D, true, use_pool, true, true);
+
+        for (size_t t = 0; t < T; ++t) {
+            rmsnorm_bwd_row(ac.x_in.data() + t * D, ws.d_x_norm1.data() + t * D,
+                            lw.rms_att.data(), gl.rms_att.data(), ws.dx.data() + t * D,
+                            D, ac.inv_rms1[t], true);
+        }
+    }
+
+    // 8. Embedding gradient accumulation
+    for (size_t t = 0; t < T; ++t) {
+        uint32_t tid = tokens[t] < V ? tokens[t] : 0;
+        float* dst = d_tok_emb.data() + static_cast<size_t>(tid) * D;
+        const float* src = ws.dx.data() + t * D;
+        if (use_drop) {
+            vec_accum_scaled_ps(dst, src, ws.emb_drop_mask.data() + t * D, D);
+        } else {
+            vec_accum_ps(dst, src, D);
+        }
+    }
+
+    return seq_loss;
+}
+
+double LityxNeuralEngine::eval_loss_seq(
+    const std::vector<uint32_t>& tokens,
+    size_t prompt_len,
+    SeqWorkspace& ws,
+    float label_smoothing,
+    bool use_pool,
+    const std::vector<uint8_t>* loss_mask
+) {
+    const size_t T = std::min<size_t>(tokens.size(), cfg_.max_seq_len);
+    if (T < 2) return 0.0;
+    const size_t D = cfg_.d_model;
+    const size_t H = cfg_.n_heads;
+    const size_t HD = D / H;
+    const size_t HALF = HD / 2;
+    const size_t F = cfg_.d_ff;
+    const size_t V = cfg_.vocab_size;
+    const size_t L = cfg_.n_layers;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    const bool has_loss_mask = (loss_mask != nullptr && !loss_mask->empty());
+
+    ws.ensure(T, D, H, F, V, L);
+    for (size_t t = 0; t < T; ++t) {
+        uint32_t tid = tokens[t] < V ? tokens[t] : 0;
+        std::memcpy(ws.x.data() + t * D, tok_emb_.data() + static_cast<size_t>(tid) * D, D * sizeof(float));
+    }
+
+    for (size_t l = 0; l < L; ++l) {
+        const auto& lw = layers_[l];
+        auto& ac = ws.acts[l];
+        for (size_t t = 0; t < T; ++t) {
+            float dummy_inv = 0.0f;
+            rmsnorm_fwd_row(ws.x.data() + t * D, lw.rms_att.data(), ac.x_norm1.data() + t * D, D, cfg_.norm_eps, dummy_inv);
+        }
+        matmul_nt(ac.x_norm1.data(), lw.wq.data(), ac.q.data(), T, D, D, false, use_pool, true, true);
+        matmul_nt(ac.x_norm1.data(), lw.wk.data(), ac.k.data(), T, D, D, false, use_pool, true, true);
+        matmul_nt(ac.x_norm1.data(), lw.wv.data(), ac.v.data(), T, D, D, false, use_pool, true, true);
+
+        for (size_t t = 0; t < T; ++t) {
+            const float* cs = rope_cos_.data() + t * HALF;
+            const float* sn = rope_sin_.data() + t * HALF;
+            for (size_t h = 0; h < H; ++h) {
+                float* qh = ac.q.data() + t * D + h * HD;
+                float* kh = ac.k.data() + t * D + h * HD;
+                for (size_t i = 0; i < HALF; ++i) {
+                    float c = cs[i], s = sn[i];
+                    float q0 = qh[2 * i], q1 = qh[2 * i + 1];
+                    qh[2 * i] = q0 * c - q1 * s; qh[2 * i + 1] = q0 * s + q1 * c;
+                    float k0 = kh[2 * i], k1 = kh[2 * i + 1];
+                    kh[2 * i] = k0 * c - k1 * s; kh[2 * i + 1] = k0 * s + k1 * c;
+                }
+            }
+        }
+        std::memset(ac.attn_ctx.data(), 0, T * D * sizeof(float));
+        for (size_t h = 0; h < H; ++h) {
+            for (size_t t = 0; t < T; ++t) {
+                const float* qh = ac.q.data() + t * D + h * HD;
+                float* pr = ws.attn_row_probs.data();
+                for (size_t s = 0; s <= t; ++s) {
+                    pr[s] = vec_dot_ps(qh, ac.k.data() + s * D + h * HD, HD) * attn_scale;
+                }
+                softmax_probs_row(pr, t + 1);
+                float* out_h = ac.attn_ctx.data() + t * D + h * HD;
+                for (size_t sp = 0; sp <= t; ++sp) {
+                    vec_fmadd_scalar_ps(out_h, ac.v.data() + sp * D + h * HD, pr[sp], HD);
+                }
+            }
+        }
+        matmul_nt(ac.attn_ctx.data(), lw.wo.data(), ws.attn_proj.data(), T, D, D, false, use_pool, true, true);
+        vec_add_ps(ac.x_mid.data(), ws.x.data(), ws.attn_proj.data(), T * D);
+
+        for (size_t t = 0; t < T; ++t) {
+            float dummy_inv = 0.0f;
+            rmsnorm_fwd_row(ac.x_mid.data() + t * D, lw.rms_ffn.data(), ac.x_norm2.data() + t * D, D, cfg_.norm_eps, dummy_inv);
+        }
+        matmul_nt(ac.x_norm2.data(), lw.w_gate.data(), ac.gate.data(), T, F, D, false, use_pool, true, true);
+        matmul_nt(ac.x_norm2.data(), lw.w_up.data(), ac.up.data(), T, F, D, false, use_pool, true, true);
+        swiglu_fwd_vec(ac.gate.data(), ac.up.data(), nullptr, ac.ffn_act.data(), T * F);
+        matmul_nt(ac.ffn_act.data(), lw.w_down.data(), ws.ffn_out.data(), T, D, F, false, use_pool, true, true);
+        vec_add_ps(ws.x.data(), ac.x_mid.data(), ws.ffn_out.data(), T * D);
+    }
+
+    for (size_t t = 0; t < T; ++t) {
+        float dummy_inv = 0.0f;
+        rmsnorm_fwd_row(ws.x.data() + t * D, rms_final_.data(), ws.x_final.data() + t * D, D, cfg_.norm_eps, dummy_inv);
+    }
+    const size_t Tm1 = T - 1;
+    matmul_nt(ws.x_final.data(), tok_emb_.data(), ws.logits.data(), Tm1, V, D, false, use_pool, true, true);
+
+    float total_w = 0.0f;
+    for (size_t t = 0; t < Tm1; ++t) {
+        uint32_t target = tokens[t + 1];
+        if (target == BpeTokenizer::TOK_PAD) {
+            ws.pos_weights[t] = 0.0f;
+        } else if (has_loss_mask && (t + 1) < loss_mask->size()) {
+            ws.pos_weights[t] = ((*loss_mask)[t + 1] != 0) ? 1.0f : 0.0f;
+        } else if (t + 1 < prompt_len) {
+            ws.pos_weights[t] = 0.0f;
+        } else {
+            ws.pos_weights[t] = 1.0f;
+        }
+        total_w += ws.pos_weights[t];
+    }
+    if (total_w <= 0.0f) return 0.0;
+
+    double seq_loss = 0.0;
+    for (size_t t = 0; t < Tm1; ++t) {
+        float w = ws.pos_weights[t] / total_w;
+        if (w <= 0.0f) continue;
+        const float* lr = ws.logits.data() + t * V;
+        float max_l = 0.0f, sum_e = 0.0f, sum_sh = 0.0f;
+        cross_entropy_row_stats(lr, V, max_l, sum_e, sum_sh, nullptr);
+        uint32_t target = tokens[t + 1] < V ? tokens[t + 1] : 0;
+        double nll = static_cast<double>(std::log(sum_e + 1e-12f)) -
+                     (1.0 - static_cast<double>(label_smoothing)) * static_cast<double>(lr[target] - max_l) -
+                     static_cast<double>(label_smoothing) * static_cast<double>(sum_sh / static_cast<float>(V));
+        if (nll < 0.0) nll = 0.0;
+        seq_loss += static_cast<double>(w) * nll;
+    }
+    return seq_loss;
+}
+
+// ============================================================================
+// Multi-Candidate Auto-Search & Zero-Memorization Training Pipeline
+// ============================================================================
+std::vector<AutoHyperParams> LityxNeuralEngine::build_search_candidates(const DatasetStats& stats) const {
+    const size_t rows = std::max<size_t>(1, stats.rows);
+    const size_t est_tokens = std::max<size_t>(rows * 32, stats.est_tokens);
+    const bool is_auto = (preset_ != "nano" && preset_ != "micro" && preset_ != "small" &&
+                          preset_ != "medium" && preset_ != "large" && preset_ != "xl");
+
+    struct ArchSpec { uint32_t L, D, H, FF_mult_num, FF_mult_den, seq_cap, v_cap; const char* name; };
+    std::vector<ArchSpec> archs;
+    if (!is_auto) {
+        ArchSpec a{3, 128, 4, 5, 2, 192, 640, "custom"};
+        if (preset_ == "nano")        a = {2, 96,   4, 8,  3, 192,  640,  "nano"};
+        else if (preset_ == "micro")  a = {3, 144,  4, 8,  3, 256,  896,  "micro"};
+        else if (preset_ == "small")  a = {4, 256,  8, 5,  2, 384,  1536, "small"};
+        else if (preset_ == "medium") a = {8, 512,  8, 5,  2, 512,  3072, "medium"};
+        else if (preset_ == "large")  a = {12, 768, 12, 8, 3, 768,  4096, "large"};
+        else if (preset_ == "xl")     a = {16, 1024, 16, 11, 4, 1024, 6144, "xl"};
+        archs.push_back(a);
+        // Add subtle FFN-ratio & depth-preserving variants for preset robustness (yields 144+ candidates)
+        ArchSpec wide = a;
+        wide.FF_mult_num = 3; wide.FF_mult_den = 1; wide.name = "wide";
+        archs.push_back(wide);
+        ArchSpec lean = a;
+        lean.FF_mult_num = 2; lean.FF_mult_den = 1; lean.name = "lean";
+        archs.push_back(lean);
+    } else if (rows <= 2000) {
+        archs = {
+            {2, 96,  4, 8, 3, 192,  640,  "tiny-2L"},
+            {2, 128, 4, 5, 2, 224,  768,  "fast-2L"},
+            {3, 128, 4, 5, 2, 256,  896,  "bal-3L"},
+            {3, 160, 4, 5, 2, 256,  1024, "mid-3L"},
+            {4, 160, 4, 13, 5, 288, 1152, "rich-4L"},
+            {4, 192, 6, 8, 3, 320,  1280, "pro-4L"},
+            {4, 256, 8, 5, 2, 384,  1792, "deep-4L"},
+            {6, 256, 8, 8, 3, 448,  2048, "narrow-6L"},
+            {6, 320, 8, 14, 5, 512, 2560, "large-6L"},
+            {8, 384, 8, 8, 3, 576,  3072, "ultra-8L"},
+        };
+    } else {
+        archs = {
+            {3, 192, 6, 8, 3, 320, 2048, "eco-3L"},
+            {4, 256, 8, 5, 2, 384, 2560, "fast-4L"},
+            {4, 320, 8, 8, 3, 448, 3072, "wide-4L"},
+            {6, 320, 8, 14, 5, 512, 3584, "pro-6L"},
+            {6, 384, 8, 8, 3, 512, 4096, "rich-6L"},
+            {8, 384, 8, 8, 3, 640, 4096, "deep-8L"},
+            {8, 512, 8, 5, 2, 640, 6144, "scale-8L"},
+            {10, 512, 8, 8, 3, 768, 6144, "mega-10L"},
+        };
+        if (hw_.gpu_count > 0 && hw_.total_gpu_vram_mb >= 8192ULL) {
+            archs.push_back({12, 640, 10, 8, 3, 896, 8192, "gpu-12L"});
+            archs.push_back({12, 768, 12, 8, 3, 1024, 8192, "xl-12L"});
+        }
+    }
+
+    struct RegSpec {
+        float drop, pdrop, wd, ls, lr_mul, ep_mul, clip, init_s;
+        const char* rname;
+    };
+    const std::vector<RegSpec> regs = {
+        {0.05f, 0.04f, 0.012f, 0.02f, 1.20f, 0.85f, 1.25f, 1.05f, "fast"},
+        {0.09f, 0.07f, 0.025f, 0.04f, 1.05f, 0.95f, 1.00f, 1.00f, "bal-light"},
+        {0.11f, 0.09f, 0.035f, 0.05f, 1.00f, 1.00f, 1.00f, 1.00f, "balanced"},
+        {0.14f, 0.11f, 0.050f, 0.06f, 0.90f, 1.05f, 0.90f, 0.95f, "anti-mem"},
+        {0.18f, 0.14f, 0.065f, 0.08f, 0.82f, 1.12f, 0.80f, 0.90f, "strict-gen"},
+    };
+
+    uint32_t base_epochs = 60;
+    if (rows <= 20) base_epochs = 90;
+    else if (rows <= 60) base_epochs = 72;
+    else if (rows <= 150) base_epochs = 54;
+    else if (rows <= 500) base_epochs = 36;
+    else if (rows <= 2000) base_epochs = 20;
+    else if (rows <= 10000) base_epochs = 10;
+    else if (rows <= 50000) base_epochs = 5;
+    else base_epochs = 3;
+
+    double complexity_boost = std::min(1.28, std::max(0.85,
+        0.80 + 0.35 * stats.lexical_diversity + 0.04 * stats.char_entropy + 0.12 * stats.multiturn_ratio));
+
+    double cpu_speed = static_cast<double>(hw_.cpu_threads) *
+                       (hw_.cpu_ghz > 0.5 ? hw_.cpu_ghz : 2.5) *
+                       (hw_.avx2_supported ? 2.0 : 1.0);
+    double gpu_speed = 0.0;
+    uint64_t min_single_gpu_vram_mb = 0;
+    for (const auto& g : hw_.gpus) {
+        gpu_speed += std::max(4.0, g.perf_score * 4.5);
+        if (g.vram_total_mb > 0) {
+            min_single_gpu_vram_mb = (min_single_gpu_vram_mb == 0)
+                ? g.vram_total_mb
+                : std::min(min_single_gpu_vram_mb, g.vram_total_mb);
+        }
+    }
+    const double speed_factor = std::max(1.0, cpu_speed + gpu_speed);
+
+    const uint32_t gpu_floor_bs = hw_.gpu_count >= 2 ? (hw_.gpu_count * 4U) : (hw_.gpu_count == 1 ? 4U : 2U);
+    uint32_t default_bs = 4;
+    if (rows <= 1000) {
+        default_bs = static_cast<uint32_t>(std::min<size_t>(
+            std::max<size_t>(2, rows),
+            std::max<uint32_t>(gpu_floor_bs, std::max<uint32_t>(4, hw_.cpu_threads))));
+    } else if (rows <= 10000) {
+        default_bs = static_cast<uint32_t>(std::min<size_t>(
+            rows,
+            std::max<uint32_t>(gpu_floor_bs * 2U, std::max<uint32_t>(16, hw_.cpu_threads * 2))));
+    } else {
+        default_bs = static_cast<uint32_t>(std::min<size_t>(
+            rows,
+            std::min<uint32_t>(128, std::max<uint32_t>(gpu_floor_bs * 4U, std::max<uint32_t>(32, hw_.cpu_threads * 4)))));
+    }
+
+    // Estimate empirical sequence length requirement from p95_seq_chars (prevent <bot> clipping)
+    const double chars_per_tok = (stats.non_ascii_ratio > 0.12) ? 2.55 : 3.05;
+    const uint32_t est_p95_tok = static_cast<uint32_t>(std::ceil(
+        std::max(64.0, stats.p95_seq_chars) / chars_per_tok)) + 24U;
+    const uint32_t p95_aligned = std::max<uint32_t>(128U, ((est_p95_tok + 63U) / 64U) * 64U);
+
+    // Rich search grid across architectures, vocab tiers, context tiers, regularizers, LR & batch/init profiles
+    const uint32_t vocab_est_words = static_cast<uint32_t>(
+        std::max<size_t>(384, std::min<size_t>(8192,
+            (rows <= 2000 ? (rows * 10 + 320 + stats.unique_words / 2)
+                          : (1024 + stats.unique_words / 2 + rows / 5)))));
+
+    std::vector<AutoHyperParams> cands;
+    cands.reserve(900);
+
+    for (const auto& a : archs) {
+        const uint32_t ffn_raw = (a.D * a.FF_mult_num) / a.FF_mult_den;
+        const uint32_t ffn_dim = std::max<uint32_t>(64U, ((ffn_raw + 31U) / 32U) * 32U);
+
+        std::vector<uint32_t> vocab_opts = {
+            std::max<uint32_t>(384U, std::min<uint32_t>(a.v_cap, (vocab_est_words * 3U) / 4U)),
+            std::max<uint32_t>(384U, std::min<uint32_t>(a.v_cap, vocab_est_words)),
+            std::max<uint32_t>(512U, std::min<uint32_t>(a.v_cap, (vocab_est_words * 5U) / 4U)),
+        };
+        std::sort(vocab_opts.begin(), vocab_opts.end());
+        vocab_opts.erase(std::unique(vocab_opts.begin(), vocab_opts.end()), vocab_opts.end());
+
+        std::vector<uint32_t> seq_opts = {
+            std::min<uint32_t>(a.seq_cap, p95_aligned),
+            std::min<uint32_t>(std::max<uint32_t>(a.seq_cap, p95_aligned + 64U), 1024U),
+        };
+        std::sort(seq_opts.begin(), seq_opts.end());
+        seq_opts.erase(std::unique(seq_opts.begin(), seq_opts.end()), seq_opts.end());
+
+        for (uint32_t vopt : vocab_opts) {
+            for (uint32_t sopt : seq_opts) {
+                for (const auto& r : regs) {
+                    const float lr_mults[3] = {0.75f, 1.00f, 1.32f};
+                    for (int lri = 0; lri < 3; ++lri) {
+                        AutoHyperParams hp;
+                        hp.cfg.n_layers = a.L;
+                        hp.cfg.d_model = a.D;
+                        hp.cfg.n_heads = a.H;
+                        hp.cfg.d_ff = ffn_dim;
+                        hp.cfg.max_seq_len = sopt;
+                        hp.cfg.rope_theta = 10000.0f;
+                        hp.cfg.norm_eps = 1e-5f;
+                        hp.target_vocab = vopt;
+                        hp.cfg.vocab_size = vopt;
+
+                        if (!validate_hyperparams(hp.cfg)) continue;
+
+                        uint32_t ep = static_cast<uint32_t>(std::llround(
+                            static_cast<double>(base_epochs) * r.ep_mul * complexity_boost));
+                        if (requested_epochs_ > 0) {
+                            hp.epochs = std::max<uint32_t>(1, static_cast<uint32_t>(requested_epochs_));
+                        } else if (rows > 2000) {
+                            hp.epochs = std::max<uint32_t>(2, ep);
+                        } else {
+                            hp.epochs = std::max<uint32_t>(12, ep);
+                        }
+
+                        uint32_t bs = default_bs;
+                        if (lri == 2 && rows >= 8) {
+                            bs = std::min<uint32_t>(static_cast<uint32_t>(rows), std::min<uint32_t>(128U, bs * 2U));
+                        } else if (lri == 0 && bs > std::max<uint32_t>(4U, gpu_floor_bs)) {
+                            bs = std::max<uint32_t>(gpu_floor_bs, bs / 2U);
+                        }
+                        hp.batch_size = std::max<uint32_t>(2U, std::min<uint32_t>(static_cast<uint32_t>(rows), bs));
+
+                        float base_lr = (a.D <= 144) ? 5.0e-3f : (a.D <= 256 ? 3.1e-3f : (a.D <= 512 ? 1.5e-3f : 9.0e-4f));
+                        hp.peak_lr = base_lr * r.lr_mul * lr_mults[lri];
+                        hp.dropout = r.drop;
+                        hp.prompt_drop = r.pdrop;
+                        hp.weight_decay = r.wd;
+                        hp.label_smoothing = r.ls;
+                        hp.grad_clip = r.clip;
+                        hp.init_scale = r.init_s;
+                        hp.warmup_ratio = (rows <= 200) ? 0.12f : 0.08f;
+                        hp.min_lr_ratio = (lr_mults[lri] > 1.1f) ? 0.05f : 0.08f;
+
+                        std::ostringstream tss;
+                        tss << a.name << "/v" << vopt << "/s" << sopt << "/" << r.rname;
+                        if (lri == 0) tss << "-loLR";
+                        else if (lri == 2) tss << "-hiLR";
+                        hp.tag = tss.str();
+
+                        const uint64_t params = compute_param_count_for(hp.cfg);
+                        const double param_per_tok = static_cast<double>(params) / static_cast<double>(std::max<size_t>(100, est_tokens));
+                        double target_ppt = (rows <= 40) ? 75.0 : ((rows <= 150) ? 115.0 : ((rows <= 2000) ? 65.0 : 12.0));
+                        if (hw_.gpu_count > 0) target_ppt *= 1.15;
+
+                        double cap_err = std::abs(std::log2(std::max(0.20, param_per_tok) / target_ppt));
+                        if (is_auto && rows >= 60 && hp.cfg.d_model <= 96) cap_err += 0.38;
+                        double mem_risk = (param_per_tok > 200.0) ? (param_per_tok - 200.0) * 0.015 : 0.0;
+
+                        // Penalize truncating p95 sequences
+                        double trunc_pen = (sopt < est_p95_tok)
+                            ? (static_cast<double>(est_p95_tok - sopt) / static_cast<double>(std::max<uint32_t>(1U, est_p95_tok))) * 1.15
+                            : 0.0;
+
+                        // Vocab balance relative to unique lexicon
+                        double ideal_vocab = std::max(384.0, std::min(6144.0, static_cast<double>(stats.unique_words) * 1.35 + 280.0));
+                        double vocab_err = std::abs(std::log2(std::max(256.0, static_cast<double>(vopt)) / ideal_vocab)) * 0.14;
+
+                        // Compute cost vs Multi-GPU + CPU speed
+                        double flops_est = static_cast<double>(params) * static_cast<double>(est_tokens) * static_cast<double>(hp.epochs) / 1e9;
+                        double time_pen = (flops_est / speed_factor) * (rows > 2000 ? 0.006 : 0.018);
+
+                        // Memory headroom penalty (both system RAM and smallest GPU VRAM)
+                        double ram_need_mb = (static_cast<double>(params) * 20.0) / (1024.0 * 1024.0);
+                        double ram_pen = (hw_.ram_free_mb > 0 && ram_need_mb > static_cast<double>(hw_.ram_free_mb) * 0.70)
+                            ? ((ram_need_mb / std::max<double>(256.0, static_cast<double>(hw_.ram_free_mb))) - 0.70) * 2.5
+                            : 0.0;
+                        double vram_need_mb = (static_cast<double>(params) * 4.0) / (1024.0 * 1024.0);
+                        double vram_pen = (min_single_gpu_vram_mb > 0 && vram_need_mb > static_cast<double>(min_single_gpu_vram_mb) * 0.45)
+                            ? 1.5
+                            : 0.0;
+
+                        double reg_bonus = (rows <= 200 && r.drop >= 0.09f) ? -0.15 : 0.0;
+                        double lr_reg_pen = std::abs(1.0 - static_cast<double>(lr_mults[lri])) * 0.04;
+                        double gpu_sat_bonus = (hw_.gpu_count >= 2 && hp.batch_size >= hw_.gpu_count * 4U) ? -0.06 : 0.0;
+
+                        hp.analytic_score = cap_err + mem_risk + trunc_pen + vocab_err + time_pen +
+                                            ram_pen + vram_pen + reg_bonus + lr_reg_pen + gpu_sat_bonus;
+                        cands.push_back(std::move(hp));
+                    }
+                }
+            }
+        }
+    }
+
+    // Guarantee rich exploration space even for constrained datasets
+    if (cands.size() < 320 && !cands.empty()) {
+        std::vector<AutoHyperParams> seed_copy = cands;
+        const float extra_clips[2] = {0.75f, 1.40f};
+        const float extra_inits[2] = {0.82f, 1.18f};
+        for (size_t bi = 0; bi < seed_copy.size() && cands.size() < 640; ++bi) {
+            for (int k = 0; k < 2 && cands.size() < 640; ++k) {
+                AutoHyperParams copy = seed_copy[bi];
+                copy.grad_clip = extra_clips[k];
+                copy.init_scale = extra_inits[k];
+                copy.warmup_ratio = (k == 0) ? 0.14f : 0.06f;
+                copy.analytic_score += 0.025;
+                copy.tag += (k == 0 ? "-tight" : "-boost");
+                cands.push_back(std::move(copy));
+            }
+        }
+    }
+
+    std::sort(cands.begin(), cands.end(), [](const AutoHyperParams& a, const AutoHyperParams& b) {
+        return a.analytic_score < b.analytic_score;
+    });
+    return cands;
+}
+
+AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
+    const std::vector<TrainingExample>& dataset,
+    const std::string& /*dataset_path*/,
+    const std::string& /*ssd_cache_dir*/,
+    size_t& out_candidates_evaluated,
+    size_t& out_round1_probed,
+    size_t& out_finalists_probed
+) {
+    DatasetStats stats;
+    stats.rows = dataset.size();
+    size_t sampled_chars = 0;
+    size_t sampled_rows = 0;
+    size_t non_ascii_bytes = 0;
+    size_t multiturn_rows = 0;
+    std::unordered_map<std::string, uint32_t> words;
+    std::array<uint64_t, 256> byte_freq{};
+    uint64_t total_words = 0;
+    std::vector<size_t> row_char_lens;
+    const size_t stat_step = std::max<size_t>(1, dataset.size() / 2000);
+    row_char_lens.reserve(std::min<size_t>(2048, dataset.size()));
+
+    auto accum_text_stats = [&](const std::string& txt) -> size_t {
+        sampled_chars += txt.size();
+        std::string cur;
+        for (unsigned char c : txt) {
+            ++byte_freq[c];
+            if (c >= 0x80U) ++non_ascii_bytes;
+            if (std::isalnum(c) || c >= 0x80U) cur.push_back(static_cast<char>(c));
+            else if (!cur.empty()) { words[cur]++; ++total_words; cur.clear(); }
+        }
+        if (!cur.empty()) { words[cur]++; ++total_words; }
+        return txt.size();
+    };
+
+    for (size_t di = 0; di < dataset.size(); di += stat_step) {
+        const auto& ex = dataset[di];
+        ++sampled_rows;
+        size_t rchars = 0;
+        if (!ex.turns.empty()) {
+            ++multiturn_rows;
+            for (const auto& t : ex.turns) rchars += accum_text_stats(t.content) + 4;
+        } else {
+            rchars += accum_text_stats(ex.prompt) + accum_text_stats(ex.response) + 8;
+        }
+        if (!ex.system_prompt.empty()) rchars += accum_text_stats(ex.system_prompt) + 4;
+        row_char_lens.push_back(rchars);
+    }
+
+    stats.est_total_chars = sampled_rows > 0
+        ? static_cast<size_t>(static_cast<double>(sampled_chars) * (static_cast<double>(dataset.size()) / static_cast<double>(sampled_rows)))
+        : 0;
+    stats.est_tokens = std::max<size_t>(stats.rows * 32, stats.est_total_chars / 3);
+    stats.unique_words = words.size();
+    stats.lexical_diversity = total_words > 0 ? (static_cast<double>(words.size()) / static_cast<double>(total_words)) : 0.5;
+    stats.non_ascii_ratio = sampled_chars > 0 ? (static_cast<double>(non_ascii_bytes) / static_cast<double>(sampled_chars)) : 0.0;
+    stats.multiturn_ratio = sampled_rows > 0 ? (static_cast<double>(multiturn_rows) / static_cast<double>(sampled_rows)) : 0.0;
+    if (!row_char_lens.empty()) {
+        std::sort(row_char_lens.begin(), row_char_lens.end());
+        double sum_l = 0.0;
+        for (size_t rl : row_char_lens) sum_l += static_cast<double>(rl);
+        stats.avg_seq_chars = sum_l / static_cast<double>(row_char_lens.size());
+        size_t p95_idx = std::min<size_t>(row_char_lens.size() - 1, (row_char_lens.size() * 95ULL) / 100ULL);
+        stats.p95_seq_chars = static_cast<double>(row_char_lens[p95_idx]);
+        stats.max_seq_chars = static_cast<double>(row_char_lens.back());
+    }
+    double entropy = 0.0;
+    if (sampled_chars > 0) {
+        for (uint64_t c : byte_freq) {
+            if (c > 0) {
+                double p = static_cast<double>(c) / static_cast<double>(sampled_chars);
+                entropy -= p * std::log2(p);
+            }
+        }
+    }
+    stats.char_entropy = entropy;
+
+    auto cands = build_search_candidates(stats);
+    out_candidates_evaluated = cands.size();
+
+    // Stage 2 Pool: Pick Top 12 structurally diverse candidates from all candidates
+    std::vector<AutoHyperParams> round1;
+    round1.reserve(12);
+    for (const auto& c : cands) {
+        bool dup = false;
+        for (const auto& f : round1) {
+            if (f.cfg.d_model == c.cfg.d_model && f.cfg.n_layers == c.cfg.n_layers &&
+                f.cfg.max_seq_len == c.cfg.max_seq_len && f.target_vocab == c.target_vocab &&
+                std::abs(f.dropout - c.dropout) < 0.03f && std::abs(f.peak_lr - c.peak_lr) < 4e-4f) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) round1.push_back(c);
+        if (round1.size() >= 12) break;
+    }
+    out_round1_probed = round1.size();
+    out_finalists_probed = std::min<size_t>(4, round1.size());
+    if (round1.size() <= 1 || dataset.size() < 6) {
+        return round1.front();
+    }
+
+    // Build BPE tokenizer once on representative strided corpus for tournament probing
+    const size_t tok_step = std::max<size_t>(1, dataset.size() / 8000);
+    std::vector<std::string> corpus;
+    corpus.reserve(std::min<size_t>(16000, dataset.size() * 2));
+    for (size_t di = 0; di < dataset.size(); di += tok_step) {
+        const auto& ex = dataset[di];
+        if (!ex.turns.empty()) {
+            for (const auto& t : ex.turns) corpus.push_back(t.content);
+        } else {
+            corpus.push_back(ex.prompt);
+            corpus.push_back(ex.response);
+        }
+        if (!ex.system_prompt.empty()) corpus.push_back(ex.system_prompt);
+    }
+    uint32_t probe_vocab = round1.front().target_vocab;
+    BpeTokenizer probe_tok;
+    probe_tok.train(corpus, probe_vocab);
+
+    // Deterministic representative split for uncontaminated tournament scoring
+    const size_t pool_limit = std::min<size_t>(dataset.size(), 2000);
+    const size_t pool_stride = std::max<size_t>(1, dataset.size() / pool_limit);
+    std::vector<size_t> idxs;
+    idxs.reserve(pool_limit + 1);
+    for (size_t di = 0; di < dataset.size(); di += pool_stride) idxs.push_back(di);
+    std::mt19937_64 sp_rng(777123ULL);
+    std::shuffle(idxs.begin(), idxs.end(), sp_rng);
+
+    const size_t val_n = std::max<size_t>(4, std::min<size_t>(32, idxs.size() / 6));
+    const size_t tr_n = std::min<size_t>(96, idxs.size() - val_n);
+
+    struct ProbeSeq {
+        std::vector<uint32_t> tok;
+        std::vector<uint8_t> loss_mask;
+        size_t plen = 0;
+    };
+    auto encode_probe_ex = [&](const TrainingExample& ex) -> ProbeSeq {
+        ProbeSeq ps;
+        const std::string& sys = !ex.system_prompt.empty() ? ex.system_prompt : system_prompt_;
+        if (!ex.turns.empty()) {
+            ps.tok = probe_tok.encode_multiturn_sample(ex.turns, ps.loss_mask, ps.plen, nullptr, sys);
+        } else {
+            ps.tok = probe_tok.encode_chat_sample(ex.prompt, ex.response, ps.plen, nullptr, sys);
+        }
+        return ps;
+    };
+
+    std::vector<ProbeSeq> tr_seqs, val_seqs;
+    tr_seqs.reserve(tr_n);
+    val_seqs.reserve(val_n);
+    for (size_t i = 0; i < val_n; ++i) {
+        ProbeSeq ps = encode_probe_ex(dataset[idxs[i]]);
+        if (ps.tok.size() >= 3) val_seqs.push_back(std::move(ps));
+    }
+    for (size_t i = val_n; i < val_n + tr_n; ++i) {
+        ProbeSeq ps = encode_probe_ex(dataset[idxs[i]]);
+        if (ps.tok.size() >= 3) tr_seqs.push_back(std::move(ps));
+    }
+    if (tr_seqs.empty() || val_seqs.empty()) {
+        return round1.front();
+    }
+
+    // Parallel probe evaluator distributed across ALL GPUs (wid < G) + CPU workers
+    auto evaluate_probe_group = [&](std::vector<AutoHyperParams>& group, int probe_epochs, uint64_t seed_salt)
+        -> std::vector<double> {
+        std::vector<double> scores(group.size(), std::numeric_limits<double>::max());
+        std::atomic<size_t> next_cand{0};
+        auto worker_fn = [&](size_t wid, size_t /*nthreads*/) {
+            auto& cluster = GpuCluster::instance();
+            GpuCluster::GpuDevice* dev = (wid < cluster.device_count()) ? cluster.device_at(wid) : nullptr;
+            struct TlsClear {
+                ~TlsClear() { g_tls_gpu_ctx = {}; }
+            } tls_clear;
+
+            while (true) {
+                size_t fi = next_cand.fetch_add(1, std::memory_order_relaxed);
+                if (fi >= group.size()) break;
+
+                auto& f = group[fi];
+                LityxNeuralEngine probe_eng("probe", "fast", false);
+                probe_eng.hw_ = hw_;
+                probe_eng.tokenizer_.load_raw(probe_tok.vocab_bytes(), probe_tok.merges());
+                probe_eng.cfg_ = f.cfg;
+                probe_eng.cfg_.vocab_size = probe_tok.vocab_size();
+                probe_eng.init_weights_xavier(seed_salt + fi * 131ULL, f.init_scale);
+
+                g_tls_gpu_ctx.engine_uid = probe_eng.engine_uid_;
+                g_tls_gpu_ctx.weights_version = &probe_eng.weights_version_;
+                g_tls_gpu_ctx.device = dev;
+
+                SeqWorkspace ws;
+                std::vector<float> d_tok(probe_eng.tok_emb_.size(), 0.0f);
+                std::vector<float> d_rms_f(probe_eng.rms_final_.size(), 0.0f);
+                std::vector<LayerGrads> d_l(probe_eng.cfg_.n_layers);
+                std::vector<float> m_tok(probe_eng.tok_emb_.size(), 0.0f), v_tok(probe_eng.tok_emb_.size(), 0.0f);
+                std::vector<float> m_rf(probe_eng.rms_final_.size(), 0.0f), v_rf(probe_eng.rms_final_.size(), 0.0f);
+                std::vector<LayerWeights> m_l(probe_eng.cfg_.n_layers), v_l(probe_eng.cfg_.n_layers);
+                for (size_t l = 0; l < probe_eng.cfg_.n_layers; ++l) {
+                    const auto& lw = probe_eng.layers_[l];
+                    auto alloc_g = [&](LayerGrads& g) {
+                        g.rms_att.assign(lw.rms_att.size(), 0.0f); g.wq.assign(lw.wq.size(), 0.0f);
+                        g.wk.assign(lw.wk.size(), 0.0f); g.wv.assign(lw.wv.size(), 0.0f);
+                        g.wo.assign(lw.wo.size(), 0.0f); g.rms_ffn.assign(lw.rms_ffn.size(), 0.0f);
+                        g.w_gate.assign(lw.w_gate.size(), 0.0f); g.w_up.assign(lw.w_up.size(), 0.0f);
+                        g.w_down.assign(lw.w_down.size(), 0.0f);
+                    };
+                    auto alloc_m = [&](LayerWeights& mw) {
+                        mw.rms_att.assign(lw.rms_att.size(), 0.0f); mw.wq.assign(lw.wq.size(), 0.0f);
+                        mw.wk.assign(lw.wk.size(), 0.0f); mw.wv.assign(lw.wv.size(), 0.0f);
+                        mw.wo.assign(lw.wo.size(), 0.0f); mw.rms_ffn.assign(lw.rms_ffn.size(), 0.0f);
+                        mw.w_gate.assign(lw.w_gate.size(), 0.0f); mw.w_up.assign(lw.w_up.size(), 0.0f);
+                        mw.w_down.assign(lw.w_down.size(), 0.0f);
+                    };
+                    alloc_g(d_l[l]); alloc_m(m_l[l]); alloc_m(v_l[l]);
+                }
+
+                double tr_loss = 0.0;
+                uint64_t step = 0;
+                const size_t probe_bs = std::min<size_t>(f.batch_size, tr_seqs.size());
+                for (int pe = 0; pe < probe_epochs; ++pe) {
+                    tr_loss = 0.0;
+                    for (size_t b = 0; b < tr_seqs.size(); b += probe_bs) {
+                        size_t bend = std::min(tr_seqs.size(), b + probe_bs);
+                        std::memset(d_tok.data(), 0, d_tok.size() * sizeof(float));
+                        std::memset(d_rms_f.data(), 0, d_rms_f.size() * sizeof(float));
+                        for (auto& gl : d_l) {
+                            std::memset(gl.rms_att.data(), 0, gl.rms_att.size() * sizeof(float));
+                            std::memset(gl.wq.data(), 0, gl.wq.size() * sizeof(float));
+                            std::memset(gl.wk.data(), 0, gl.wk.size() * sizeof(float));
+                            std::memset(gl.wv.data(), 0, gl.wv.size() * sizeof(float));
+                            std::memset(gl.wo.data(), 0, gl.wo.size() * sizeof(float));
+                            std::memset(gl.rms_ffn.data(), 0, gl.rms_ffn.size() * sizeof(float));
+                            std::memset(gl.w_gate.data(), 0, gl.w_gate.size() * sizeof(float));
+                            std::memset(gl.w_up.data(), 0, gl.w_up.size() * sizeof(float));
+                            std::memset(gl.w_down.data(), 0, gl.w_down.size() * sizeof(float));
+                        }
+                        for (size_t i = b; i < bend; ++i) {
+                            const std::vector<uint8_t>* mptr = tr_seqs[i].loss_mask.empty() ? nullptr : &tr_seqs[i].loss_mask;
+                            tr_loss += probe_eng.forward_backward_seq(
+                                tr_seqs[i].tok, tr_seqs[i].plen, ws, d_tok, d_l, d_rms_f,
+                                f.label_smoothing, f.dropout, 1000ULL + i + pe * 97ULL, false, mptr);
+                        }
+                        float inv_bs = 1.0f / static_cast<float>(bend - b);
+                        ++step;
+                        float bc1 = 1.0f - std::pow(0.9f, static_cast<float>(step));
+                        float bc2 = 1.0f - std::pow(0.98f, static_cast<float>(step));
+                        float lr = f.peak_lr * 0.72f;
+                        auto p_upd = [&](std::vector<float>& w, const std::vector<float>& g,
+                                         std::vector<float>& m, std::vector<float>& v, float wd) {
+                            for (size_t k = 0; k < w.size(); ++k) {
+                                float gi = g[k] * inv_bs;
+                                float mi = 0.9f * m[k] + 0.1f * gi;
+                                float vi = 0.98f * v[k] + 0.02f * gi * gi;
+                                m[k] = mi; v[k] = vi;
+                                float wi = w[k];
+                                if (wd > 0.0f) wi -= lr * wd * wi;
+                                w[k] = wi - lr * (mi / bc1) / (std::sqrt(vi / bc2) + 1e-8f);
+                            }
+                        };
+                        p_upd(probe_eng.tok_emb_, d_tok, m_tok, v_tok, 0.0f);
+                        p_upd(probe_eng.rms_final_, d_rms_f, m_rf, v_rf, 0.0f);
+                        for (size_t l = 0; l < probe_eng.cfg_.n_layers; ++l) {
+                            p_upd(probe_eng.layers_[l].rms_att, d_l[l].rms_att, m_l[l].rms_att, v_l[l].rms_att, 0.0f);
+                            p_upd(probe_eng.layers_[l].wq, d_l[l].wq, m_l[l].wq, v_l[l].wq, f.weight_decay);
+                            p_upd(probe_eng.layers_[l].wk, d_l[l].wk, m_l[l].wk, v_l[l].wk, f.weight_decay);
+                            p_upd(probe_eng.layers_[l].wv, d_l[l].wv, m_l[l].wv, v_l[l].wv, f.weight_decay);
+                            p_upd(probe_eng.layers_[l].wo, d_l[l].wo, m_l[l].wo, v_l[l].wo, f.weight_decay);
+                            p_upd(probe_eng.layers_[l].rms_ffn, d_l[l].rms_ffn, m_l[l].rms_ffn, v_l[l].rms_ffn, 0.0f);
+                            p_upd(probe_eng.layers_[l].w_gate, d_l[l].w_gate, m_l[l].w_gate, v_l[l].w_gate, f.weight_decay);
+                            p_upd(probe_eng.layers_[l].w_up, d_l[l].w_up, m_l[l].w_up, v_l[l].w_up, f.weight_decay);
+                            p_upd(probe_eng.layers_[l].w_down, d_l[l].w_down, m_l[l].w_down, v_l[l].w_down, f.weight_decay);
+                        }
+                        probe_eng.bump_weights_version();
+                    }
+                    tr_loss /= static_cast<double>(tr_seqs.size());
+                }
+
+                double val_loss = 0.0;
+                for (const auto& vs : val_seqs) {
+                    const std::vector<uint8_t>* mptr = vs.loss_mask.empty() ? nullptr : &vs.loss_mask;
+                    val_loss += probe_eng.eval_loss_seq(vs.tok, vs.plen, ws, f.label_smoothing, false, mptr);
+                }
+                val_loss /= static_cast<double>(val_seqs.size());
+                f.probe_val_loss = val_loss;
+                f.probe_gap = std::max(0.0, val_loss - tr_loss);
+                scores[fi] = val_loss + 0.30 * f.probe_gap + 0.06 * f.analytic_score;
+            }
+        };
+
+        if (pool_ && group.size() > 1) {
+            BlasSingleThreadGuard blas_guard(pool_->thread_count() > 1);
+            pool_->run_per_thread(worker_fn);
+        } else {
+            worker_fn(0, 1);
+        }
+        return scores;
+    };
+
+    // Stage 2: Parallel 2-epoch micro-probe on Top 12 candidates
+    std::vector<double> r1_scores = evaluate_probe_group(round1, 2, 0xABCDEF1234ULL);
+    std::vector<size_t> order_r1(round1.size());
+    std::iota(order_r1.begin(), order_r1.end(), 0);
+    std::sort(order_r1.begin(), order_r1.end(), [&](size_t a, size_t b) {
+        return r1_scores[a] < r1_scores[b];
+    });
+
+    // Stage 3: Deep 6-epoch validation probe on Top 4 finalists from Stage 2
+    std::vector<AutoHyperParams> finalists;
+    const size_t finalist_k = std::min<size_t>(4, order_r1.size());
+    finalists.reserve(finalist_k);
+    for (size_t i = 0; i < finalist_k; ++i) {
+        finalists.push_back(round1[order_r1[i]]);
+    }
+    out_finalists_probed = finalists.size();
+
+    std::vector<double> r2_scores = evaluate_probe_group(finalists, 6, 0xF1EA571234ULL);
+    size_t best_idx = 0;
+    double best_score = std::numeric_limits<double>::max();
+    for (size_t fi = 0; fi < finalists.size(); ++fi) {
+        if (r2_scores[fi] < best_score) {
+            best_score = r2_scores[fi];
+            best_idx = fi;
+        }
+    }
+    return finalists[best_idx];
+}
+
+bool LityxNeuralEngine::enable_knowledge_pack(const std::string& pack_name, bool deep) {
+    std::string norm = normalize_pack_name(pack_name);
+    if (!is_valid_knowledge_pack(norm)) {
+        std::cerr << "[Lityx AI] Error: Unknown knowledge pack '" << pack_name
+                  << "'. Available: aimath, ailang, aiscience, aicode, ailogic, aiturkce, aihistory, aigeo, aicompute, aihealth, aiecon, aichat, aiall.\n";
+        return false;
+    }
+    if (norm == "aiall") {
+        for (const auto& m : list_knowledge_packs()) {
+            if (normalize_pack_name(m.name) == "aiall") continue;
+            enable_knowledge_pack(m.name, deep);
+        }
+        return true;
+    }
+    for (auto& existing : enabled_packs_) {
+        if (existing.name == norm) {
+            if (deep) existing.deep = true;
+            return true;
+        }
+    }
+    enabled_packs_.push_back({norm, deep});
+    return true;
+}
+
+bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const std::string& out_lai_path) {
+    CoutStateGuard cout_guard(std::cout);
+
+    std::string resolved_out = out_lai_path;
+    if (resolved_out.empty()) {
+        if (!dataset_path.empty()) {
+            std::filesystem::path dp(dataset_path);
+            resolved_out = (dp.parent_path() / (dp.stem().string() + ".lai")).string();
+        }
+        if (resolved_out.empty()) resolved_out = "model.lai";
+    }
+
+    hw_ = probe_hardware(resolved_out);
+    if (!pool_) {
+        uint32_t pool_threads = std::max(hw_.cpu_threads, hw_.gpu_count);
+        pool_ = std::make_unique<ThreadPool>(pool_threads);
+    }
+
+    std::string err;
+    std::vector<TrainingExample> user_dataset;
+    if (!dataset_path.empty()) {
+        user_dataset = load_dataset(dataset_path, err);
+        if (user_dataset.empty()) {
+            std::cerr << "[Lityx AI] Error: " << err << "\n";
+            return false;
+        }
+    } else if (enabled_packs_.empty()) {
+        std::cerr << "[Lityx AI] Error: No dataset path or knowledge pack specified.\n";
+        return false;
+    }
+
+    std::vector<TrainingExample> dataset;
+    size_t user_pair_count = user_dataset.size();
+    size_t pack_pair_count = 0;
+    std::set<std::string> seen_prompts;
+
+    auto dedup_key_of = [](const TrainingExample& ex) {
+        if (!ex.turns.empty()) {
+            std::string k;
+            for (const auto& t : ex.turns) {
+                k += t.role;
+                k.push_back(':');
+                k += fold_turkish_ascii(trim_str(t.content));
+                k.push_back('\n');
+            }
+            return k;
+        }
+        return fold_turkish_ascii(trim_str(ex.prompt));
+    };
+
+    for (const auto& ex : user_dataset) {
+        std::string key = dedup_key_of(ex);
+        if (!key.empty()) seen_prompts.insert(key);
+        dataset.push_back(ex);
+    }
+
+    if (!enabled_packs_.empty()) {
+        std::vector<std::pair<std::string, std::string>> pack_pairs;
+        for (const auto& spec : enabled_packs_) {
+            append_knowledge_pack_examples(spec.name, spec.deep, pack_pairs);
+        }
+        for (auto& kv : pack_pairs) {
+            std::string key = fold_turkish_ascii(trim_str(kv.first));
+            if (!key.empty() && seen_prompts.count(key) > 0) continue;
+            if (!key.empty()) seen_prompts.insert(key);
+            dataset.push_back(TrainingExample{std::move(kv.first), std::move(kv.second), {}, ""});
+            ++pack_pair_count;
+        }
+        if (user_pair_count > 0 && user_pair_count * 4 < pack_pair_count) {
+            for (const auto& ex : user_dataset) {
+                dataset.push_back(ex);
+            }
+        }
+    }
+
+    if (dataset.empty()) {
+        std::cerr << "[Lityx AI] Error: Combined training dataset is empty.\n";
+        return false;
+    }
+
+    // Split held-out validation rows BEFORE training expansion when dataset >= 200 rows
+    const bool has_heldout_val = (dataset.size() >= 200);
+    std::vector<size_t> all_indices(dataset.size());
+    std::iota(all_indices.begin(), all_indices.end(), 0);
+    std::vector<size_t> train_indices;
+    std::vector<size_t> val_indices;
+    if (has_heldout_val) {
+        std::mt19937_64 split_rng(0x56414C53504C4954ULL ^ static_cast<uint64_t>(dataset.size()));
+        std::shuffle(all_indices.begin(), all_indices.end(), split_rng);
+        size_t val_count = std::max<size_t>(16, std::min<size_t>(512, dataset.size() / 20));
+        val_indices.assign(all_indices.begin(), all_indices.begin() + static_cast<std::ptrdiff_t>(val_count));
+        train_indices.assign(all_indices.begin() + static_cast<std::ptrdiff_t>(val_count), all_indices.end());
+    } else {
+        train_indices = std::move(all_indices);
+    }
+
+    std::error_code tec;
+    std::filesystem::path ssd_ws_dir = get_private_cache_dir();
+    prune_old_bpe_caches(ssd_ws_dir);
+
+    size_t candidates_eval = 0, round1_probed = 0, finalists_probed = 0;
+    AutoHyperParams hp = select_optimal_hyperparams(
+        dataset, dataset_path, ssd_ws_dir.string(), candidates_eval, round1_probed, finalists_probed);
+
+    // Private SSD-backed BPE cache keyed by dataset path, enabled packs, size, row count, fingerprint, and target_vocab
+    uint64_t ds_hash = 14695981039346656037ULL;
+    ds_hash = fnv1a_update(ds_hash, dataset_path.data(), dataset_path.size());
+    std::error_code fsec;
+    uint64_t ds_size = dataset_path.empty() ? 0ULL : std::filesystem::file_size(dataset_path, fsec);
+    uint64_t ds_rows = static_cast<uint64_t>(dataset.size());
+    ds_hash = fnv1a_update(ds_hash, &ds_size, sizeof(ds_size));
+    ds_hash = fnv1a_update(ds_hash, &ds_rows, sizeof(ds_rows));
+    ds_hash = fnv1a_update(ds_hash, &hp.target_vocab, sizeof(hp.target_vocab));
+    for (const auto& sp : enabled_packs_) {
+        ds_hash = fnv1a_update(ds_hash, sp.name.data(), sp.name.size());
+        uint8_t dflag = sp.deep ? 1U : 0U;
+        ds_hash = fnv1a_update(ds_hash, &dflag, 1);
+    }
+    const std::string& first_fp = !dataset[0].turns.empty() ? dataset[0].turns.front().content : dataset[0].prompt;
+    const std::string& last_fp = !dataset.back().turns.empty() ? dataset.back().turns.back().content : dataset.back().response;
+    ds_hash = fnv1a_update(ds_hash, first_fp.data(), std::min<size_t>(16, first_fp.size()));
+    ds_hash = fnv1a_update(ds_hash, last_fp.data(), std::min<size_t>(16, last_fp.size()));
+
+    bool loaded_bpe_from_ssd = false;
+    std::string bpe_cache_path;
+    if (!ssd_ws_dir.empty()) {
+        bpe_cache_path = (ssd_ws_dir / ("bpe_" + std::to_string(ds_hash) + ".bin")).string();
+        std::ifstream bfs(bpe_cache_path, std::ios::binary);
+        uint32_t magic = 0, vsz = 0, msz = 0;
+        if (bfs && bfs.read(reinterpret_cast<char*>(&magic), 4) && magic == 0x42504533U &&
+            bfs.read(reinterpret_cast<char*>(&vsz), 4) && bfs.read(reinterpret_cast<char*>(&msz), 4) &&
+            vsz >= BpeTokenizer::BASE_VOCAB && vsz <= 32768 && msz <= vsz) {
+            std::vector<std::string> vb(vsz);
+            bool ok = true;
+            for (uint32_t i = 0; i < vsz && ok; ++i) {
+                uint16_t tl = 0;
+                if (!bfs.read(reinterpret_cast<char*>(&tl), 2)) { ok = false; break; }
+                vb[i].resize(tl);
+                if (tl > 0 && !bfs.read(vb[i].data(), tl)) ok = false;
+            }
+            std::vector<BpeTokenizer::MergePair> mp(msz);
+            for (uint32_t i = 0; i < msz && ok; ++i) {
+                if (!bfs.read(reinterpret_cast<char*>(&mp[i].left), 4) ||
+                    !bfs.read(reinterpret_cast<char*>(&mp[i].right), 4) ||
+                    !bfs.read(reinterpret_cast<char*>(&mp[i].merged_id), 4)) ok = false;
+            }
+            if (ok && tokenizer_.load_raw(std::move(vb), std::move(mp))) {
+                loaded_bpe_from_ssd = true;
+            }
+        }
+    }
+    if (!loaded_bpe_from_ssd) {
+        const size_t bpe_step = std::max<size_t>(1, train_indices.size() / 16000);
+        std::vector<std::string> corpus;
+        corpus.reserve(std::min<size_t>(32000, train_indices.size() * 2));
+        for (size_t i = 0; i < train_indices.size(); i += bpe_step) {
+            const auto& ex = dataset[train_indices[i]];
+            if (!ex.turns.empty()) {
+                for (const auto& t : ex.turns) corpus.push_back(t.content);
+            } else {
+                corpus.push_back(ex.prompt);
+                corpus.push_back(ex.response);
+            }
+            if (!ex.system_prompt.empty()) corpus.push_back(ex.system_prompt);
+        }
+        tokenizer_.train(corpus, hp.target_vocab);
+        if (!bpe_cache_path.empty()) {
+            std::ofstream bfs(bpe_cache_path, std::ios::binary);
+            if (bfs) {
+                uint32_t magic = 0x42504533U;
+                uint32_t vsz = static_cast<uint32_t>(tokenizer_.vocab_bytes().size());
+                uint32_t msz = static_cast<uint32_t>(tokenizer_.merges().size());
+                bfs.write(reinterpret_cast<const char*>(&magic), 4);
+                bfs.write(reinterpret_cast<const char*>(&vsz), 4);
+                bfs.write(reinterpret_cast<const char*>(&msz), 4);
+                for (const auto& tok : tokenizer_.vocab_bytes()) {
+                    uint16_t tl = static_cast<uint16_t>(tok.size());
+                    bfs.write(reinterpret_cast<const char*>(&tl), 2);
+                    if (tl > 0) bfs.write(tok.data(), tl);
+                }
+                for (const auto& mp : tokenizer_.merges()) {
+                    bfs.write(reinterpret_cast<const char*>(&mp.left), 4);
+                    bfs.write(reinterpret_cast<const char*>(&mp.right), 4);
+                    bfs.write(reinterpret_cast<const char*>(&mp.merged_id), 4);
+                }
+            }
+        }
+    }
+
+    cfg_ = hp.cfg;
+    cfg_.vocab_size = tokenizer_.vocab_size();
+    init_weights_xavier(0x4C495459584149ULL ^ (static_cast<uint64_t>(dataset.size()) * 1315423911ULL), hp.init_scale);
+
+    struct EncodedVariant {
+        std::vector<uint32_t> tokens;
+        std::vector<uint8_t> loss_mask;
+        size_t prompt_len = 0;
+    };
+    struct SampleGroup {
+        std::vector<EncodedVariant> variants;
+    };
+
+    auto make_keyword_prompt = [](const std::string& p) -> std::string {
+        std::string low = fold_turkish_ascii(p);
+        std::istringstream iss(low);
+        std::vector<std::string> kept;
+        std::string w;
+        while (iss >> w) {
+            while (!w.empty() && (w.back() == '?' || w.back() == '!' || w.back() == '.' || w.back() == ',')) w.pop_back();
+            if (w.empty()) continue;
+            if (w == "nedir" || w == "nasil" || w == "neden" || w == "ne" || w == "ise" ||
+                w == "yarar" || w == "midir" || w == "mi" || w == "mu" || w == "bir" ||
+                w == "tur" || w == "hangi" || w == "onemlidir" || w == "onemi" || w == "soyle") {
+                continue;
+            }
+            kept.push_back(w);
+        }
+        if (kept.empty()) return {};
+        std::string out;
+        for (size_t k = 0; k < kept.size(); ++k) {
+            if (k > 0) out.push_back(' ');
+            out += kept[k];
+        }
+        return out;
+    };
+
+    auto strip_punct = [](std::string s) {
+        while (!s.empty() && (s.back() == '?' || s.back() == '!' || s.back() == '.')) s.pop_back();
+        return trim_str(s);
+    };
+
+    const bool compact_mode = (train_indices.size() > 2000);
+    const size_t num_workers = std::max<size_t>(1, pool_ ? pool_->thread_count() : 1);
+
+    std::vector<SampleGroup> samples;
+    std::vector<uint32_t> csr_tokens;
+    std::vector<uint64_t> csr_offsets;
+    std::vector<uint16_t> csr_plens;
+    std::vector<uint8_t> csr_loss_masks;
+    std::vector<uint64_t> csr_loss_offsets;
+    std::vector<EncodedVariant> val_probes;
+
+    size_t num_sequences = 0;
+    size_t tokens_per_epoch = 0;
+
+    if (!compact_mode) {
+        std::vector<SampleGroup> raw_samples(train_indices.size());
+        pool_->parallel_for_indexed(train_indices.size(), [&](size_t /*wid*/, size_t b, size_t e) {
+            std::unordered_map<std::string, std::vector<uint32_t>> chunk_cache;
+            chunk_cache.reserve(2048);
+            for (size_t i = b; i < e; ++i) {
+                const auto& ex = dataset[train_indices[i]];
+                const std::string& eff_sys = !ex.system_prompt.empty() ? ex.system_prompt : system_prompt_;
+                SampleGroup sg;
+                if (!ex.turns.empty()) {
+                    EncodedVariant ev;
+                    ev.tokens = tokenizer_.encode_multiturn_sample(
+                        ex.turns, ev.loss_mask, ev.prompt_len, &chunk_cache, eff_sys);
+                    if (ev.tokens.size() >= 3) sg.variants.push_back(std::move(ev));
+                } else {
+                    auto push_variant = [&](const std::string& p_text) {
+                        if (p_text.empty()) return;
+                        EncodedVariant ev;
+                        ev.tokens = tokenizer_.encode_chat_sample(p_text, ex.response, ev.prompt_len, &chunk_cache, eff_sys);
+                        if (ev.tokens.size() >= 3) sg.variants.push_back(std::move(ev));
+                    };
+                    push_variant(ex.prompt);
+                    std::string low_p = strip_punct(to_lower_utf8(ex.prompt));
+                    if (low_p != ex.prompt) push_variant(low_p);
+                    std::string asc_p = strip_punct(fold_turkish_ascii(ex.prompt));
+                    if (asc_p != ex.prompt && asc_p != low_p) push_variant(asc_p);
+                    std::string kw_p = make_keyword_prompt(ex.prompt);
+                    if (!kw_p.empty() && kw_p != asc_p && kw_p != low_p) push_variant(kw_p);
+                }
+                raw_samples[i] = std::move(sg);
+            }
+        });
+        samples.reserve(train_indices.size());
+        for (auto& sg : raw_samples) {
+            if (!sg.variants.empty()) {
+                tokens_per_epoch += sg.variants.front().tokens.size();
+                samples.push_back(std::move(sg));
+            }
+        }
+        num_sequences = samples.size();
+    } else {
+        struct WorkerTokBuf {
+            std::vector<uint32_t> flat;
+            std::vector<uint32_t> lens;
+            std::vector<uint16_t> plens;
+            std::vector<uint8_t> flat_mask;
+            std::vector<uint32_t> mask_lens;
+        };
+        std::vector<WorkerTokBuf> wtoks(num_workers);
+        const size_t est_per_worker = (train_indices.size() / num_workers) + 16;
+        for (auto& wb : wtoks) {
+            wb.flat.reserve(est_per_worker * 48);
+            wb.lens.reserve(est_per_worker);
+            wb.plens.reserve(est_per_worker);
+            wb.mask_lens.reserve(est_per_worker);
+        }
+        pool_->parallel_for_indexed(train_indices.size(), [&](size_t wid, size_t b, size_t e) {
+            std::unordered_map<std::string, std::vector<uint32_t>> chunk_cache;
+            chunk_cache.reserve(8192);
+            auto& wb = wtoks[wid];
+            for (size_t i = b; i < e; ++i) {
+                const auto& ex = dataset[train_indices[i]];
+                const std::string& eff_sys = !ex.system_prompt.empty() ? ex.system_prompt : system_prompt_;
+                size_t plen = 0;
+                std::vector<uint32_t> toks;
+                std::vector<uint8_t> lmask;
+                if (!ex.turns.empty()) {
+                    toks = tokenizer_.encode_multiturn_sample(ex.turns, lmask, plen, &chunk_cache, eff_sys);
+                } else {
+                    toks = tokenizer_.encode_chat_sample(ex.prompt, ex.response, plen, &chunk_cache, eff_sys);
+                }
+                if (toks.size() > cfg_.max_seq_len) {
+                    toks.resize(cfg_.max_seq_len);
+                    if (!lmask.empty()) lmask.resize(cfg_.max_seq_len);
+                }
+                if (toks.size() < 3) continue;
+                if (plen >= toks.size()) plen = toks.size() - 2;
+                wb.flat.insert(wb.flat.end(), toks.begin(), toks.end());
+                wb.lens.push_back(static_cast<uint32_t>(toks.size()));
+                wb.plens.push_back(static_cast<uint16_t>(plen));
+                if (!lmask.empty()) {
+                    wb.flat_mask.insert(wb.flat_mask.end(), lmask.begin(), lmask.end());
+                    wb.mask_lens.push_back(static_cast<uint32_t>(lmask.size()));
+                } else {
+                    wb.mask_lens.push_back(0U);
+                }
+            }
+        });
+
+        size_t total_toks = 0;
+        size_t total_masks = 0;
+        size_t total_seqs = 0;
+        for (const auto& wb : wtoks) {
+            total_toks += wb.flat.size();
+            total_masks += wb.flat_mask.size();
+            total_seqs += wb.lens.size();
+        }
+        csr_tokens.reserve(total_toks);
+        csr_offsets.reserve(total_seqs + 1);
+        csr_plens.reserve(total_seqs);
+        csr_loss_masks.reserve(total_masks);
+        csr_loss_offsets.reserve(total_seqs + 1);
+        csr_offsets.push_back(0ULL);
+        csr_loss_offsets.push_back(0ULL);
+        for (auto& wb : wtoks) {
+            csr_tokens.insert(csr_tokens.end(), wb.flat.begin(), wb.flat.end());
+            csr_loss_masks.insert(csr_loss_masks.end(), wb.flat_mask.begin(), wb.flat_mask.end());
+            for (size_t i = 0; i < wb.lens.size(); ++i) {
+                csr_offsets.push_back(csr_offsets.back() + static_cast<uint64_t>(wb.lens[i]));
+                csr_plens.push_back(wb.plens[i]);
+                csr_loss_offsets.push_back(csr_loss_offsets.back() + static_cast<uint64_t>(wb.mask_lens[i]));
+            }
+            std::vector<uint32_t>().swap(wb.flat);
+            std::vector<uint32_t>().swap(wb.lens);
+            std::vector<uint16_t>().swap(wb.plens);
+            std::vector<uint8_t>().swap(wb.flat_mask);
+            std::vector<uint32_t>().swap(wb.mask_lens);
+        }
+        num_sequences = csr_plens.size();
+        tokens_per_epoch = total_toks;
+    }
+
+    // Populate held-out validation probes (unseen rows when >= 200 pairs; perturbed fit probes otherwise)
+    if (has_heldout_val) {
+        val_probes.reserve(val_indices.size());
+        for (size_t vi : val_indices) {
+            const auto& ex = dataset[vi];
+            const std::string& eff_sys = !ex.system_prompt.empty() ? ex.system_prompt : system_prompt_;
+            EncodedVariant vp;
+            if (!ex.turns.empty()) {
+                vp.tokens = tokenizer_.encode_multiturn_sample(ex.turns, vp.loss_mask, vp.prompt_len, nullptr, eff_sys);
+            } else {
+                vp.tokens = tokenizer_.encode_chat_sample(ex.prompt, ex.response, vp.prompt_len, nullptr, eff_sys);
+            }
+            if (vp.tokens.size() >= 3) val_probes.push_back(std::move(vp));
+        }
+    } else {
+        const size_t max_val = 12;
+        val_probes.reserve(max_val);
+        const size_t val_stride = std::max<size_t>(1, train_indices.size() / max_val);
+        for (size_t i = 0; i < train_indices.size() && val_probes.size() < max_val; i += val_stride) {
+            const auto& ex = dataset[train_indices[i]];
+            const std::string& eff_sys = !ex.system_prompt.empty() ? ex.system_prompt : system_prompt_;
+            EncodedVariant vp;
+            if (!ex.turns.empty()) {
+                vp.tokens = tokenizer_.encode_multiturn_sample(ex.turns, vp.loss_mask, vp.prompt_len, nullptr, eff_sys);
+            } else {
+                std::string probe_p = (val_probes.size() % 2 == 0) ? strip_punct(fold_turkish_ascii(ex.prompt))
+                                                                   : make_keyword_prompt(ex.prompt);
+                if (probe_p.empty()) probe_p = strip_punct(fold_turkish_ascii(ex.prompt));
+                vp.tokens = tokenizer_.encode_chat_sample(probe_p.empty() ? ex.prompt : probe_p, ex.response, vp.prompt_len, nullptr, eff_sys);
+            }
+            if (vp.tokens.size() >= 3) val_probes.push_back(std::move(vp));
+        }
+    }
+
+    if (num_sequences == 0) {
+        std::cerr << "[Lityx AI] Error: Failed to tokenize any training samples.\n";
+        return false;
+    }
+
+    const uint32_t epochs = hp.epochs;
+    const uint32_t batch_size = hp.batch_size;
+    const float peak_lr = hp.peak_lr;
+    const uint64_t params = compute_param_count();
+    uint64_t est_bytes = 16384ULL;
+    if (precision_ == ModelPrecision::F16) est_bytes += params * 2ULL;
+    else if (precision_ == ModelPrecision::Q8_0) est_bytes += ((params + Q8_0_BLOCK_SIZE - 1) / Q8_0_BLOCK_SIZE) * Q8_0_BLOCK_BYTES;
+    else est_bytes += params * 4ULL;
+
+    created_unix_sec_ = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    format_version_ = 3;
+
+    const std::string& effective_out_lai = resolved_out;
+    const uint64_t ram_budget_bytes = (hw_.ram_free_mb > 0 ? hw_.ram_free_mb : 2048ULL) * 1024ULL * 1024ULL;
+    const bool use_ssd_ckpt_spill = (params > 15000000ULL) || (est_bytes * 6ULL > ram_budget_bytes);
+    const std::string ssd_ckpt_path = effective_out_lai + ".ckpt.tmp";
+    const char* prec_label = (precision_ == ModelPrecision::F16) ? "f16"
+                           : ((precision_ == ModelPrecision::Q8_0) ? "q8" : "f32");
+
+    std::cout << "=================================================================\n";
+    std::cout << " Lityx Neural AI Engine v3.0 — High-Speed Generalized Trainer\n";
+    std::cout << "=================================================================\n";
+    std::cout << " Model Name   : " << name_ << " (preset: " << preset_
+              << ", format: .lai v3, precision: " << prec_label << ")\n";
+    std::cout << " Dataset      : " << (dataset_path.empty() ? "(built-in knowledge packs)" : dataset_path)
+              << " (" << dataset.size() << " pairs";
+    if (pack_pair_count > 0) {
+        std::cout << ": " << user_pair_count << " user + " << pack_pair_count << " pack";
+    }
+    if (has_heldout_val) {
+        std::cout << " | held-out val=" << val_indices.size();
+    }
+    std::cout << ", " << num_sequences << (compact_mode ? " compact-CSR seqs, " : " sequences, ")
+              << tokens_per_epoch << " tok/epoch)\n";
+    if (!enabled_packs_.empty()) {
+        std::cout << " Knowledge    : ";
+        for (size_t pi = 0; pi < enabled_packs_.size(); ++pi) {
+            if (pi > 0) std::cout << ", ";
+            std::cout << "std:" << enabled_packs_[pi].name << (enabled_packs_[pi].deep ? "[deep]" : "");
+        }
+        std::cout << "\n";
+    }
+    std::cout << " Output File  : " << effective_out_lai << " (est. ~" << format_bytes(est_bytes) << ")\n";
+    std::cout << " Architecture : " << cfg_.n_layers << "L | d=" << cfg_.d_model
+              << " | heads=" << cfg_.n_heads << " | ff=" << cfg_.d_ff
+              << " | vocab=" << cfg_.vocab_size << " | params=" << params << "\n";
+    const size_t gpu_workers = std::min<size_t>(num_workers, hw_.gpu_count);
+    std::cout << " CPU / Cores  : " << hw_.cpu_brand << " (" << hw_.cpu_physical_cores << "C / "
+              << hw_.cpu_threads << "T"
+              << (hw_.cpu_ghz > 0.1 ? ([&]() { std::ostringstream gs; gs << " @ " << std::fixed << std::setprecision(2) << hw_.cpu_ghz << " GHz"; return gs.str(); }()) : "")
+              << ")" << (hw_.avx2_supported ? (hw_.fma_supported ? " [AVX2+FMA]" : " [AVX2]") : (hw_.neon_supported ? " [NEON]" : "")) << "\n";
+    if (hw_.gpu_count > 0) {
+        std::cout << " GPU Cluster  : " << hw_.gpu_count << " device(s) active [" << hw_.gpu_backend
+                  << "] | Total VRAM " << std::fixed << std::setprecision(1)
+                  << (static_cast<double>(hw_.total_gpu_vram_mb) / 1024.0) << " GB | Mode: "
+                  << (hw_.gpu_count >= 2 ? "Multi-GPU + CPU Hybrid" : "GPU + CPU Hybrid") << "\n";
+        for (const auto& g : hw_.gpus) {
+            std::cout << "   [GPU " << g.global_index << "]   : " << g.name
+                      << " (" << g.backend << ", " << g.compute_units << " CUs, "
+                      << std::fixed << std::setprecision(1) << (static_cast<double>(g.vram_total_mb) / 1024.0) << " GB VRAM)\n";
+        }
+    } else if (hw_.gpu_detected) {
+        std::cout << " GPU Cluster  : Detected " << hw_.gpu_name
+                  << " (no active CUDA/ROCm/OpenCL kernel driver; running CPU AVX2/BLAS)\n";
+    } else {
+        std::cout << " GPU Cluster  : None (running Multi-Core CPU AVX2/BLAS Hybrid)\n";
+    }
+    std::cout << " Engine Math  : " << hw_.blas_backend
+              << (gpu_workers > 0 ? (" + " + hw_.gpu_backend + " (" + std::to_string(gpu_workers) + " GPU + " + std::to_string(num_workers) + " workers)") : "") << "\n";
+    std::cout << " RAM & SSD    : RAM " << std::fixed << std::setprecision(1)
+              << (static_cast<double>(hw_.ram_free_mb) / 1024.0) << "/" << (static_cast<double>(hw_.ram_total_mb) / 1024.0) << " GB | "
+              << hw_.storage_type << " " << hw_.storage_free_gb << " GB free"
+              << (loaded_bpe_from_ssd ? " [SSD-Cache Hit]" : " [SSD-Cache Active]")
+              << (use_ssd_ckpt_spill ? " [SSD-Ckpt]" : " [RAM-Fast]") << "\n";
+    std::cout << " AutoML Search: " << candidates_eval << " configs -> Stage-2 Top " << round1_probed
+              << " -> Stage-3 Top " << finalists_probed << " -> Selected [" << hp.tag << "]\n";
+    std::cout << " Anti-Mem Plan: " << epochs << " max epochs | batch=" << batch_size
+              << " | lr=" << std::scientific << std::setprecision(2) << peak_lr << std::defaultfloat
+              << " | drop=" << std::fixed << std::setprecision(2) << hp.dropout
+              << " | wd=" << hp.weight_decay << " | ls=" << hp.label_smoothing
+              << " | clip=" << hp.grad_clip << " | seq=" << cfg_.max_seq_len << "\n";
+    std::cout << "-----------------------------------------------------------------\n";
+    std::cout.flush();
+
+    std::vector<float> d_tok_emb(tok_emb_.size(), 0.0f);
+    std::vector<float> d_rms_final(rms_final_.size(), 0.0f);
+    std::vector<LayerGrads> d_layers(cfg_.n_layers);
+
+    std::vector<float> m_tok(tok_emb_.size(), 0.0f), v_tok(tok_emb_.size(), 0.0f);
+    std::vector<float> m_rms_f(rms_final_.size(), 0.0f), v_rms_f(rms_final_.size(), 0.0f);
+    std::vector<LayerWeights> m_layers(cfg_.n_layers), v_layers(cfg_.n_layers);
+
+    for (size_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lw = layers_[l];
+        auto init_grad = [&](LayerGrads& g) {
+            g.rms_att.assign(lw.rms_att.size(), 0.0f); g.wq.assign(lw.wq.size(), 0.0f);
+            g.wk.assign(lw.wk.size(), 0.0f); g.wv.assign(lw.wv.size(), 0.0f);
+            g.wo.assign(lw.wo.size(), 0.0f); g.rms_ffn.assign(lw.rms_ffn.size(), 0.0f);
+            g.w_gate.assign(lw.w_gate.size(), 0.0f); g.w_up.assign(lw.w_up.size(), 0.0f);
+            g.w_down.assign(lw.w_down.size(), 0.0f);
+        };
+        init_grad(d_layers[l]);
+
+        auto init_moment = [&](LayerWeights& mw) {
+            mw.rms_att.assign(lw.rms_att.size(), 0.0f); mw.wq.assign(lw.wq.size(), 0.0f);
+            mw.wk.assign(lw.wk.size(), 0.0f); mw.wv.assign(lw.wv.size(), 0.0f);
+            mw.wo.assign(lw.wo.size(), 0.0f); mw.rms_ffn.assign(lw.rms_ffn.size(), 0.0f);
+            mw.w_gate.assign(lw.w_gate.size(), 0.0f); mw.w_up.assign(lw.w_up.size(), 0.0f);
+            mw.w_down.assign(lw.w_down.size(), 0.0f);
+        };
+        init_moment(m_layers[l]);
+        init_moment(v_layers[l]);
+    }
+
+    struct WorkerTrainState {
+        std::vector<float> d_tok;
+        std::vector<float> d_rms_f;
+        std::vector<LayerGrads> d_l;
+        SeqWorkspace ws;
+        std::vector<uint32_t> scratch_tokens;
+        std::vector<uint8_t> scratch_loss_mask;
+        double loss = 0.0;
+        size_t count = 0;
+        uint64_t tokens_done = 0;
+    };
+    std::vector<WorkerTrainState> wstates(num_workers);
+    for (auto& ws_state : wstates) {
+        ws_state.d_tok.assign(tok_emb_.size(), 0.0f);
+        ws_state.d_rms_f.assign(rms_final_.size(), 0.0f);
+        ws_state.d_l.resize(cfg_.n_layers);
+        for (size_t l = 0; l < cfg_.n_layers; ++l) {
+            const auto& lw = layers_[l];
+            ws_state.d_l[l].rms_att.assign(lw.rms_att.size(), 0.0f);
+            ws_state.d_l[l].wq.assign(lw.wq.size(), 0.0f);
+            ws_state.d_l[l].wk.assign(lw.wk.size(), 0.0f);
+            ws_state.d_l[l].wv.assign(lw.wv.size(), 0.0f);
+            ws_state.d_l[l].wo.assign(lw.wo.size(), 0.0f);
+            ws_state.d_l[l].rms_ffn.assign(lw.rms_ffn.size(), 0.0f);
+            ws_state.d_l[l].w_gate.assign(lw.w_gate.size(), 0.0f);
+            ws_state.d_l[l].w_up.assign(lw.w_up.size(), 0.0f);
+            ws_state.d_l[l].w_down.assign(lw.w_down.size(), 0.0f);
+        }
+    }
+
+    struct TensorRef {
+        std::vector<float>* w;
+        std::vector<float>* g;
+        std::vector<float>* m;
+        std::vector<float>* v;
+        float wd;
+    };
+    std::vector<TensorRef> trefs;
+    trefs.reserve(2 + cfg_.n_layers * 9);
+    trefs.push_back({&tok_emb_, &d_tok_emb, &m_tok, &v_tok, 0.0f});
+    trefs.push_back({&rms_final_, &d_rms_final, &m_rms_f, &v_rms_f, 0.0f});
+    for (size_t l = 0; l < cfg_.n_layers; ++l) {
+        auto& lw = layers_[l]; auto& gl = d_layers[l];
+        auto& ml = m_layers[l]; auto& vl = v_layers[l];
+        trefs.push_back({&lw.rms_att, &gl.rms_att, &ml.rms_att, &vl.rms_att, 0.0f});
+        trefs.push_back({&lw.wq, &gl.wq, &ml.wq, &vl.wq, hp.weight_decay});
+        trefs.push_back({&lw.wk, &gl.wk, &ml.wk, &vl.wk, hp.weight_decay});
+        trefs.push_back({&lw.wv, &gl.wv, &ml.wv, &vl.wv, hp.weight_decay});
+        trefs.push_back({&lw.wo, &gl.wo, &ml.wo, &vl.wo, hp.weight_decay});
+        trefs.push_back({&lw.rms_ffn, &gl.rms_ffn, &ml.rms_ffn, &vl.rms_ffn, 0.0f});
+        trefs.push_back({&lw.w_gate, &gl.w_gate, &ml.w_gate, &vl.w_gate, hp.weight_decay});
+        trefs.push_back({&lw.w_up, &gl.w_up, &ml.w_up, &vl.w_up, hp.weight_decay});
+        trefs.push_back({&lw.w_down, &gl.w_down, &ml.w_down, &vl.w_down, hp.weight_decay});
+    }
+
+    auto get_worker_grad_ptr = [&](size_t wid, size_t tidx) -> const std::vector<float>& {
+        auto& ws_st = wstates[wid];
+        if (tidx == 0) return ws_st.d_tok;
+        if (tidx == 1) return ws_st.d_rms_f;
+        size_t rem = tidx - 2;
+        size_t l = rem / 9;
+        size_t k = rem % 9;
+        const auto& gl = ws_st.d_l[l];
+        switch (k) {
+            case 0: return gl.rms_att; case 1: return gl.wq; case 2: return gl.wk;
+            case 3: return gl.wv; case 4: return gl.wo; case 5: return gl.rms_ffn;
+            case 6: return gl.w_gate; case 7: return gl.w_up; default: return gl.w_down;
+        }
+    };
+
+    const size_t steps_per_epoch = (num_sequences + batch_size - 1) / batch_size;
+    const uint64_t total_steps = std::max<uint64_t>(1, static_cast<uint64_t>(epochs) * steps_per_epoch);
+    const uint64_t warmup_steps = std::max<uint64_t>(2, static_cast<uint64_t>(std::llround(
+        static_cast<double>(total_steps) * std::max(0.02f, std::min(0.25f, hp.warmup_ratio)))));
+    const float min_lr = peak_lr * std::max(0.02f, std::min(0.25f, hp.min_lr_ratio));
+    const float beta1 = 0.9f;
+    const float beta2 = 0.98f;
+    const float eps = 1e-8f;
+
+    double best_gen_loss = std::numeric_limits<double>::max();
+    std::vector<float> best_tok_emb;
+    std::vector<float> best_rms_final;
+    std::vector<LayerWeights> best_layers;
+    bool has_ssd_ckpt = false;
+
+    const bool use_ema = !use_ssd_ckpt_spill;
+    std::vector<float> ema_tok_emb;
+    std::vector<float> ema_rms_final;
+    std::vector<LayerWeights> ema_layers;
+    std::vector<std::vector<float>*> ema_ptrs;
+    if (use_ema) {
+        ema_tok_emb = tok_emb_;
+        ema_rms_final = rms_final_;
+        ema_layers = layers_;
+        ema_ptrs.reserve(trefs.size());
+        ema_ptrs.push_back(&ema_tok_emb);
+        ema_ptrs.push_back(&ema_rms_final);
+        for (size_t l = 0; l < cfg_.n_layers; ++l) {
+            auto& el = ema_layers[l];
+            ema_ptrs.push_back(&el.rms_att);
+            ema_ptrs.push_back(&el.wq);
+            ema_ptrs.push_back(&el.wk);
+            ema_ptrs.push_back(&el.wv);
+            ema_ptrs.push_back(&el.wo);
+            ema_ptrs.push_back(&el.rms_ffn);
+            ema_ptrs.push_back(&el.w_gate);
+            ema_ptrs.push_back(&el.w_up);
+            ema_ptrs.push_back(&el.w_down);
+        }
+    }
+
+    std::vector<size_t> order(num_sequences);
+    std::iota(order.begin(), order.end(), 0);
+    std::mt19937_64 shuffle_rng(20261208ULL);
+
+    auto t_start = std::chrono::steady_clock::now();
+    auto last_print = t_start;
+    uint64_t step = 0;
+    uint64_t total_tokens_trained = 0;
+    double last_epoch_loss = 0.0;
+    double last_gen_loss = 0.0;
+    uint32_t actual_epochs = 0;
+    uint32_t eval_interval = std::max<uint32_t>(compact_mode ? 1U : 2U, epochs / 18);
+    uint32_t no_improve_evals = 0;
+    bool early_stopped = false;
+    const char* val_tag = has_heldout_val ? "Val" : "Fit";
+
+    auto eval_validation = [&]() -> double {
+        if (val_probes.empty()) return last_epoch_loss;
+        std::vector<double> worker_vloss(num_workers, 0.0);
+        BlasSingleThreadGuard blas_guard(pool_ && pool_->thread_count() > 1);
+        std::atomic<size_t> val_cursor{0};
+        pool_->run_per_thread([&](size_t wid, size_t /*nthreads*/) {
+            auto& ws_st = wstates[wid];
+            GpuCluster::GpuDevice* dev = (wid < gpu_workers) ? GpuCluster::instance().device_at(wid) : nullptr;
+            struct TlsClear {
+                ~TlsClear() { g_tls_gpu_ctx = {}; }
+            } tls_clear;
+            g_tls_gpu_ctx.engine_uid = engine_uid_;
+            g_tls_gpu_ctx.weights_version = &weights_version_;
+            g_tls_gpu_ctx.device = dev;
+
+            while (true) {
+                size_t vi = val_cursor.fetch_add(1, std::memory_order_relaxed);
+                if (vi >= val_probes.size()) break;
+                const auto& vp = val_probes[vi];
+                const std::vector<uint8_t>* mptr = vp.loss_mask.empty() ? nullptr : &vp.loss_mask;
+                worker_vloss[wid] += eval_loss_seq(
+                    vp.tokens, vp.prompt_len,
+                    ws_st.ws, hp.label_smoothing, false, mptr);
+            }
+        });
+        double vsum = 0.0;
+        for (double vl : worker_vloss) vsum += vl;
+        return vsum / static_cast<double>(val_probes.size());
+    };
+
+    auto eval_raw_and_ema_checkpoint = [&](bool count_patience) {
+        double raw_val = eval_validation();
+        double chosen_val = raw_val;
+        bool ema_won = false;
+        if (use_ema) {
+            std::swap(tok_emb_, ema_tok_emb);
+            std::swap(rms_final_, ema_rms_final);
+            std::swap(layers_, ema_layers);
+            bump_weights_version();
+            double ema_val = eval_validation();
+            if (std::isfinite(ema_val) && (!std::isfinite(raw_val) || ema_val <= raw_val)) {
+                chosen_val = ema_val;
+                ema_won = true;
+            }
+            if (std::isfinite(chosen_val) && chosen_val + 0.0015 < best_gen_loss) {
+                best_gen_loss = chosen_val;
+                if (count_patience) no_improve_evals = 0;
+                if (ema_won) {
+                    best_tok_emb = tok_emb_;
+                    best_rms_final = rms_final_;
+                    best_layers = layers_;
+                } else {
+                    best_tok_emb = ema_tok_emb;
+                    best_rms_final = ema_rms_final;
+                    best_layers = ema_layers;
+                }
+            } else if (count_patience && actual_epochs >= std::max<uint32_t>(compact_mode ? 2 : 12, epochs / 3)) {
+                ++no_improve_evals;
+            }
+            std::swap(tok_emb_, ema_tok_emb);
+            std::swap(rms_final_, ema_rms_final);
+            std::swap(layers_, ema_layers);
+            bump_weights_version();
+        } else {
+            if (std::isfinite(raw_val) && raw_val + 0.0015 < best_gen_loss) {
+                best_gen_loss = raw_val;
+                if (count_patience) no_improve_evals = 0;
+                if (use_ssd_ckpt_spill) {
+                    has_ssd_ckpt = save_lai(ssd_ckpt_path);
+                } else {
+                    best_tok_emb = tok_emb_;
+                    best_rms_final = rms_final_;
+                    best_layers = layers_;
+                }
+            } else if (count_patience && actual_epochs >= std::max<uint32_t>(compact_mode ? 2 : 12, epochs / 3)) {
+                ++no_improve_evals;
+            }
+        }
+        last_gen_loss = chosen_val;
+    };
+
+    for (uint32_t ep = 1; ep <= epochs; ++ep) {
+        actual_epochs = ep;
+        std::shuffle(order.begin(), order.end(), shuffle_rng);
+        double epoch_loss = 0.0;
+        size_t epoch_count = 0;
+
+        for (size_t b_start = 0; b_start < order.size(); b_start += batch_size) {
+            size_t b_end = std::min(order.size(), b_start + batch_size);
+            size_t cur_bs = b_end - b_start;
+
+            for (auto& ws_st : wstates) {
+                ws_st.loss = 0.0;
+                ws_st.count = 0;
+                ws_st.tokens_done = 0;
+                std::memset(ws_st.d_tok.data(), 0, ws_st.d_tok.size() * sizeof(float));
+                std::memset(ws_st.d_rms_f.data(), 0, ws_st.d_rms_f.size() * sizeof(float));
+                for (auto& g : ws_st.d_l) {
+                    std::memset(g.rms_att.data(), 0, g.rms_att.size() * sizeof(float));
+                    std::memset(g.wq.data(), 0, g.wq.size() * sizeof(float));
+                    std::memset(g.wk.data(), 0, g.wk.size() * sizeof(float));
+                    std::memset(g.wv.data(), 0, g.wv.size() * sizeof(float));
+                    std::memset(g.wo.data(), 0, g.wo.size() * sizeof(float));
+                    std::memset(g.rms_ffn.data(), 0, g.rms_ffn.size() * sizeof(float));
+                    std::memset(g.w_gate.data(), 0, g.w_gate.size() * sizeof(float));
+                    std::memset(g.w_up.data(), 0, g.w_up.size() * sizeof(float));
+                    std::memset(g.w_down.data(), 0, g.w_down.size() * sizeof(float));
+                }
+            }
+
+            {
+                BlasSingleThreadGuard blas_guard(pool_ && pool_->thread_count() > 1);
+                std::atomic<size_t> batch_cursor{0};
+                const bool fast_discrete_gpus = !hw_.gpus.empty() && hw_.gpus[0].backend != "OpenCL";
+                const size_t reserve_tail = gpu_workers * (fast_discrete_gpus ? 2ULL : 1ULL);
+
+                pool_->run_per_thread([&](size_t wid, size_t /*nthreads*/) {
+                    auto& ws_st = wstates[wid];
+                    GpuCluster::GpuDevice* dev = (wid < gpu_workers) ? GpuCluster::instance().device_at(wid) : nullptr;
+                    struct TlsClear {
+                        ~TlsClear() { g_tls_gpu_ctx = {}; }
+                    } tls_clear;
+                    g_tls_gpu_ctx.engine_uid = engine_uid_;
+                    g_tls_gpu_ctx.weights_version = &weights_version_;
+                    g_tls_gpu_ctx.device = dev;
+
+                    while (true) {
+                        size_t local_i = 0;
+                        if (dev == nullptr && gpu_workers > 0) {
+                            size_t cur = batch_cursor.load(std::memory_order_relaxed);
+                            if (cur >= cur_bs || (cur_bs - cur) <= reserve_tail) break;
+                            if (!batch_cursor.compare_exchange_weak(cur, cur + 1, std::memory_order_relaxed)) continue;
+                            local_i = cur;
+                        } else {
+                            local_i = batch_cursor.fetch_add(1, std::memory_order_relaxed);
+                            if (local_i >= cur_bs) break;
+                        }
+
+                        const size_t row_idx = order[b_start + local_i];
+                        uint64_t seed = (static_cast<uint64_t>(ep) * 1000003ULL) ^
+                                        (static_cast<uint64_t>(b_start + local_i) * 911382323ULL);
+                        const std::vector<uint32_t>* tok_ptr = nullptr;
+                        const std::vector<uint8_t>* mask_ptr = nullptr;
+                        size_t plen = 0;
+                        if (!compact_mode) {
+                            const auto& sg = samples[row_idx];
+                            size_t v_idx = 0;
+                            if (sg.variants.size() > 1) {
+                                uint64_t v_rng = seed ^ 0x9E3779B97F4A7C15ULL;
+                                uint64_t vr = xorshift64(v_rng);
+                                if ((vr % 100ULL) >= 35ULL) {
+                                    v_idx = 1 + (static_cast<size_t>(vr >> 8) % (sg.variants.size() - 1));
+                                }
+                            }
+                            const auto& samp = sg.variants[v_idx];
+                            plen = samp.prompt_len;
+                            tok_ptr = &samp.tokens;
+                            if (!samp.loss_mask.empty()) mask_ptr = &samp.loss_mask;
+                            if (hp.prompt_drop > 0.001f && plen > 4 && ((seed & 1ULL) == 0)) {
+                                ws_st.scratch_tokens = samp.tokens;
+                                tok_ptr = &ws_st.scratch_tokens;
+                            }
+                        } else {
+                            const uint64_t off_b = csr_offsets[row_idx];
+                            const uint64_t off_e = csr_offsets[row_idx + 1];
+                            ws_st.scratch_tokens.assign(
+                                csr_tokens.begin() + static_cast<std::ptrdiff_t>(off_b),
+                                csr_tokens.begin() + static_cast<std::ptrdiff_t>(off_e));
+                            plen = csr_plens[row_idx];
+                            tok_ptr = &ws_st.scratch_tokens;
+                            const uint64_t m_b = csr_loss_offsets[row_idx];
+                            const uint64_t m_e = csr_loss_offsets[row_idx + 1];
+                            if (m_e > m_b) {
+                                ws_st.scratch_loss_mask.assign(
+                                    csr_loss_masks.begin() + static_cast<std::ptrdiff_t>(m_b),
+                                    csr_loss_masks.begin() + static_cast<std::ptrdiff_t>(m_e));
+                                mask_ptr = &ws_st.scratch_loss_mask;
+                            } else {
+                                ws_st.scratch_loss_mask.clear();
+                            }
+                        }
+
+                        // Safe prompt_drop: skip special tokens & assistant loss_mask regions
+                        if (tok_ptr == &ws_st.scratch_tokens && hp.prompt_drop > 0.001f && plen > 4 && ((seed & 1ULL) == 0)) {
+                            size_t first = 1;
+                            for (size_t pi = 0; pi < plen; ++pi) {
+                                if (ws_st.scratch_tokens[pi] == BpeTokenizer::TOK_USER) {
+                                    first = pi + 1;
+                                    break;
+                                }
+                            }
+                            uint64_t m_rng = seed ^ 0x5555555555555555ULL;
+                            uint64_t mask_thresh = static_cast<uint64_t>(hp.prompt_drop * static_cast<double>(0xFFFFFFFFU));
+                            for (size_t pi = first; pi + 1 < plen; ++pi) {
+                                if (ws_st.scratch_tokens[pi] < BpeTokenizer::NUM_SPECIAL) continue;
+                                if (mask_ptr && pi < mask_ptr->size() && (*mask_ptr)[pi] == 1) continue;
+                                if ((xorshift64(m_rng) & 0xFFFFFFFFU) < mask_thresh) {
+                                    ws_st.scratch_tokens[pi] = BpeTokenizer::TOK_SEP;
+                                }
+                            }
+                        }
+                        ws_st.tokens_done += std::min<size_t>(tok_ptr->size(), cfg_.max_seq_len);
+                        ws_st.loss += forward_backward_seq(
+                            *tok_ptr, plen, ws_st.ws,
+                            ws_st.d_tok, ws_st.d_l, ws_st.d_rms_f,
+                            hp.label_smoothing, hp.dropout, seed, false, mask_ptr);
+                        ++ws_st.count;
+                    }
+                });
+            }
+
+            for (const auto& ws_st : wstates) {
+                epoch_loss += ws_st.loss;
+                epoch_count += ws_st.count;
+                total_tokens_trained += ws_st.tokens_done;
+            }
+
+            // Multi-threaded runtime-SIMD gradient reduction + scaling + norm_sq
+            const float inv_bs = 1.0f / static_cast<float>(cur_bs);
+            std::vector<double> t_norms(trefs.size(), 0.0);
+            pool_->parallel_for(trefs.size(), [&](size_t ti_b, size_t ti_e) {
+                for (size_t ti = ti_b; ti < ti_e; ++ti) {
+                    auto& dst = *trefs[ti].g;
+                    const size_t n = dst.size();
+                    float* dptr = dst.data();
+                    std::memset(dptr, 0, n * sizeof(float));
+                    for (size_t wid = 0; wid < num_workers; ++wid) {
+                        if (wstates[wid].count == 0) continue;
+                        const float* src = get_worker_grad_ptr(wid, ti).data();
+                        vec_accum_ps(dptr, src, n);
+                    }
+                    t_norms[ti] = vec_scale_norm_sq_ps(dptr, inv_bs, n);
+                }
+            });
+
+            double total_norm_sq = 0.0;
+            for (double ns : t_norms) total_norm_sq += ns;
+            float grad_norm = static_cast<float>(std::sqrt(total_norm_sq));
+            const float grad_clip_limit = std::max(0.25f, hp.grad_clip);
+            float clip_scale = grad_norm > grad_clip_limit ? (grad_clip_limit / grad_norm) : 1.0f;
+
+            ++step;
+            float lr = peak_lr;
+            if (step < warmup_steps) {
+                lr = peak_lr * (static_cast<float>(step) / static_cast<float>(warmup_steps));
+            } else {
+                double prog = static_cast<double>(step - warmup_steps) /
+                              static_cast<double>(std::max<uint64_t>(1, total_steps - warmup_steps));
+                prog = std::min(1.0, std::max(0.0, prog));
+                lr = min_lr + 0.5f * (peak_lr - min_lr) * static_cast<float>(1.0 + std::cos(3.14159265358979323846 * prog));
+            }
+            float bc1 = 1.0f - std::pow(beta1, static_cast<float>(step));
+            float bc2 = 1.0f - std::pow(beta2, static_cast<float>(step));
+            const float inv_bc1 = 1.0f / std::max(1e-7f, bc1);
+            const float inv_bc2 = 1.0f / std::max(1e-7f, bc2);
+
+            const float ema_decay = std::min(0.995f, (1.0f + static_cast<float>(step)) / (10.0f + static_cast<float>(step)));
+            pool_->parallel_for(trefs.size(), [&](size_t ti_b, size_t ti_e) {
+                for (size_t ti = ti_b; ti < ti_e; ++ti) {
+                    adamw_ema_update_array(
+                        trefs[ti].w->data(), trefs[ti].g->data(),
+                        trefs[ti].m->data(), trefs[ti].v->data(),
+                        use_ema ? ema_ptrs[ti]->data() : nullptr,
+                        trefs[ti].w->size(), clip_scale, beta1, beta2,
+                        inv_bc1, inv_bc2, lr, trefs[ti].wd, eps, ema_decay);
+                }
+            });
+            bump_weights_version();
+
+            const size_t step_in_ep = (b_start / batch_size) + 1;
+            if (steps_per_epoch >= 16) {
+                auto now = std::chrono::steady_clock::now();
+                double since_print = std::chrono::duration<double>(now - last_print).count();
+                bool mid_eval = (steps_per_epoch >= 400 && step_in_ep == steps_per_epoch / 2);
+                if (mid_eval) {
+                    last_epoch_loss = epoch_loss / static_cast<double>(std::max<size_t>(1, epoch_count));
+                    eval_raw_and_ema_checkpoint(false);
+                }
+                if (since_print >= 0.55 || mid_eval) {
+                    double cur_tr = epoch_loss / static_cast<double>(std::max<size_t>(1, epoch_count));
+                    double cur_gen = last_gen_loss > 0.0 ? last_gen_loss : cur_tr;
+                    double elapsed = std::chrono::duration<double>(now - t_start).count();
+                    double progress = static_cast<double>(step) / static_cast<double>(total_steps);
+                    double eta = (progress > 0.0) ? (elapsed / progress) * (1.0 - progress) : 0.0;
+                    double ppl = std::exp(std::min(20.0, cur_gen));
+                    double tok_per_sec = (elapsed > 1e-4) ? (static_cast<double>(total_tokens_trained) / elapsed) : 0.0;
+                    int pct = static_cast<int>(std::llround(progress * 100.0));
+                    std::cout << "  [" << std::setw(3) << pct << "%] Epoch " << std::setw(2) << ep << "/" << epochs
+                              << " Step " << step_in_ep << "/" << steps_per_epoch
+                              << " | Train: " << std::fixed << std::setprecision(4) << cur_tr
+                              << " | " << val_tag << ": " << cur_gen
+                              << " | PPL: " << std::setprecision(2) << ppl
+                              << " | " << std::setprecision(0) << tok_per_sec << " tok/s"
+                              << " | Elapsed: " << format_duration(elapsed)
+                              << " | ETA: ~" << format_duration(eta) << "\n";
+                    std::cout.flush();
+                    last_print = now;
+                }
+            }
+        }
+
+        last_epoch_loss = epoch_loss / static_cast<double>(std::max<size_t>(1, epoch_count));
+
+        bool do_eval = (ep == 1) || (ep == epochs) || (ep % eval_interval == 0);
+        if (do_eval) {
+            eval_raw_and_ema_checkpoint(true);
+
+            double gen_gap = last_gen_loss - last_epoch_loss;
+            if (ep >= std::max<uint32_t>(compact_mode ? 2 : 16, epochs / 3) &&
+                ((no_improve_evals >= 3 && last_gen_loss < 0.35) ||
+                 (gen_gap > 0.25 && no_improve_evals >= 2) ||
+                 (last_gen_loss < 0.14 && last_epoch_loss < 0.18))) {
+                early_stopped = true;
+            }
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        double since_print = std::chrono::duration<double>(now - last_print).count();
+        bool should_print = (ep == 1) || (ep == epochs) || early_stopped || do_eval || (since_print >= 0.45);
+        if (should_print) {
+            double elapsed = std::chrono::duration<double>(now - t_start).count();
+            double progress = early_stopped ? 1.0 : (static_cast<double>(step) / static_cast<double>(total_steps));
+            double eta = (progress > 0.0 && !early_stopped) ? (elapsed / progress) * (1.0 - progress) : 0.0;
+            double ppl = std::exp(std::min(20.0, last_gen_loss > 0.0 ? last_gen_loss : last_epoch_loss));
+            double tok_per_sec = (elapsed > 1e-4) ? (static_cast<double>(total_tokens_trained) / elapsed) : 0.0;
+            int pct = static_cast<int>(std::llround(progress * 100.0));
+            std::cout << "  [" << std::setw(3) << pct << "%] Epoch " << std::setw(3) << ep << "/" << epochs
+                      << " | Train: " << std::fixed << std::setprecision(4) << last_epoch_loss
+                      << " | " << val_tag << ": " << last_gen_loss
+                      << " | PPL: " << std::setprecision(2) << ppl
+                      << " | " << std::setprecision(0) << tok_per_sec << " tok/s"
+                      << " | Elapsed: " << format_duration(elapsed)
+                      << " | ETA: ~" << format_duration(eta) << "\n";
+            std::cout.flush();
+            last_print = now;
+        }
+        if (early_stopped) break;
+    }
+
+    if (use_ssd_ckpt_spill && has_ssd_ckpt) {
+        if (best_gen_loss < last_gen_loss) {
+            load_lai(ssd_ckpt_path);
+            last_gen_loss = best_gen_loss;
+        }
+        std::filesystem::remove(ssd_ckpt_path, tec);
+    } else if (!use_ssd_ckpt_spill && !best_tok_emb.empty() && best_gen_loss <= last_gen_loss) {
+        tok_emb_ = std::move(best_tok_emb);
+        rms_final_ = std::move(best_rms_final);
+        layers_ = std::move(best_layers);
+        bump_weights_version();
+        last_gen_loss = best_gen_loss;
+    }
+
+    auto t_end = std::chrono::steady_clock::now();
+    metrics_.epochs_trained = actual_epochs;
+    metrics_.steps_trained = step;
+    metrics_.dataset_rows = dataset.size();
+    metrics_.total_params = params;
+    metrics_.fit_loss = last_epoch_loss;
+    metrics_.gen_loss = last_gen_loss > 0.0 ? last_gen_loss : last_epoch_loss;
+    metrics_.final_loss = metrics_.gen_loss;
+    metrics_.has_heldout_val = has_heldout_val;
+    metrics_.early_stopped = early_stopped;
+    metrics_.elapsed_sec = std::chrono::duration<double>(t_end - t_start).count();
+
+    if (!save_lai(effective_out_lai)) {
+        std::cerr << "[Lityx AI] Error: Failed to save trained model to '" << effective_out_lai << "'.\n";
+        return false;
+    }
+
+    uint64_t final_bytes = std::filesystem::file_size(effective_out_lai, fsec);
+    std::cout << "-----------------------------------------------------------------\n";
+    std::cout << " Training complete in " << format_duration(metrics_.elapsed_sec)
+              << (early_stopped ? " [Early-Stopped: Optimal Generalization]" : "")
+              << " | " << (has_heldout_val ? "GenLoss: " : "FitLoss: ") << std::fixed << std::setprecision(4) << metrics_.final_loss
+              << " (PPL: " << std::setprecision(2) << std::exp(std::min(20.0, metrics_.final_loss)) << ")\n";
+    std::cout << " Saved native neural model -> " << effective_out_lai
+              << " (" << format_bytes(final_bytes) << ", .lai v3, " << prec_label << ")\n";
+    std::cout << " Chat locally via: lx runai " << effective_out_lai << "\n";
+    std::cout << "=================================================================\n";
+    std::cout.flush();
+    return true;
+}
+
+// ============================================================================
+// Binary .lai Serialization v3 (Supports LAI1/LAI2/LAI3 & Transactional I/O)
+// ============================================================================
+bool LityxNeuralEngine::save_lai(const std::string& out_lai_path) const {
+    if (!weights_initialized_) return false;
+    if (!validate_hyperparams(cfg_)) return false;
+
+    std::error_code ec;
+    auto target_path = std::filesystem::path(out_lai_path);
+    auto parent = target_path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
+    std::string tmp_path = out_lai_path + ".tmp";
+
+    auto prec_name = [](ModelPrecision p) -> const char* {
+        if (p == ModelPrecision::F16) return "f16";
+        if (p == ModelPrecision::Q8_0) return "q8";
+        return "f32";
+    };
+
+    // Quantize 2D weight matrices in selected precision; keep 1D RMSNorm weights in F32 when Q8_0
+    auto dtype_1d = static_cast<uint8_t>(precision_ == ModelPrecision::F16 ? ModelPrecision::F16 : ModelPrecision::F32);
+    auto dtype_2d = static_cast<uint8_t>(precision_);
+    auto prec_from_u8 = [](uint8_t d) -> ModelPrecision {
+        if (d == 1) return ModelPrecision::F16;
+        if (d == 2) return ModelPrecision::Q8_0;
+        return ModelPrecision::F32;
+    };
+
+    {
+        BinWriter w(tmp_path);
+        if (!w.ok()) return false;
+
+        const uint32_t tensor_count = 2U + cfg_.n_layers * 9U;
+        uint32_t flags = static_cast<uint32_t>(precision_) & 3U;
+        if (metrics_.has_heldout_val) flags |= LAI3_FLAG_HAS_HELDOUT;
+        if (metrics_.early_stopped) flags |= LAI3_FLAG_EARLY_STOPPED;
+        if (!system_prompt_.empty()) flags |= LAI3_FLAG_HAS_SYSTEM;
+        flags |= LAI3_FLAG_ALIGNED_64;
+
+        std::ostringstream mj;
+        mj << "{"
+           << "\"format\":\"LAI3\","
+           << "\"name\":\"" << json_escape(name_) << "\","
+           << "\"preset\":\"" << json_escape(preset_) << "\","
+           << "\"precision\":\"" << prec_name(precision_) << "\","
+           << "\"system_prompt\":\"" << json_escape(system_prompt_) << "\","
+           << "\"created_unix_sec\":" << created_unix_sec_ << ","
+           << "\"has_heldout_val\":" << (metrics_.has_heldout_val ? "true" : "false") << ","
+           << "\"early_stopped\":" << (metrics_.early_stopped ? "true" : "false") << ","
+           << std::fixed << std::setprecision(6)
+           << "\"fit_loss\":" << metrics_.fit_loss << ","
+           << "\"gen_loss\":" << metrics_.gen_loss << ","
+           << "\"final_loss\":" << metrics_.final_loss << ","
+           << "\"epochs_trained\":" << metrics_.epochs_trained << ","
+           << "\"steps_trained\":" << metrics_.steps_trained << ","
+           << "\"dataset_rows\":" << metrics_.dataset_rows << ","
+           << "\"total_params\":" << metrics_.total_params << ","
+           << "\"arch\":{"
+           << "\"vocab_size\":" << cfg_.vocab_size << ","
+           << "\"d_model\":" << cfg_.d_model << ","
+           << "\"n_layers\":" << cfg_.n_layers << ","
+           << "\"n_heads\":" << cfg_.n_heads << ","
+           << "\"d_ff\":" << cfg_.d_ff << ","
+           << "\"max_seq_len\":" << cfg_.max_seq_len
+           << "},"
+           << "\"decode\":{"
+           << "\"temperature\":" << default_decode_.temperature << ","
+           << "\"top_k\":" << default_decode_.top_k << ","
+           << "\"top_p\":" << default_decode_.top_p << ","
+           << "\"repeat_penalty\":" << default_decode_.repeat_penalty << ","
+           << "\"min_p\":" << default_decode_.min_p
+           << "}"
+           << "}";
+        const std::string meta_json = mj.str();
+
+        Lai3FileHeader hdr;
+        hdr.flags = flags;
+        hdr.tensor_count = tensor_count;
+        hdr.alignment = LAI3_ALIGNMENT;
+        hdr.meta_json_len = static_cast<uint64_t>(meta_json.size());
+        hdr.toc_count = tensor_count;
+        hdr.feature_bits = 1ULL;
+        w.write_pod(hdr);
+
+        // TransformerConfig (fixed 32 bytes)
+        w.write_pod(cfg_.vocab_size);
+        w.write_pod(cfg_.d_model);
+        w.write_pod(cfg_.n_layers);
+        w.write_pod(cfg_.n_heads);
+        w.write_pod(cfg_.d_ff);
+        w.write_pod(cfg_.max_seq_len);
+        w.write_pod(cfg_.rope_theta);
+        w.write_pod(cfg_.norm_eps);
+
+        // Metrics + DecodeConfig + Creation Time + Knowledge Packs
+        w.write_pod(metrics_.epochs_trained);
+        w.write_pod(metrics_.steps_trained);
+        w.write_pod(metrics_.dataset_rows);
+        w.write_pod(metrics_.total_params);
+        w.write_pod(metrics_.final_loss);
+        w.write_pod(metrics_.fit_loss);
+        w.write_pod(metrics_.gen_loss);
+        w.write_pod(metrics_.elapsed_sec);
+
+        w.write_pod(default_decode_.temperature);
+        w.write_pod(default_decode_.top_k);
+        w.write_pod(default_decode_.top_p);
+        w.write_pod(default_decode_.repeat_penalty);
+        w.write_pod(default_decode_.min_p);
+        w.write_pod(created_unix_sec_);
+
+        const uint32_t pack_cnt = static_cast<uint32_t>(std::min<size_t>(256, enabled_packs_.size()));
+        w.write_pod(pack_cnt);
+        for (uint32_t i = 0; i < pack_cnt; ++i) {
+            w.write_str(enabled_packs_[i].name);
+            uint8_t deep_flag = enabled_packs_[i].deep ? 1U : 0U;
+            w.write_pod(deep_flag);
+        }
+
+        // Identity strings + JSON metadata
+        w.write_str(name_);
+        w.write_str(preset_);
+        w.write_str(system_prompt_);
+        w.write_raw(meta_json.data(), meta_json.size());
+
+        // Pre-checksum protecting header/config/metadata before tokenizer allocation
+        const uint64_t hdr_fnv1a = w.current_hash();
+        w.write_pod(hdr_fnv1a);
+
+        // Tokenizer vocabulary & merges + tokenizer checksum
+        const auto& vbytes = tokenizer_.vocab_bytes();
+        const auto& merges = tokenizer_.merges();
+        uint32_t vsz = static_cast<uint32_t>(vbytes.size());
+        uint32_t msz = static_cast<uint32_t>(merges.size());
+        w.write_pod(vsz);
+        w.write_pod(msz);
+        for (const auto& tok : vbytes) {
+            uint16_t tlen = static_cast<uint16_t>(tok.size());
+            w.write_pod(tlen);
+            w.write_raw(tok.data(), tlen);
+        }
+        for (const auto& mp : merges) {
+            w.write_pod(mp.left);
+            w.write_pod(mp.right);
+            w.write_pod(mp.merged_id);
+        }
+        const uint64_t tok_fnv1a = w.current_hash();
+        w.write_pod(tok_fnv1a);
+
+        // Aligned Weight Tensors + Per-Tensor TOC metadata
+        std::vector<Lai3TocRecord> toc;
+        toc.reserve(tensor_count);
+        auto emit_tensor = [&](const std::string& tname, const std::vector<float>& vec,
+                               uint8_t ndim, uint8_t dtype, uint64_t s0, uint64_t s1) {
+            w.write_align_pad(LAI3_ALIGNMENT);
+            uint64_t off = w.bytes_written();
+            uint64_t bsize = 0;
+            uint64_t thash = w.write_tensor_aligned(vec, prec_from_u8(dtype), bsize);
+            Lai3TocRecord rec;
+            rec.name = tname;
+            rec.ndim = ndim;
+            rec.dtype = dtype;
+            rec.shape0 = s0;
+            rec.shape1 = s1;
+            rec.elem_count = static_cast<uint64_t>(vec.size());
+            rec.byte_offset = off;
+            rec.byte_size = bsize;
+            rec.tensor_fnv1a64 = thash;
+            toc.push_back(std::move(rec));
+        };
+
+        emit_tensor("tok_emb", tok_emb_, 2, dtype_2d, cfg_.vocab_size, cfg_.d_model);
+        emit_tensor("rms_final", rms_final_, 1, dtype_1d, cfg_.d_model, 1);
+        for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
+            const auto& lw = layers_[l];
+            std::string lp = "layers." + std::to_string(l) + ".";
+            emit_tensor(lp + "rms_att", lw.rms_att, 1, dtype_1d, cfg_.d_model, 1);
+            emit_tensor(lp + "wq", lw.wq, 2, dtype_2d, cfg_.d_model, cfg_.d_model);
+            emit_tensor(lp + "wk", lw.wk, 2, dtype_2d, cfg_.d_model, cfg_.d_model);
+            emit_tensor(lp + "wv", lw.wv, 2, dtype_2d, cfg_.d_model, cfg_.d_model);
+            emit_tensor(lp + "wo", lw.wo, 2, dtype_2d, cfg_.d_model, cfg_.d_model);
+            emit_tensor(lp + "rms_ffn", lw.rms_ffn, 1, dtype_1d, cfg_.d_model, 1);
+            emit_tensor(lp + "w_gate", lw.w_gate, 2, dtype_2d, cfg_.d_ff, cfg_.d_model);
+            emit_tensor(lp + "w_up", lw.w_up, 2, dtype_2d, cfg_.d_ff, cfg_.d_model);
+            emit_tensor(lp + "w_down", lw.w_down, 2, dtype_2d, cfg_.d_model, cfg_.d_ff);
+        }
+
+        // Tensor TOC Table + Dual Checksum Footer
+        const uint64_t toc_offset = w.bytes_written();
+        const uint64_t toc_cnt = static_cast<uint64_t>(toc.size());
+        w.write_pod(toc_cnt);
+        for (const auto& rec : toc) {
+            w.write_str(rec.name);
+            w.write_pod(rec.ndim);
+            w.write_pod(rec.dtype);
+            uint16_t pad16 = 0;
+            w.write_pod(pad16);
+            w.write_pod(rec.shape0);
+            w.write_pod(rec.shape1);
+            w.write_pod(rec.elem_count);
+            w.write_pod(rec.byte_offset);
+            w.write_pod(rec.byte_size);
+            w.write_pod(rec.tensor_fnv1a64);
+        }
+
+        w.write_lai3_footer(toc_offset);
+        if (!w.ok()) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+    }
+
+    std::filesystem::rename(tmp_path, target_path, ec);
+    if (ec) {
+        std::filesystem::remove(target_path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp_path, target_path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool LityxNeuralEngine::load_lai(const std::string& lai_path, std::string* err_out) {
+    auto fail = [&](const std::string& msg) {
+        if (err_out) *err_out = msg;
+        return false;
+    };
+
+    BinReader r(lai_path);
+    if (!r.ok()) return fail("Cannot open file");
+
+    char magic[4] = {};
+    if (!r.read_raw(magic, 4)) return fail("Failed to read .lai header");
+
+    const bool is_v1 = (std::memcmp(magic, "LAI1", 4) == 0);
+    const bool is_v2 = (std::memcmp(magic, "LAI2", 4) == 0);
+    const bool is_v3 = (std::memcmp(magic, "LAI3", 4) == 0);
+    if (!is_v1 && !is_v2 && !is_v3) {
+        return fail("Invalid .lai magic header (expected LAI1, LAI2, or LAI3)");
+    }
+
+    // Read transactionally into local temporaries; commit to *this ONLY at the very end
+    std::string local_name;
+    std::string local_preset;
+    std::string local_sys;
+    ModelPrecision local_prec = ModelPrecision::F32;
+    DecodeConfig local_dec;
+    uint32_t local_fmt = 3;
+    uint64_t local_created = 0;
+    std::vector<KnowledgePackSpec> local_packs;
+    TransformerConfig local_cfg{};
+    TrainMetrics local_metrics{};
+    BpeTokenizer local_tok;
+    std::vector<float> local_tok_emb;
+    std::vector<float> local_rms_final;
+    std::vector<LayerWeights> local_layers;
+
+    auto allocate_local = [&]() -> bool {
+        const size_t V = local_cfg.vocab_size;
+        const size_t D = local_cfg.d_model;
+        const size_t F = local_cfg.d_ff;
+        const size_t L = local_cfg.n_layers;
+        local_tok_emb.assign(V * D, 0.0f);
+        local_rms_final.assign(D, 1.0f);
+        local_layers.resize(L);
+        for (auto& lw : local_layers) {
+            lw.rms_att.assign(D, 1.0f);
+            lw.wq.assign(D * D, 0.0f);
+            lw.wk.assign(D * D, 0.0f);
+            lw.wv.assign(D * D, 0.0f);
+            lw.wo.assign(D * D, 0.0f);
+            lw.rms_ffn.assign(D, 1.0f);
+            lw.w_gate.assign(F * D, 0.0f);
+            lw.w_up.assign(F * D, 0.0f);
+            lw.w_down.assign(D * F, 0.0f);
+        }
+        return true;
+    };
+
+    if (is_v1 || is_v2) {
+        uint32_t version = 0;
+        uint32_t flags = 0;
+        if (!r.read_pod(version)) return fail("Failed to read format version");
+        if ((is_v1 && version != 1) || (is_v2 && version != 2)) {
+            return fail("Unsupported .lai version");
+        }
+        local_fmt = version;
+        if (!r.read_pod(flags)) return fail("Failed to read flags");
+        local_prec = (flags & 1U) ? ModelPrecision::F16 : ModelPrecision::F32;
+
+        if (!r.read_str(local_name, 16384) || !r.read_str(local_preset, 4096)) {
+            return fail("Failed to read model name/preset");
+        }
+        if (is_v2) {
+            if (!r.read_str(local_sys, 1U << 18) || !r.read_pod(local_created) ||
+                !r.read_pod(local_dec.temperature) || !r.read_pod(local_dec.top_k) ||
+                !r.read_pod(local_dec.top_p) || !r.read_pod(local_dec.repeat_penalty)) {
+                return fail("Failed to read LAI2 metadata");
+            }
+        }
+
+        if (!r.read_pod(local_cfg.vocab_size) || !r.read_pod(local_cfg.d_model) ||
+            !r.read_pod(local_cfg.n_layers) || !r.read_pod(local_cfg.n_heads) ||
+            !r.read_pod(local_cfg.d_ff) || !r.read_pod(local_cfg.max_seq_len) ||
+            !r.read_pod(local_cfg.rope_theta) || !r.read_pod(local_cfg.norm_eps)) {
+            return fail("Failed to read Transformer config");
+        }
+
+        std::string verr;
+        if (!validate_hyperparams(local_cfg, &verr)) {
+            return fail(verr);
+        }
+
+        if (!r.read_pod(local_metrics.epochs_trained) || !r.read_pod(local_metrics.steps_trained) ||
+            !r.read_pod(local_metrics.dataset_rows) || !r.read_pod(local_metrics.total_params) ||
+            !r.read_pod(local_metrics.final_loss) || !r.read_pod(local_metrics.elapsed_sec)) {
+            return fail("Failed to read training metrics");
+        }
+        local_metrics.fit_loss = local_metrics.final_loss;
+        local_metrics.gen_loss = local_metrics.final_loss;
+        local_metrics.has_heldout_val = false;
+
+        uint32_t vsz = 0, msz = 0;
+        if (!r.read_pod(vsz) || !r.read_pod(msz) || vsz != local_cfg.vocab_size || msz > vsz) {
+            return fail("Corrupt tokenizer table size");
+        }
+        if (r.bytes_read() + static_cast<uint64_t>(vsz) * 2ULL > r.file_size()) {
+            return fail("Truncated .lai tokenizer section");
+        }
+        std::vector<std::string> vbytes(vsz);
+        for (uint32_t i = 0; i < vsz; ++i) {
+            uint16_t tlen = 0;
+            if (!r.read_pod(tlen)) return fail("Corrupt tokenizer entry length");
+            vbytes[i].resize(tlen);
+            if (!r.read_raw(vbytes[i].data(), tlen)) return fail("Corrupt tokenizer entry bytes");
+        }
+        std::vector<BpeTokenizer::MergePair> merges(msz);
+        for (uint32_t i = 0; i < msz; ++i) {
+            if (!r.read_pod(merges[i].left) || !r.read_pod(merges[i].right) || !r.read_pod(merges[i].merged_id)) {
+                return fail("Corrupt BPE merge entry");
+            }
+        }
+        if (!local_tok.load_raw(std::move(vbytes), std::move(merges))) {
+            return fail("Invalid BPE merge graph or special tokens in .lai");
+        }
+
+        const uint64_t total_params = compute_param_count_for(local_cfg);
+        const uint64_t elem_bytes = (local_prec == ModelPrecision::F16) ? 2ULL : 4ULL;
+        if (r.bytes_read() + total_params * elem_bytes + 8ULL > r.file_size()) {
+            return fail("Truncated .lai tensor payload");
+        }
+
+        allocate_local();
+        if (!r.read_tensor_legacy(local_tok_emb, static_cast<size_t>(local_cfg.vocab_size) * local_cfg.d_model)) {
+            return fail("Corrupt embedding tensor");
+        }
+        if (!r.read_tensor_legacy(local_rms_final, local_cfg.d_model)) {
+            return fail("Corrupt final norm tensor");
+        }
+        for (auto& lw : local_layers) {
+            if (!r.read_tensor_legacy(lw.rms_att, local_cfg.d_model) ||
+                !r.read_tensor_legacy(lw.wq, static_cast<size_t>(local_cfg.d_model) * local_cfg.d_model) ||
+                !r.read_tensor_legacy(lw.wk, static_cast<size_t>(local_cfg.d_model) * local_cfg.d_model) ||
+                !r.read_tensor_legacy(lw.wv, static_cast<size_t>(local_cfg.d_model) * local_cfg.d_model) ||
+                !r.read_tensor_legacy(lw.wo, static_cast<size_t>(local_cfg.d_model) * local_cfg.d_model) ||
+                !r.read_tensor_legacy(lw.rms_ffn, local_cfg.d_model) ||
+                !r.read_tensor_legacy(lw.w_gate, static_cast<size_t>(local_cfg.d_ff) * local_cfg.d_model) ||
+                !r.read_tensor_legacy(lw.w_up, static_cast<size_t>(local_cfg.d_ff) * local_cfg.d_model) ||
+                !r.read_tensor_legacy(lw.w_down, static_cast<size_t>(local_cfg.d_model) * local_cfg.d_ff)) {
+                return fail("Corrupt layer weight tensor");
+            }
+        }
+        if (!r.verify_legacy_footer_checksum()) {
+            return fail("FNV-1a integrity checksum mismatch (file corrupted)");
+        }
+    } else {
+        // LAI3 container reader
+        Lai3FileHeader hdr{};
+        std::memcpy(hdr.magic, magic, 4);
+        if (!r.read_raw(reinterpret_cast<uint8_t*>(&hdr) + 4, sizeof(Lai3FileHeader) - 4)) {
+            return fail("Failed to read LAI3 header");
+        }
+        if (hdr.version != 3 || hdr.header_size != sizeof(Lai3FileHeader) ||
+            hdr.endian_magic != LAI3_ENDIAN_MAGIC || hdr.alignment != LAI3_ALIGNMENT) {
+            return fail("Incompatible or corrupt LAI3 header");
+        }
+        if (hdr.meta_json_len > (16ULL << 20)) {
+            return fail("Corrupt LAI3 metadata size");
+        }
+        local_fmt = 3;
+        const uint32_t prec_bits = hdr.flags & 3U;
+        if (prec_bits > 2U) return fail("Unsupported LAI3 precision encoding");
+        local_prec = (prec_bits == 1U) ? ModelPrecision::F16 :
+                     ((prec_bits == 2U) ? ModelPrecision::Q8_0 : ModelPrecision::F32);
+        local_metrics.has_heldout_val = (hdr.flags & LAI3_FLAG_HAS_HELDOUT) != 0;
+        local_metrics.early_stopped = (hdr.flags & LAI3_FLAG_EARLY_STOPPED) != 0;
+
+        if (!r.read_pod(local_cfg.vocab_size) || !r.read_pod(local_cfg.d_model) ||
+            !r.read_pod(local_cfg.n_layers) || !r.read_pod(local_cfg.n_heads) ||
+            !r.read_pod(local_cfg.d_ff) || !r.read_pod(local_cfg.max_seq_len) ||
+            !r.read_pod(local_cfg.rope_theta) || !r.read_pod(local_cfg.norm_eps)) {
+            return fail("Failed to read LAI3 Transformer config");
+        }
+
+        std::string verr;
+        if (!validate_hyperparams(local_cfg, &verr)) {
+            return fail(verr);
+        }
+        const uint64_t expected_tensors = 2ULL + static_cast<uint64_t>(local_cfg.n_layers) * 9ULL;
+        if (hdr.tensor_count != expected_tensors || hdr.toc_count != expected_tensors) {
+            return fail("Corrupt LAI3 tensor count");
+        }
+
+        if (!r.read_pod(local_metrics.epochs_trained) || !r.read_pod(local_metrics.steps_trained) ||
+            !r.read_pod(local_metrics.dataset_rows) || !r.read_pod(local_metrics.total_params) ||
+            !r.read_pod(local_metrics.final_loss) || !r.read_pod(local_metrics.fit_loss) ||
+            !r.read_pod(local_metrics.gen_loss) || !r.read_pod(local_metrics.elapsed_sec)) {
+            return fail("Failed to read LAI3 training metrics");
+        }
+
+        if (!r.read_pod(local_dec.temperature) || !r.read_pod(local_dec.top_k) ||
+            !r.read_pod(local_dec.top_p) || !r.read_pod(local_dec.repeat_penalty) ||
+            !r.read_pod(local_dec.min_p) || !r.read_pod(local_created)) {
+            return fail("Failed to read LAI3 decode parameters");
+        }
+
+        uint32_t pack_cnt = 0;
+        if (!r.read_pod(pack_cnt) || pack_cnt > 256U) {
+            return fail("Corrupt LAI3 knowledge pack count");
+        }
+        local_packs.reserve(pack_cnt);
+        for (uint32_t i = 0; i < pack_cnt; ++i) {
+            std::string pname;
+            uint8_t dflag = 0;
+            if (!r.read_str(pname, 1024) || !r.read_pod(dflag)) {
+                return fail("Corrupt LAI3 knowledge pack entry");
+            }
+            local_packs.push_back({std::move(pname), dflag != 0});
+        }
+
+        if (!r.read_str(local_name, 16384) || !r.read_str(local_preset, 4096) ||
+            !r.read_str(local_sys, 1U << 20)) {
+            return fail("Corrupt LAI3 model identity strings");
+        }
+
+        if (r.bytes_read() + hdr.meta_json_len + 16ULL > r.file_size()) {
+            return fail("Truncated LAI3 metadata block");
+        }
+        std::string meta_json(static_cast<size_t>(hdr.meta_json_len), '\0');
+        if (hdr.meta_json_len > 0 && !r.read_raw(meta_json.data(), static_cast<size_t>(hdr.meta_json_len))) {
+            return fail("Failed to read LAI3 JSON metadata");
+        }
+
+        // Verify pre-checksum BEFORE allocating tokenizer or weight buffers
+        const uint64_t expected_hdr_hash = r.current_hash();
+        uint64_t stored_hdr_hash = 0;
+        if (!r.read_pod(stored_hdr_hash) || stored_hdr_hash != expected_hdr_hash) {
+            return fail("LAI3 header pre-checksum mismatch (corrupt header or metadata)");
+        }
+
+        uint32_t vsz = 0, msz = 0;
+        if (!r.read_pod(vsz) || !r.read_pod(msz) || vsz != local_cfg.vocab_size || msz > vsz) {
+            return fail("Corrupt LAI3 tokenizer table size");
+        }
+        if (r.bytes_read() + static_cast<uint64_t>(vsz) * 2ULL > r.file_size()) {
+            return fail("Truncated LAI3 tokenizer section");
+        }
+        std::vector<std::string> vbytes(vsz);
+        for (uint32_t i = 0; i < vsz; ++i) {
+            uint16_t tlen = 0;
+            if (!r.read_pod(tlen)) return fail("Corrupt LAI3 tokenizer entry length");
+            vbytes[i].resize(tlen);
+            if (!r.read_raw(vbytes[i].data(), tlen)) return fail("Corrupt LAI3 tokenizer bytes");
+        }
+        std::vector<BpeTokenizer::MergePair> merges(msz);
+        for (uint32_t i = 0; i < msz; ++i) {
+            if (!r.read_pod(merges[i].left) || !r.read_pod(merges[i].right) || !r.read_pod(merges[i].merged_id)) {
+                return fail("Corrupt LAI3 BPE merge entry");
+            }
+        }
+        const uint64_t expected_tok_hash = r.current_hash();
+        uint64_t stored_tok_hash = 0;
+        if (!r.read_pod(stored_tok_hash) || stored_tok_hash != expected_tok_hash) {
+            return fail("LAI3 tokenizer checksum mismatch");
+        }
+        if (!local_tok.load_raw(std::move(vbytes), std::move(merges))) {
+            return fail("Invalid BPE merge graph in LAI3");
+        }
+
+        const uint8_t dtype_1d = static_cast<uint8_t>(local_prec == ModelPrecision::F16 ? 1 : 0);
+        const uint8_t dtype_2d = static_cast<uint8_t>(local_prec);
+
+        allocate_local();
+        struct VerifiedTensorMeta {
+            std::string name;
+            uint8_t ndim;
+            uint8_t dtype;
+            uint64_t elem_count;
+            uint64_t byte_offset;
+            uint64_t byte_size;
+            uint64_t tensor_fnv1a64;
+        };
+        std::vector<VerifiedTensorMeta> read_meta;
+        read_meta.reserve(static_cast<size_t>(expected_tensors));
+
+        auto read_checked = [&](const std::string& tname, std::vector<float>& dst,
+                                size_t cnt, uint8_t ndim, uint8_t dtype) -> bool {
+            uint64_t off = 0, bsize = 0, thash = 0;
+            if (!r.read_tensor_lai3(dst, cnt, dtype, off, bsize, thash)) return false;
+            read_meta.push_back({tname, ndim, dtype, static_cast<uint64_t>(cnt), off, bsize, thash});
+            return true;
+        };
+
+        if (!read_checked("tok_emb", local_tok_emb, static_cast<size_t>(local_cfg.vocab_size) * local_cfg.d_model, 2, dtype_2d) ||
+            !read_checked("rms_final", local_rms_final, local_cfg.d_model, 1, dtype_1d)) {
+            return fail("Corrupt LAI3 embedding or final norm tensor");
+        }
+        for (uint32_t l = 0; l < local_cfg.n_layers; ++l) {
+            auto& lw = local_layers[l];
+            std::string lp = "layers." + std::to_string(l) + ".";
+            if (!read_checked(lp + "rms_att", lw.rms_att, local_cfg.d_model, 1, dtype_1d) ||
+                !read_checked(lp + "wq", lw.wq, static_cast<size_t>(local_cfg.d_model) * local_cfg.d_model, 2, dtype_2d) ||
+                !read_checked(lp + "wk", lw.wk, static_cast<size_t>(local_cfg.d_model) * local_cfg.d_model, 2, dtype_2d) ||
+                !read_checked(lp + "wv", lw.wv, static_cast<size_t>(local_cfg.d_model) * local_cfg.d_model, 2, dtype_2d) ||
+                !read_checked(lp + "wo", lw.wo, static_cast<size_t>(local_cfg.d_model) * local_cfg.d_model, 2, dtype_2d) ||
+                !read_checked(lp + "rms_ffn", lw.rms_ffn, local_cfg.d_model, 1, dtype_1d) ||
+                !read_checked(lp + "w_gate", lw.w_gate, static_cast<size_t>(local_cfg.d_ff) * local_cfg.d_model, 2, dtype_2d) ||
+                !read_checked(lp + "w_up", lw.w_up, static_cast<size_t>(local_cfg.d_ff) * local_cfg.d_model, 2, dtype_2d) ||
+                !read_checked(lp + "w_down", lw.w_down, static_cast<size_t>(local_cfg.d_model) * local_cfg.d_ff, 2, dtype_2d)) {
+                return fail("Corrupt LAI3 layer weight tensor");
+            }
+        }
+
+        // Verify Tensor TOC matches streamed tensor metadata
+        const uint64_t actual_toc_offset = r.bytes_read();
+        uint64_t stored_toc_cnt = 0;
+        if (!r.read_pod(stored_toc_cnt) || stored_toc_cnt != read_meta.size()) {
+            return fail("Corrupt LAI3 tensor TOC count");
+        }
+        for (size_t ti = 0; ti < read_meta.size(); ++ti) {
+            std::string tname;
+            uint8_t ndim = 0, dtype = 0;
+            uint16_t pad16 = 0;
+            uint64_t s0 = 0, s1 = 0, ec = 0, off = 0, bs = 0, th = 0;
+            if (!r.read_str(tname, 256) || !r.read_pod(ndim) || !r.read_pod(dtype) || !r.read_pod(pad16) ||
+                !r.read_pod(s0) || !r.read_pod(s1) || !r.read_pod(ec) ||
+                !r.read_pod(off) || !r.read_pod(bs) || !r.read_pod(th)) {
+                return fail("Failed to read LAI3 TOC record");
+            }
+            const auto& exp = read_meta[ti];
+            if (tname != exp.name || ndim != exp.ndim || dtype != exp.dtype ||
+                ec != exp.elem_count || off != exp.byte_offset ||
+                bs != exp.byte_size || th != exp.tensor_fnv1a64) {
+                return fail("LAI3 tensor TOC verification mismatch at '" + exp.name + "'");
+            }
+        }
+
+        if (!r.verify_lai3_footer(actual_toc_offset)) {
+            return fail("LAI3 dual checksum footer mismatch (file corrupted)");
+        }
+    }
+
+    // All validation & checksums passed — commit transactionally to *this
+    name_ = std::move(local_name);
+    preset_ = std::move(local_preset);
+    system_prompt_ = std::move(local_sys);
+    precision_ = local_prec;
+    default_decode_ = local_dec;
+    format_version_ = local_fmt;
+    created_unix_sec_ = local_created;
+    enabled_packs_ = std::move(local_packs);
+    cfg_ = local_cfg;
+    metrics_ = local_metrics;
+    tokenizer_ = std::move(local_tok);
+    tok_emb_ = std::move(local_tok_emb);
+    rms_final_ = std::move(local_rms_final);
+    layers_ = std::move(local_layers);
+    build_rope_tables();
+    weights_initialized_ = true;
+    bump_weights_version();
+    return true;
+}
+
+// ============================================================================
+// Autoregressive KV-Cache Inference (Runtime SIMD + Prefix Cache + UTF-8 DFA)
+// ============================================================================
+static void clamp_prompt_keep_tail(std::vector<uint32_t>& ids, size_t max_len) {
+    if (max_len == 0 || ids.size() <= max_len) return;
+    if (max_len == 1) {
+        ids = {ids.back()};
+        return;
+    }
+    std::vector<uint32_t> out;
+    out.reserve(max_len);
+    out.push_back(BpeTokenizer::TOK_BOS);
+    out.insert(out.end(), ids.end() - static_cast<std::ptrdiff_t>(max_len - 1), ids.end());
+    ids.swap(out);
+}
+
+static void stream_text_utf8_pieces(const std::string& text, const std::function<void(const std::string&)>& on_piece) {
+    if (!on_piece || text.empty()) return;
+    size_t i = 0;
+    const size_t n = text.size();
+    while (i < n) {
+        size_t start = i;
+        while (i < n) {
+            size_t clen = utf8_cp_len_at(text, i);
+            size_t step = clen > 0 ? clen : 1;
+            char ch = text[i];
+            i += step;
+            if ((ch == ' ' || ch == '\n') && (i - start) >= 4) break;
+            if ((i - start) >= 12) break;
+        }
+        on_piece(text.substr(start, i - start));
+    }
+}
+
+void LityxNeuralEngine::init_kv_cache(KVCache& cache) const {
+    cache.max_len = cfg_.max_seq_len;
+    cache.d_model = cfg_.d_model;
+    cache.cur_len = 0;
+    cache.k.assign(cfg_.n_layers, std::vector<float>(static_cast<size_t>(cfg_.max_seq_len) * cfg_.d_model, 0.0f));
+    cache.v.assign(cfg_.n_layers, std::vector<float>(static_cast<size_t>(cfg_.max_seq_len) * cfg_.d_model, 0.0f));
+    cache.x.resize(cfg_.d_model);
+    cache.xb.resize(cfg_.d_model);
+    cache.q.resize(cfg_.d_model);
+    cache.k_buf.resize(cfg_.d_model);
+    cache.v_buf.resize(cfg_.d_model);
+    cache.ctx.resize(cfg_.d_model);
+    cache.attn_out.resize(cfg_.d_model);
+    cache.gate.resize(cfg_.d_ff);
+    cache.up.resize(cfg_.d_ff);
+    cache.ffn_in.resize(cfg_.d_ff);
+    cache.ffn_out.resize(cfg_.d_model);
+    cache.scores.resize(cfg_.max_seq_len);
+}
+
+void LityxNeuralEngine::clone_kv_prefix(const KVCache& src, uint32_t prefix_len, KVCache& dst) const {
+    if (dst.max_len != src.max_len || dst.d_model != src.d_model || dst.k.size() != src.k.size()) {
+        init_kv_cache(dst);
+    }
+    const uint32_t copy_len = std::min(prefix_len, src.max_len);
+    const size_t copy_elems = static_cast<size_t>(copy_len) * src.d_model;
+    for (size_t l = 0; l < src.k.size(); ++l) {
+        if (copy_elems > 0) {
+            std::memcpy(dst.k[l].data(), src.k[l].data(), copy_elems * sizeof(float));
+            std::memcpy(dst.v[l].data(), src.v[l].data(), copy_elems * sizeof(float));
+        }
+    }
+    dst.cur_len = copy_len;
+}
+
+void LityxNeuralEngine::forward_step_kv(uint32_t token_id, uint32_t pos, KVCache& cache, std::vector<float>& logits_out) {
+    const size_t D = cfg_.d_model;
+    const size_t H = cfg_.n_heads;
+    const size_t HD = D / H;
+    const size_t HALF = HD / 2;
+    const size_t F = cfg_.d_ff;
+    const size_t V = cfg_.vocab_size;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+    if (pos >= cache.max_len) return;
+    uint32_t tid = token_id < V ? token_id : 0;
+
+    auto& x = cache.x;
+    auto& xb = cache.xb;
+    auto& q = cache.q;
+    auto& k = cache.k_buf;
+    auto& v = cache.v_buf;
+    auto& ctx = cache.ctx;
+    auto& attn_out = cache.attn_out;
+    auto& gate = cache.gate;
+    auto& up = cache.up;
+    auto& ffn_in = cache.ffn_in;
+    auto& ffn_out = cache.ffn_out;
+    auto& scores = cache.scores;
+
+    std::memcpy(x.data(), tok_emb_.data() + static_cast<size_t>(tid) * D, D * sizeof(float));
+
+    const float* cs = rope_cos_.data() + static_cast<size_t>(pos) * HALF;
+    const float* sn = rope_sin_.data() + static_cast<size_t>(pos) * HALF;
+
+    for (size_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lw = layers_[l];
+        float inv1 = 1.0f;
+        rmsnorm_fwd_row(x.data(), lw.rms_att.data(), xb.data(), D, cfg_.norm_eps, inv1);
+
+        matmul_nt(xb.data(), lw.wq.data(), q.data(), 1, D, D, false, false, false);
+        matmul_nt(xb.data(), lw.wk.data(), k.data(), 1, D, D, false, false, false);
+        matmul_nt(xb.data(), lw.wv.data(), v.data(), 1, D, D, false, false, false);
+
+        for (size_t h = 0; h < H; ++h) {
+            float* qh = q.data() + h * HD;
+            float* kh = k.data() + h * HD;
+            for (size_t i = 0; i < HALF; ++i) {
+                float c = cs[i], s = sn[i];
+                float q0 = qh[2 * i], q1 = qh[2 * i + 1];
+                qh[2 * i] = q0 * c - q1 * s;
+                qh[2 * i + 1] = q0 * s + q1 * c;
+                float k0 = kh[2 * i], k1 = kh[2 * i + 1];
+                kh[2 * i] = k0 * c - k1 * s;
+                kh[2 * i + 1] = k0 * s + k1 * c;
+            }
+        }
+
+        std::memcpy(cache.k[l].data() + static_cast<size_t>(pos) * D, k.data(), D * sizeof(float));
+        std::memcpy(cache.v[l].data() + static_cast<size_t>(pos) * D, v.data(), D * sizeof(float));
+
+        std::memset(ctx.data(), 0, D * sizeof(float));
+        for (size_t h = 0; h < H; ++h) {
+            const float* qh = q.data() + h * HD;
+            const float* kh_base = cache.k[l].data() + h * HD;
+            const float* vh_base = cache.v[l].data() + h * HD;
+            float max_s = -1e30f;
+            for (uint32_t s = 0; s <= pos; ++s) {
+                float sc = vec_dot_ps(qh, kh_base + static_cast<size_t>(s) * D, HD) * attn_scale;
+                scores[s] = sc;
+                if (sc > max_s) max_s = sc;
+            }
+            float sum_e = 0.0f;
+            for (uint32_t s = 0; s <= pos; ++s) {
+                float e = std::exp(scores[s] - max_s);
+                scores[s] = e;
+                sum_e += e;
+            }
+            float inv_s = 1.0f / (sum_e + 1e-12f);
+            float* out_h = ctx.data() + h * HD;
+            for (uint32_t s = 0; s <= pos; ++s) {
+                float p = scores[s] * inv_s;
+                vec_fmadd_scalar_ps(out_h, vh_base + static_cast<size_t>(s) * D, p, HD);
+            }
+        }
+
+        matmul_nt(ctx.data(), lw.wo.data(), attn_out.data(), 1, D, D, false, false, false);
+        vec_fmadd_scalar_ps(x.data(), attn_out.data(), 1.0f, D);
+
+        float inv2 = 1.0f;
+        rmsnorm_fwd_row(x.data(), lw.rms_ffn.data(), xb.data(), D, cfg_.norm_eps, inv2);
+
+        matmul_nt(xb.data(), lw.w_gate.data(), gate.data(), 1, F, D, false, false, false);
+        matmul_nt(xb.data(), lw.w_up.data(), up.data(), 1, F, D, false, false, false);
+        for (size_t i = 0; i < F; ++i) {
+            float g = gate[i];
+            float sig = 1.0f / (1.0f + std::exp(-std::max(-30.0f, std::min(30.0f, g))));
+            ffn_in[i] = (g * sig) * up[i];
+        }
+        matmul_nt(ffn_in.data(), lw.w_down.data(), ffn_out.data(), 1, D, F, false, false, false);
+        vec_fmadd_scalar_ps(x.data(), ffn_out.data(), 1.0f, D);
+    }
+
+    float invf = 1.0f;
+    rmsnorm_fwd_row(x.data(), rms_final_.data(), xb.data(), D, cfg_.norm_eps, invf);
+
+    logits_out.resize(V);
+    matmul_nt(xb.data(), tok_emb_.data(), logits_out.data(), 1, V, D, false, false, false);
+    cache.cur_len = pos + 1;
+}
+
+uint32_t LityxNeuralEngine::sample_next_token_utf8(
+    std::vector<float>& logits,
+    const std::vector<uint32_t>& generated,
+    int utf8_state,
+    float temperature,
+    uint32_t top_k,
+    float top_p,
+    float min_p,
+    float repeat_penalty,
+    uint64_t& rng_state,
+    double* out_token_logp
+) const {
+    const size_t V = logits.size();
+    if (V == 0) return BpeTokenizer::TOK_EOS;
+
+    // 1. Suppress control tokens; block EOS/USER mid-UTF-8 character
+    logits[BpeTokenizer::TOK_PAD] = -1e9f;
+    logits[BpeTokenizer::TOK_BOS] = -1e9f;
+    logits[BpeTokenizer::TOK_BOT] = -1e9f;
+    logits[BpeTokenizer::TOK_SEP] = -1e9f;
+    if (utf8_state > 0) {
+        logits[BpeTokenizer::TOK_EOS] = -1e9f;
+        logits[BpeTokenizer::TOK_USER] = -1e9f;
+    }
+
+    // 2. Enforce strict RFC 3629 UTF-8 DFA validity
+    int any_valid_count = 0;
+    for (size_t v = 0; v < V; ++v) {
+        uint32_t vid = static_cast<uint32_t>(v);
+        if (vid == BpeTokenizer::TOK_EOS || vid == BpeTokenizer::TOK_USER) {
+            if (utf8_state == 0) ++any_valid_count;
+            continue;
+        }
+        if (vid < BpeTokenizer::NUM_SPECIAL) continue;
+        int np = 0;
+        if (!tokenizer_.token_valid_with_pending(vid, utf8_state, np)) {
+            logits[v] = -1e9f;
+        } else {
+            ++any_valid_count;
+        }
+    }
+    if (any_valid_count == 0 && utf8_state > 0) {
+        // Fallback ONLY for bytes that satisfy the exact RFC 3629 transition from utf8_state
+        for (uint32_t b = 0x80U; b <= 0xBFU; ++b) {
+            uint32_t vid = BpeTokenizer::BYTE_OFFSET + b;
+            int np = -1;
+            if (vid < V && tokenizer_.token_valid_with_pending(vid, utf8_state, np)) {
+                logits[vid] = std::max(logits[vid], -50.0f);
+            }
+        }
+    }
+
+    // 3. Unique-window repetition penalty — skip raw non-ASCII bytes (>= 0x80) used in multi-byte UTF-8
+    if (repeat_penalty > 1.0f && !generated.empty()) {
+        const size_t win_start = generated.size() > 64 ? generated.size() - 64 : 0;
+        std::vector<uint32_t> uniq(generated.begin() + static_cast<std::ptrdiff_t>(win_start), generated.end());
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        for (uint32_t prev_id : uniq) {
+            if (prev_id < V && prev_id >= BpeTokenizer::NUM_SPECIAL && !tokenizer_.is_raw_nonascii_byte(prev_id)) {
+                if (logits[prev_id] > -1e8f) {
+                    if (logits[prev_id] > 0.0f) logits[prev_id] /= repeat_penalty;
+                    else logits[prev_id] *= repeat_penalty;
+                }
+            }
+        }
+    }
+
+    // 4. 3-gram no-repeat blocking at codepoint boundaries
+    if (generated.size() >= 2 && utf8_state == 0) {
+        const uint32_t a = generated[generated.size() - 2];
+        const uint32_t b = generated[generated.size() - 1];
+        for (size_t i = 0; i + 2 < generated.size(); ++i) {
+            if (generated[i] == a && generated[i + 1] == b) {
+                uint32_t banned = generated[i + 2];
+                if (banned < V && banned >= BpeTokenizer::NUM_SPECIAL && !tokenizer_.is_raw_nonascii_byte(banned)) {
+                    logits[banned] = -1e9f;
+                }
+            }
+        }
+    }
+
+    float max_raw = *std::max_element(logits.begin(), logits.end());
+    double log_z = static_cast<double>(max_raw);
+    if (out_token_logp != nullptr) {
+        double sum_exp_raw = 0.0;
+        for (float lv : logits) {
+            if (lv > -1e8f) sum_exp_raw += std::exp(static_cast<double>(lv - max_raw));
+        }
+        log_z = static_cast<double>(max_raw) + std::log(sum_exp_raw + 1e-12);
+    }
+
+    uint32_t next_id = BpeTokenizer::TOK_EOS;
+    if (temperature <= 0.01f) {
+        next_id = static_cast<uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    } else {
+        std::vector<std::pair<float, uint32_t>> cand;
+        cand.reserve(V);
+        const float inv_t = 1.0f / temperature;
+        for (size_t v = 0; v < V; ++v) {
+            if (logits[v] > -1e8f) {
+                cand.emplace_back(logits[v] * inv_t, static_cast<uint32_t>(v));
+            }
+        }
+        if (cand.empty()) return BpeTokenizer::TOK_EOS;
+        size_t k = std::min<size_t>(top_k > 0 ? top_k : cand.size(), cand.size());
+        std::partial_sort(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(k), cand.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        cand.resize(k);
+
+        float max_l = cand[0].first;
+        float sum_e = 0.0f;
+        for (auto& c : cand) {
+            c.first = std::exp(c.first - max_l);
+            sum_e += c.first;
+        }
+        for (auto& c : cand) c.first /= (sum_e + 1e-12f);
+
+        const float p_max = cand[0].first;
+        const float min_thresh = p_max * std::max(0.0f, std::min(0.5f, min_p));
+
+        float cum = 0.0f;
+        size_t cut = 0;
+        for (size_t i = 0; i < cand.size(); ++i) {
+            if (i > 0 && cand[i].first < min_thresh) break;
+            cum += cand[i].first;
+            cut = i + 1;
+            if (cum >= top_p) break;
+        }
+        cand.resize(std::max<size_t>(1, cut));
+
+        float renorm = 0.0f;
+        for (const auto& c : cand) renorm += c.first;
+        double u01 = static_cast<double>(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0);
+        float r = static_cast<float>(u01) * renorm;
+        float acc = 0.0f;
+        next_id = cand.back().second;
+        for (const auto& c : cand) {
+            acc += c.first;
+            if (r <= acc) {
+                next_id = c.second;
+                break;
+            }
+        }
+    }
+
+    if (out_token_logp != nullptr) {
+        *out_token_logp = static_cast<double>(logits[next_id]) - log_z;
+    }
+    return next_id;
+}
+
+std::string LityxNeuralEngine::run_rollout_from_prefix(
+    const KVCache& prefix_cache,
+    const std::vector<float>& prefix_logits,
+    uint32_t prefix_pos,
+    KVCache& scratch_cache,
+    uint32_t max_new_tokens,
+    float temperature,
+    uint32_t top_k,
+    float top_p,
+    float repeat_penalty,
+    uint64_t seed_val,
+    double& out_avg_logp,
+    bool& out_clean_eos,
+    const std::function<void(const std::string&)>& piece_cb
+) {
+    clone_kv_prefix(prefix_cache, prefix_pos, scratch_cache);
+    std::vector<float> logits = prefix_logits;
+    uint32_t pos = prefix_pos;
+
+    std::vector<uint32_t> generated;
+    uint64_t rng_state = seed_val ? seed_val : 0x9E3779B97F4A7C15ULL;
+    std::string response;
+    std::string utf8_buf;
+    int utf8_state = 0;
+    double sum_logp = 0.0;
+    out_clean_eos = false;
+    const uint32_t limit = (pos < cfg_.max_seq_len) ? std::min<uint32_t>(max_new_tokens, cfg_.max_seq_len - pos) : 0U;
+
+    for (uint32_t step = 0; step < limit; ++step) {
+        double tok_lp = 0.0;
+        uint32_t next_id = sample_next_token_utf8(
+            logits, generated, utf8_state,
+            temperature, top_k, top_p, default_decode_.min_p, repeat_penalty,
+            rng_state, &tok_lp);
+
+        if (next_id == BpeTokenizer::TOK_EOS || next_id == BpeTokenizer::TOK_USER) {
+            out_clean_eos = true;
+            break;
+        }
+        int next_state = 0;
+        if (!tokenizer_.token_valid_with_pending(next_id, utf8_state, next_state)) {
+            next_state = 0;
+        }
+        utf8_state = next_state;
+
+        sum_logp += tok_lp;
+        generated.push_back(next_id);
+
+        std::string piece = tokenizer_.decode_token(next_id);
+        response += piece;
+        if (piece_cb && !piece.empty()) {
+            utf8_buf += piece;
+            if (utf8_state == 0) {
+                std::string clean_piece = sanitize_utf8(utf8_buf);
+                if (!clean_piece.empty()) piece_cb(clean_piece);
+                utf8_buf.clear();
+            }
+        }
+        if (pos >= cfg_.max_seq_len) break;
+        forward_step_kv(next_id, pos++, scratch_cache, logits);
+    }
+
+    if (piece_cb && !utf8_buf.empty()) {
+        std::string clean_tail = sanitize_utf8(utf8_buf);
+        if (!clean_tail.empty()) piece_cb(clean_tail);
+    }
+    out_avg_logp = generated.empty() ? -10.0 : (sum_logp / static_cast<double>(generated.size()));
+    return trim_str(sanitize_utf8(response));
+}
+
+std::string LityxNeuralEngine::generate(
+    const std::string& prompt,
+    uint32_t max_new_tokens,
+    float temperature,
+    uint32_t top_k,
+    float top_p,
+    float repeat_penalty,
+    const std::function<void(const std::string&)>& on_piece
+) {
+    if (!weights_initialized_) return {};
+
+    auto prompt_ids = tokenizer_.encode_chat_prompt(prompt, system_prompt_);
+    clamp_prompt_keep_tail(prompt_ids, cfg_.max_seq_len > 1 ? cfg_.max_seq_len - 1 : 1);
+
+    KVCache cache;
+    init_kv_cache(cache);
+    std::vector<float> logits;
+    uint32_t pos = 0;
+    for (uint32_t tid : prompt_ids) {
+        forward_step_kv(tid, pos++, cache, logits);
+    }
+
+    KVCache scratch;
+    double dummy_lp = 0.0;
+    bool dummy_eos = false;
+    uint64_t seed = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    return run_rollout_from_prefix(
+        cache, logits, pos, scratch,
+        max_new_tokens, temperature, top_k, top_p, repeat_penalty,
+        seed, dummy_lp, dummy_eos, on_piece);
+}
+
+std::string LityxNeuralEngine::generate_planned(
+    const std::string& prompt,
+    uint32_t max_new_tokens,
+    float temperature,
+    uint32_t top_k,
+    float top_p,
+    float repeat_penalty,
+    const std::function<void(const std::string&)>& on_think,
+    const std::function<void()>& on_stream_start,
+    const std::function<void(const std::string&)>& on_piece
+) {
+    if (!weights_initialized_) return {};
+
+    auto strip_p = [](std::string s) {
+        s = trim_str(s);
+        while (!s.empty() && (s.back() == '?' || s.back() == '!' || s.back() == '.')) s.pop_back();
+        return trim_str(s);
+    };
+    auto extract_words = [](const std::string& s) {
+        std::vector<std::string> out;
+        std::string low = fold_turkish_ascii(s);
+        std::string cur;
+        for (unsigned char c : low) {
+            if (std::isalnum(c)) cur.push_back(static_cast<char>(c));
+            else if (!cur.empty()) { out.push_back(cur); cur.clear(); }
+        }
+        if (!cur.empty()) out.push_back(cur);
+        return out;
+    };
+    auto is_filler_tr = [](const std::string& w) {
+        return w == "nedir" || w == "nasil" || w == "neden" || w == "ne" || w == "ise" ||
+               w == "yarar" || w == "midir" || w == "mi" || w == "mu" || w == "bir" ||
+               w == "tur" || w == "hangi" || w == "onemlidir" || w == "onemi" || w == "soyle" ||
+               w == "hakkinda" || w == "kisaca" || w == "bana" || w == "lutfen" || w == "ve" ||
+               w == "ile" || w == "bu" || w == "su" || w == "o" || w == "kadar" || w == "nelerdir";
+    };
+
+    // Build compact multi-perspective inputs (capped at 3 perspectives to keep latency tight)
+    std::vector<std::string> perspectives;
+    auto add_persp = [&](const std::string& cand) {
+        if (perspectives.size() >= 3) return;
+        std::string c = trim_str(cand);
+        if (c.empty()) return;
+        for (const auto& ex : perspectives) if (ex == c) return;
+        perspectives.push_back(c);
+    };
+    add_persp(prompt);
+    add_persp(strip_p(fold_turkish_ascii(prompt)));
+    {
+        auto words = extract_words(prompt);
+        std::string core;
+        for (const auto& w : words) {
+            if (is_filler_tr(w)) continue;
+            if (!core.empty()) core.push_back(' ');
+            core += w;
+        }
+        add_persp(core);
+    }
+    if (perspectives.empty()) perspectives.push_back(prompt);
+
+    const uint64_t params = compute_param_count();
+    std::vector<float> rollout_temps;
+    if (params < 2000000ULL) {
+        rollout_temps = {0.02f, std::max(0.18f, temperature), 0.36f};
+    } else if (params < 12000000ULL) {
+        rollout_temps = {0.02f, std::max(0.18f, temperature), 0.32f};
+    } else {
+        rollout_temps = {0.02f, std::max(0.16f, temperature * 0.85f)};
+    }
+
+    struct ThoughtPlan {
+        size_t persp_idx = 0;
+        float temp = 0.02f;
+        uint64_t rng_seed = 1;
+        std::string text;
+        double score = -1e9;
+    };
+
+    if (on_think) on_think("Baglam ve istem analiz ediliyor...");
+    const uint64_t base_seed = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    const auto prompt_words = extract_words(prompt);
+
+    std::vector<ThoughtPlan> plans;
+    plans.reserve(perspectives.size() * rollout_temps.size());
+    std::vector<KVCache> prefix_caches(perspectives.size());
+    std::vector<std::vector<float>> prefix_logits(perspectives.size());
+    std::vector<uint32_t> prefix_positions(perspectives.size(), 0);
+    KVCache rollout_scratch;
+    init_kv_cache(rollout_scratch);
+    SeqWorkspace ver_ws;
+
+    for (size_t pi = 0; pi < perspectives.size(); ++pi) {
+        if (on_think && pi == 1) on_think("Coklu sinir agi dusunce dallari olusturuluyor...");
+        auto prompt_ids = tokenizer_.encode_chat_prompt(perspectives[pi], system_prompt_);
+        clamp_prompt_keep_tail(prompt_ids, cfg_.max_seq_len > 1 ? cfg_.max_seq_len - 1 : 1);
+        init_kv_cache(prefix_caches[pi]);
+        uint32_t ppos = 0;
+        for (uint32_t tid : prompt_ids) {
+            forward_step_kv(tid, ppos++, prefix_caches[pi], prefix_logits[pi]);
+        }
+        prefix_positions[pi] = ppos;
+
+        for (size_t ti = 0; ti < rollout_temps.size(); ++ti) {
+            uint64_t seed_v = base_seed ^ (static_cast<uint64_t>(pi + 1) * 1315423911ULL) ^
+                              (static_cast<uint64_t>(ti + 1) * 2654435761ULL);
+            double avg_lp = -10.0;
+            bool clean_eos = false;
+            std::string cand_text = run_rollout_from_prefix(
+                prefix_caches[pi], prefix_logits[pi], prefix_positions[pi], rollout_scratch,
+                max_new_tokens, rollout_temps[ti], top_k, top_p, repeat_penalty,
+                seed_v, avg_lp, clean_eos, nullptr);
+            if (cand_text.empty()) continue;
+
+            size_t plen = 0;
+            auto ver_toks = tokenizer_.encode_chat_sample(perspectives[pi], cand_text, plen, nullptr, system_prompt_);
+            double ver_nll = (ver_toks.size() >= 3) ? eval_loss_seq(ver_toks, plen, ver_ws, 0.0f, false) : 5.0;
+
+            auto resp_words = extract_words(cand_text);
+            int topic_hits = 0;
+            for (const auto& pw : prompt_words) {
+                if (pw.size() < 3 || is_filler_tr(pw)) continue;
+                for (const auto& rw : resp_words) {
+                    if (rw == pw || (rw.size() >= 4 && pw.size() >= 4 && (rw.rfind(pw, 0) == 0 || pw.rfind(rw, 0) == 0))) {
+                        ++topic_hits;
+                        break;
+                    }
+                }
+            }
+
+            // Anti-parrot & novelty scoring
+            int overlap_cnt = 0;
+            int novel_cnt = 0;
+            std::vector<std::string> uniq_resp = resp_words;
+            std::sort(uniq_resp.begin(), uniq_resp.end());
+            uniq_resp.erase(std::unique(uniq_resp.begin(), uniq_resp.end()), uniq_resp.end());
+            for (const auto& rw : resp_words) {
+                bool in_prompt = std::find(prompt_words.begin(), prompt_words.end(), rw) != prompt_words.end();
+                if (in_prompt) ++overlap_cnt;
+                else if (rw.size() >= 3) ++novel_cnt;
+            }
+            double overlap_ratio = resp_words.empty() ? 1.0 : (static_cast<double>(overlap_cnt) / static_cast<double>(resp_words.size()));
+            double parrot_pen = (overlap_ratio > 0.65) ? ((overlap_ratio - 0.65) * 3.2) : 0.0;
+            double diversity = resp_words.empty() ? 0.0 : (static_cast<double>(uniq_resp.size()) / static_cast<double>(resp_words.size()));
+            double novel_bonus = std::min(0.65, static_cast<double>(novel_cnt) * 0.12);
+
+            int rep_count = 0;
+            for (size_t wi = 1; wi < resp_words.size(); ++wi) {
+                if (resp_words[wi] == resp_words[wi - 1]) ++rep_count;
+            }
+
+            // Length sweet spot instead of monotonic verbosity bias
+            double clen = static_cast<double>(cand_text.size());
+            double len_score = (clen < 8.0) ? -0.5 : (clen <= 280.0 ? std::min(0.45, clen / 80.0) : std::max(-0.3, 0.45 - (clen - 280.0) / 500.0));
+
+            double score = (avg_lp * 1.10) - (ver_nll * 0.45) + (clean_eos ? 0.55 : -0.45) +
+                           (std::min(topic_hits, 4) * 0.25) + novel_bonus + (diversity * 0.35) +
+                           len_score - parrot_pen - (rep_count * 0.65) - (pi == 0 ? 0.0 : 0.04 * static_cast<double>(pi));
+
+            plans.push_back({pi, rollout_temps[ti], seed_v, std::move(cand_text), score});
+        }
+    }
+
+    if (on_think) on_think("En tutarli yanit plani seciliyor...");
+    ThoughtPlan best;
+    if (!plans.empty()) {
+        best = *std::max_element(plans.begin(), plans.end(), [](const ThoughtPlan& a, const ThoughtPlan& b) {
+            return a.score < b.score;
+        });
+    } else {
+        double dummy_lp = 0.0;
+        bool dummy_eos = false;
+        best.text = run_rollout_from_prefix(
+            prefix_caches[0], prefix_logits[0], prefix_positions[0], rollout_scratch,
+            max_new_tokens, rollout_temps.front(), top_k, top_p, repeat_penalty,
+            base_seed, dummy_lp, dummy_eos, nullptr);
+    }
+
+    if (on_stream_start) on_stream_start();
+    stream_text_utf8_pieces(best.text, on_piece);
+    return best.text;
+}
+
+std::string LityxNeuralEngine::generate_chat_planned(
+    const std::vector<ChatTurn>& history,
+    uint32_t max_new_tokens,
+    float temperature,
+    uint32_t top_k,
+    float top_p,
+    float repeat_penalty,
+    const std::function<void(const std::string&)>& on_think,
+    const std::function<void()>& on_stream_start,
+    const std::function<void(const std::string&)>& on_piece
+) {
+    if (!weights_initialized_ || history.empty()) return {};
+
+    std::string last_user;
+    for (size_t i = history.size(); i-- > 0;) {
+        std::string r = to_lower_ascii(history[i].role);
+        if (r == "user" || r == "human" || r == "kullanici" || i + 1 == history.size()) {
+            last_user = trim_str(history[i].content);
+            if (!last_user.empty()) break;
+        }
+    }
+    if (last_user.empty()) last_user = trim_str(history.back().content);
+    if (history.size() <= 1) {
+        return generate_planned(last_user, max_new_tokens, temperature, top_k, top_p, repeat_penalty,
+                                on_think, on_stream_start, on_piece);
+    }
+
+    auto extract_words = [](const std::string& s) {
+        std::vector<std::string> out;
+        std::string low = fold_turkish_ascii(s);
+        std::string cur;
+        for (unsigned char c : low) {
+            if (std::isalnum(c)) cur.push_back(static_cast<char>(c));
+            else if (!cur.empty()) { out.push_back(cur); cur.clear(); }
+        }
+        if (!cur.empty()) out.push_back(cur);
+        return out;
+    };
+    auto is_filler_tr = [](const std::string& w) {
+        return w == "nedir" || w == "nasil" || w == "neden" || w == "ne" || w == "ise" ||
+               w == "yarar" || w == "midir" || w == "mi" || w == "mu" || w == "bir" ||
+               w == "tur" || w == "hangi" || w == "onemlidir" || w == "onemi" || w == "soyle" ||
+               w == "hakkinda" || w == "kisaca" || w == "bana" || w == "lutfen" || w == "ve" ||
+               w == "ile" || w == "bu" || w == "su" || w == "o" || w == "kadar" || w == "nelerdir";
+    };
+
+    const uint32_t ctx_budget = std::max<uint32_t>(32, cfg_.max_seq_len - std::min<uint32_t>(max_new_tokens, cfg_.max_seq_len / 2));
+    struct ChatPerspective {
+        std::vector<uint32_t> prompt_ids;
+        bool is_multiturn = false;
+    };
+    std::vector<ChatPerspective> cand_prompts;
+    auto add_prompt_ids = [&](std::vector<uint32_t> ids, bool is_mt) {
+        if (ids.empty() || cand_prompts.size() >= 3) return;
+        for (const auto& ex : cand_prompts) {
+            if (ex.prompt_ids == ids) return;
+        }
+        cand_prompts.push_back({std::move(ids), is_mt});
+    };
+
+    add_prompt_ids(tokenizer_.encode_conversation_prompt(history, ctx_budget, system_prompt_), true);
+    if (history.size() > 3) {
+        std::vector<ChatTurn> recent(history.end() - 3, history.end());
+        add_prompt_ids(tokenizer_.encode_conversation_prompt(recent, ctx_budget, system_prompt_), true);
+    }
+    add_prompt_ids(tokenizer_.encode_chat_prompt(last_user, system_prompt_), false);
+
+    const uint64_t params = compute_param_count();
+    std::vector<float> rollout_temps;
+    if (params < 2000000ULL) {
+        rollout_temps = {0.02f, std::max(0.18f, temperature), 0.34f};
+    } else if (params < 12000000ULL) {
+        rollout_temps = {0.02f, std::max(0.18f, temperature), 0.30f};
+    } else {
+        rollout_temps = {0.02f, std::max(0.16f, temperature * 0.85f)};
+    }
+
+    if (on_think) on_think("Sohbet gecmisi ve mevcut istem analiz ediliyor...");
+    const uint64_t base_seed = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    const auto user_words = extract_words(last_user);
+    std::vector<std::string> ctx_words;
+    for (const auto& t : history) {
+        auto tw = extract_words(t.content);
+        ctx_words.insert(ctx_words.end(), tw.begin(), tw.end());
+    }
+
+    struct ChatThoughtPlan {
+        size_t persp_idx = 0;
+        float temp = 0.02f;
+        uint64_t rng_seed = 1;
+        std::string text;
+        double score = -1e9;
+    };
+
+    std::vector<ChatThoughtPlan> plans;
+    plans.reserve(cand_prompts.size() * rollout_temps.size());
+    std::vector<KVCache> prefix_caches(cand_prompts.size());
+    std::vector<std::vector<float>> prefix_logits(cand_prompts.size());
+    std::vector<uint32_t> prefix_positions(cand_prompts.size(), 0);
+    KVCache rollout_scratch;
+    init_kv_cache(rollout_scratch);
+    SeqWorkspace ver_ws;
+
+    for (size_t pi = 0; pi < cand_prompts.size(); ++pi) {
+        if (on_think && pi == 1) on_think("Coklu sohbet baglami ve dusunce dallari karsilastiriliyor...");
+        std::vector<uint32_t> p_ids = cand_prompts[pi].prompt_ids;
+        clamp_prompt_keep_tail(p_ids, cfg_.max_seq_len > 1 ? cfg_.max_seq_len - 1 : 1);
+        init_kv_cache(prefix_caches[pi]);
+        uint32_t ppos = 0;
+        for (uint32_t tid : p_ids) {
+            forward_step_kv(tid, ppos++, prefix_caches[pi], prefix_logits[pi]);
+        }
+        prefix_positions[pi] = ppos;
+
+        for (size_t ti = 0; ti < rollout_temps.size(); ++ti) {
+            uint64_t seed_v = base_seed ^ (static_cast<uint64_t>(pi + 1) * 1315423911ULL) ^
+                              (static_cast<uint64_t>(ti + 1) * 2654435761ULL);
+            double avg_lp = -10.0;
+            bool clean_eos = false;
+            std::string cand_text = run_rollout_from_prefix(
+                prefix_caches[pi], prefix_logits[pi], prefix_positions[pi], rollout_scratch,
+                max_new_tokens, rollout_temps[ti], top_k, top_p, repeat_penalty,
+                seed_v, avg_lp, clean_eos, nullptr);
+            if (cand_text.empty()) continue;
+
+            auto r_toks = tokenizer_.encode(cand_text);
+            std::vector<uint32_t> ver_seq = p_ids;
+            size_t plen = ver_seq.size();
+            ver_seq.insert(ver_seq.end(), r_toks.begin(), r_toks.end());
+            ver_seq.push_back(BpeTokenizer::TOK_EOS);
+            if (ver_seq.size() > cfg_.max_seq_len) ver_seq.resize(cfg_.max_seq_len);
+            double ver_nll = (ver_seq.size() >= 3 && plen < ver_seq.size())
+                ? eval_loss_seq(ver_seq, plen, ver_ws, 0.0f, false)
+                : 5.0;
+
+            auto resp_words = extract_words(cand_text);
+            int topic_hits = 0;
+            for (const auto& pw : user_words) {
+                if (pw.size() < 3 || is_filler_tr(pw)) continue;
+                for (const auto& rw : resp_words) {
+                    if (rw == pw || (rw.size() >= 4 && pw.size() >= 4 && (rw.rfind(pw, 0) == 0 || pw.rfind(rw, 0) == 0))) {
+                        ++topic_hits;
+                        break;
+                    }
+                }
+            }
+            int ctx_hits = 0;
+            for (const auto& cw : ctx_words) {
+                if (cw.size() < 4 || is_filler_tr(cw)) continue;
+                for (const auto& rw : resp_words) {
+                    if (rw == cw) { ++ctx_hits; break; }
+                }
+            }
+            ctx_hits = std::min(ctx_hits, 3);
+
+            int overlap_cnt = 0;
+            int novel_cnt = 0;
+            std::vector<std::string> uniq_resp = resp_words;
+            std::sort(uniq_resp.begin(), uniq_resp.end());
+            uniq_resp.erase(std::unique(uniq_resp.begin(), uniq_resp.end()), uniq_resp.end());
+            for (const auto& rw : resp_words) {
+                bool in_user = std::find(user_words.begin(), user_words.end(), rw) != user_words.end();
+                if (in_user) ++overlap_cnt;
+                else if (rw.size() >= 3) ++novel_cnt;
+            }
+            double overlap_ratio = resp_words.empty() ? 1.0 : (static_cast<double>(overlap_cnt) / static_cast<double>(resp_words.size()));
+            double parrot_pen = (overlap_ratio > 0.65) ? ((overlap_ratio - 0.65) * 3.2) : 0.0;
+            double diversity = resp_words.empty() ? 0.0 : (static_cast<double>(uniq_resp.size()) / static_cast<double>(resp_words.size()));
+            double novel_bonus = std::min(0.65, static_cast<double>(novel_cnt) * 0.12);
+
+            int rep_count = 0;
+            for (size_t wi = 1; wi < resp_words.size(); ++wi) {
+                if (resp_words[wi] == resp_words[wi - 1]) ++rep_count;
+            }
+            double clen = static_cast<double>(cand_text.size());
+            double len_score = (clen < 8.0) ? -0.5 : (clen <= 280.0 ? std::min(0.45, clen / 80.0) : std::max(-0.3, 0.45 - (clen - 280.0) / 500.0));
+            double mt_bonus = (cand_prompts[pi].is_multiturn && topic_hits > 0) ? 0.14 : 0.0;
+            double score = (avg_lp * 1.10) - (ver_nll * 0.45) + (clean_eos ? 0.55 : -0.45) +
+                           (std::min(topic_hits, 4) * 0.28) + (ctx_hits * 0.10) + novel_bonus +
+                           (diversity * 0.35) + len_score + mt_bonus - parrot_pen - (rep_count * 0.65);
+
+            plans.push_back({pi, rollout_temps[ti], seed_v, std::move(cand_text), score});
+        }
+    }
+
+    if (on_think) on_think("En tutarli yanit plani seciliyor...");
+    ChatThoughtPlan best;
+    if (!plans.empty()) {
+        best = *std::max_element(plans.begin(), plans.end(), [](const ChatThoughtPlan& a, const ChatThoughtPlan& b) {
+            return a.score < b.score;
+        });
+    } else if (!cand_prompts.empty()) {
+        double dummy_lp = 0.0;
+        bool dummy_eos = false;
+        best.text = run_rollout_from_prefix(
+            prefix_caches[0], prefix_logits[0], prefix_positions[0], rollout_scratch,
+            max_new_tokens, rollout_temps.front(), top_k, top_p, repeat_penalty,
+            base_seed, dummy_lp, dummy_eos, nullptr);
+    }
+
+    if (on_stream_start) on_stream_start();
+    stream_text_utf8_pieces(best.text, on_piece);
+    return best.text;
+}
+
+std::string LityxNeuralEngine::describe() const {
+    const char* pstr = (precision_ == ModelPrecision::F16) ? "f16" :
+                       ((precision_ == ModelPrecision::Q8_0) ? "q8_0" : "f32");
+    std::ostringstream oss;
+    oss << "LityxModel{name=\"" << name_ << "\", preset=\"" << preset_
+        << "\", format=\"lai-v" << format_version_
+        << "\", precision=\"" << pstr
+        << "\", layers=" << cfg_.n_layers << ", d_model=" << cfg_.d_model
+        << ", heads=" << cfg_.n_heads << ", vocab=" << cfg_.vocab_size
+        << ", params=" << compute_param_count()
+        << ", epochs=" << metrics_.epochs_trained
+        << ", " << (metrics_.has_heldout_val ? "gen_loss=" : "fit_loss=")
+        << std::fixed << std::setprecision(4) << metrics_.final_loss << "}";
+    return oss.str();
+}
+
+// ============================================================================
+// Interactive Terminal Chat REPL (`lx runai model.lai`) & Worker Mode
+// ============================================================================
+int run_interactive_chat(const std::string& lai_path) {
+    CoutStateGuard cout_guard(std::cout);
+#if defined(_WIN32)
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+    std::error_code ec;
+    if (!std::filesystem::exists(lai_path, ec)) {
+        std::cerr << "error: model file not found: " << lai_path << "\n";
+        return 1;
+    }
+
+    LityxNeuralEngine engine("local", "auto");
+    std::string load_err;
+    if (!engine.load_lai(lai_path, &load_err)) {
+        std::cerr << "error: failed to load valid .lai model from '" << lai_path << "': " << load_err << "\n";
+        return 1;
+    }
+
+    uint64_t fsize = std::filesystem::file_size(lai_path, ec);
+    HardwareProfile hp = LityxNeuralEngine::probe_hardware(lai_path);
+    float temp = engine.default_decode().temperature;
+    uint32_t top_k = engine.default_decode().top_k;
+    std::vector<std::pair<std::string, std::string>> history;
+
+    std::cout << "=================================================================\n";
+    std::cout << " Lityx Local AI Chat (`lx runai`)\n";
+    std::cout << "=================================================================\n";
+    std::cout << " Model   : " << engine.name() << " (" << lai_path << ", " << format_bytes(fsize) << ")\n";
+    std::cout << " Spec    : " << engine.config().n_layers << "L | d=" << engine.config().d_model
+              << " | heads=" << engine.config().n_heads << " | vocab=" << engine.config().vocab_size
+              << " | params=" << engine.metrics().total_params << "\n";
+    std::cout << " Device  : " << hp.cpu_brand << " (" << hp.cpu_physical_cores << "C / "
+              << hp.cpu_threads << "T"
+              << (hp.cpu_ghz > 0.1 ? ([&]() { std::ostringstream gs; gs << " @ " << std::fixed << std::setprecision(2) << hp.cpu_ghz << " GHz"; return gs.str(); }()) : "")
+              << ") | " << hp.storage_type << (hp.gpu_detected ? (" | GPU: " + hp.gpu_name) : "") << "\n";
+    std::cout << " Bilgi   : Sohbet basladi. Mesajinizi yazip Enter'a basin; exit yazarak cikis yapin.\n";
+    std::cout << " Commands: /info, /history, /clear, /temp <val>, /topk <val>, /help, exit\n";
+    std::cout << "-----------------------------------------------------------------\n";
+    std::cout.flush();
+
+    std::string line;
+    while (true) {
+        std::cout << "\nYou> " << std::flush;
+        if (!read_utf8_console_line(line)) {
+            if (std::cin.eof()) {
+                std::cout << "\n";
+                break;
+            }
+            std::cin.clear();
+            continue;
+        }
+        std::string prompt = trim_str(line);
+        if (prompt.empty()) continue;
+
+        std::string lower = to_lower_ascii(prompt);
+        if (lower == "exit" || lower == "quit" || lower == "/exit" || lower == "/quit") {
+            std::cout << "Lityx AI sohbeti sonlandirildi.\n";
+            break;
+        }
+        if (lower == "/help") {
+            std::cout << "  /info        Show loaded .lai architecture & training metrics\n";
+            std::cout << "  /history     Show conversation history from this session\n";
+            std::cout << "  /clear       Clear session history display\n";
+            std::cout << "  /temp <val>  Set sampling temperature (current: " << temp << ")\n";
+            std::cout << "  /topk <val>  Set top-k sampling limit (current: " << top_k << ")\n";
+            std::cout << "  exit         Exit local chat permanently\n";
+            continue;
+        }
+        if (lower == "/info") {
+            std::cout << "  " << engine.describe() << "\n";
+            continue;
+        }
+        if (lower == "/clear") {
+            history.clear();
+            std::cout << "  Session history cleared.\n";
+            continue;
+        }
+        if (lower == "/history") {
+            if (history.empty()) {
+                std::cout << "  (no messages yet)\n";
+            } else {
+                for (size_t i = 0; i < history.size(); ++i) {
+                    std::cout << "  [" << (i + 1) << "] You: " << history[i].first << "\n";
+                    std::cout << "      AI : " << history[i].second << "\n";
+                }
+            }
+            continue;
+        }
+        if (lower.rfind("/temp ", 0) == 0) {
+            temp = std::max(0.0f, std::min(2.0f, std::strtof(prompt.substr(6).c_str(), nullptr)));
+            std::cout << "  temperature = " << temp << "\n";
+            continue;
+        }
+        if (lower.rfind("/topk ", 0) == 0) {
+            long tk = std::strtol(prompt.substr(6).c_str(), nullptr, 10);
+            top_k = static_cast<uint32_t>(std::max<long>(1, tk));
+            std::cout << "  top_k = " << top_k << "\n";
+            continue;
+        }
+
+        std::cout << "AI> " << std::flush;
+        std::string reply = engine.generate(prompt, 128, temp, top_k,
+                                            engine.default_decode().top_p,
+                                            engine.default_decode().repeat_penalty,
+                                            [](const std::string& piece) {
+            std::cout << piece << std::flush;
+        });
+        std::cout << "\n" << std::flush;
+        history.emplace_back(prompt, reply);
+    }
+
+    return 0;
+}
+
+int run_worker_loop(const std::string& lai_path) {
+    CoutStateGuard cout_guard(std::cout);
+    LityxNeuralEngine engine("local", "auto");
+    std::string load_err;
+    if (!engine.load_lai(lai_path, &load_err)) {
+        std::cout << "ERR\t" << base64_encode(load_err.empty() ? "failed to load .lai" : load_err) << "\n" << std::flush;
+        return 1;
+    }
+
+    const char* pstr = (engine.precision() == ModelPrecision::F16) ? "f16" :
+                       ((engine.precision() == ModelPrecision::Q8_0) ? "q8" : "f32");
+    std::cout << "READY\t" << engine.name()
+              << "\t" << engine.config().n_layers
+              << "\t" << engine.config().d_model
+              << "\t" << engine.config().n_heads
+              << "\t" << engine.config().vocab_size
+              << "\t" << engine.metrics().total_params
+              << "\t" << engine.file_format_version()
+              << "\t" << pstr
+              << "\t" << std::fixed << std::setprecision(4) << engine.metrics().final_loss
+              << "\t" << engine.metrics().epochs_trained
+              << "\n" << std::flush;
+
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (line == "QUIT") break;
+        if (line == "INFO") {
+            std::cout << "OK\t" << base64_encode(engine.describe()) << "\n" << std::flush;
+            continue;
+        }
+        if (line.rfind("ASK\t", 0) == 0) {
+            size_t p1 = line.find('\t', 4);
+            std::string b64 = (p1 == std::string::npos) ? line.substr(4) : line.substr(4, p1 - 4);
+            float temp = 0.25f;
+            uint32_t top_k = 16;
+            uint32_t max_tok = 128;
+            if (p1 != std::string::npos) {
+                size_t p2 = line.find('\t', p1 + 1);
+                temp = std::strtof(line.substr(p1 + 1, p2 == std::string::npos ? std::string::npos : p2 - p1 - 1).c_str(), nullptr);
+                if (p2 != std::string::npos) {
+                    size_t p3 = line.find('\t', p2 + 1);
+                    top_k = static_cast<uint32_t>(std::max<long>(1, std::strtol(line.substr(p2 + 1, p3 == std::string::npos ? std::string::npos : p3 - p2 - 1).c_str(), nullptr, 10)));
+                    if (p3 != std::string::npos) {
+                        max_tok = static_cast<uint32_t>(std::max<long>(1, std::strtol(line.substr(p3 + 1).c_str(), nullptr, 10)));
+                    }
+                }
+            }
+            std::string prompt = base64_decode(b64);
+            std::string reply = engine.generate(prompt, max_tok, temp, top_k, 0.90f, 1.12f);
+            std::cout << "OK\t" << base64_encode(reply) << "\n" << std::flush;
+            continue;
+        }
+        if (line.rfind("STREAM_PLAN\t", 0) == 0) {
+            size_t p1 = line.find('\t', 12);
+            std::string b64 = (p1 == std::string::npos) ? line.substr(12) : line.substr(12, p1 - 12);
+            float temp = 0.25f;
+            uint32_t top_k = 16;
+            uint32_t max_tok = 128;
+            if (p1 != std::string::npos) {
+                size_t p2 = line.find('\t', p1 + 1);
+                temp = std::strtof(line.substr(p1 + 1, p2 == std::string::npos ? std::string::npos : p2 - p1 - 1).c_str(), nullptr);
+                if (p2 != std::string::npos) {
+                    size_t p3 = line.find('\t', p2 + 1);
+                    top_k = static_cast<uint32_t>(std::max<long>(1, std::strtol(line.substr(p2 + 1, p3 == std::string::npos ? std::string::npos : p3 - p2 - 1).c_str(), nullptr, 10)));
+                    if (p3 != std::string::npos) {
+                        max_tok = static_cast<uint32_t>(std::max<long>(1, std::strtol(line.substr(p3 + 1).c_str(), nullptr, 10)));
+                    }
+                }
+            }
+            std::string prompt = base64_decode(b64);
+            auto t0 = std::chrono::steady_clock::now();
+            engine.generate_planned(
+                prompt, max_tok, temp, top_k, 0.90f, 1.12f,
+                [](const std::string& phase) {
+                    std::cout << "THINK\t" << base64_encode(phase) << "\n" << std::flush;
+                },
+                []() {
+                    std::cout << "STREAM_START\n" << std::flush;
+                },
+                [](const std::string& piece) {
+                    std::cout << "TOK\t" << base64_encode(piece) << "\n" << std::flush;
+                }
+            );
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            std::cout << "DONE\t" << ms << "\n" << std::flush;
+            continue;
+        }
+        if (line.rfind("STREAM_CHAT\t", 0) == 0) {
+            size_t p1 = line.find('\t', 12);
+            std::string b64 = (p1 == std::string::npos) ? line.substr(12) : line.substr(12, p1 - 12);
+            float temp = 0.25f;
+            uint32_t top_k = 16;
+            uint32_t max_tok = 128;
+            if (p1 != std::string::npos) {
+                size_t p2 = line.find('\t', p1 + 1);
+                temp = std::strtof(line.substr(p1 + 1, p2 == std::string::npos ? std::string::npos : p2 - p1 - 1).c_str(), nullptr);
+                if (p2 != std::string::npos) {
+                    size_t p3 = line.find('\t', p2 + 1);
+                    top_k = static_cast<uint32_t>(std::max<long>(1, std::strtol(line.substr(p2 + 1, p3 == std::string::npos ? std::string::npos : p3 - p2 - 1).c_str(), nullptr, 10)));
+                    if (p3 != std::string::npos) {
+                        max_tok = static_cast<uint32_t>(std::max<long>(1, std::strtol(line.substr(p3 + 1).c_str(), nullptr, 10)));
+                    }
+                }
+            }
+            std::string json_raw = base64_decode(b64);
+            std::vector<ChatTurn> turns;
+            std::string latest_prompt;
+            JsonVal root;
+            std::string jerr;
+            JsonParser parser(json_raw);
+            if (parser.parse(root, jerr) && root.kind == JsonVal::Kind::Object) {
+                latest_prompt = trim_str(root.get_str("prompt"));
+                if (const JsonVal* arr = root.get("history")) {
+                    if (arr->kind == JsonVal::Kind::Array) {
+                        for (const auto& item : arr->arr_val) {
+                            if (item.kind != JsonVal::Kind::Object) continue;
+                            std::string role = item.get_str("role");
+                            std::string content = trim_str(item.get_str("content"));
+                            if (!content.empty()) turns.push_back({role.empty() ? "user" : role, std::move(content)});
+                        }
+                    }
+                }
+            } else {
+                latest_prompt = trim_str(json_raw);
+            }
+            if (!latest_prompt.empty()) {
+                if (turns.empty() || to_lower_ascii(turns.back().role) != "user" || turns.back().content != latest_prompt) {
+                    turns.push_back({"user", latest_prompt});
+                }
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            engine.generate_chat_planned(
+                turns, max_tok, temp, top_k, 0.90f, 1.12f,
+                [](const std::string& phase) {
+                    std::cout << "THINK\t" << base64_encode(phase) << "\n" << std::flush;
+                },
+                []() {
+                    std::cout << "STREAM_START\n" << std::flush;
+                },
+                [](const std::string& piece) {
+                    std::cout << "TOK\t" << base64_encode(piece) << "\n" << std::flush;
+                }
+            );
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            std::cout << "DONE\t" << ms << "\n" << std::flush;
+            continue;
+        }
+        std::cout << "ERR\t" << base64_encode("unknown worker command") << "\n" << std::flush;
+    }
+    return 0;
+}
+
+} // namespace lityx::ai
+
+// ============================================================================
+// C ABI Exports for LLVM Compiled Lityx Programs (`std.ai`)
+// ============================================================================
+extern "C" {
+
+static lityx::ai::ModelPrecision parse_precision_str(const std::string& p) {
+    if (p == "f16" || p == "fp16") return lityx::ai::ModelPrecision::F16;
+    if (p == "q8" || p == "q8_0" || p == "int8") return lityx::ai::ModelPrecision::Q8_0;
+    return lityx::ai::ModelPrecision::F32;
+}
+
+uint64_t lityx_rt_ai_create(const uint8_t* name_ptr, size_t name_len) {
+    return lityx_rt_ai_create_sized(name_ptr, name_len, nullptr, 0);
+}
+
+uint64_t lityx_rt_ai_create_sized(
+    const uint8_t* name_ptr,
+    size_t name_len,
+    const uint8_t* preset_ptr,
+    size_t preset_len
+) {
+    try {
+        std::string name = lityx::ai::c_bytes_to_str(name_ptr, name_len);
+        std::string preset = lityx::ai::c_bytes_to_str(preset_ptr, preset_len);
+        auto eng = std::make_shared<lityx::ai::LityxNeuralEngine>(std::move(name), std::move(preset));
+        std::lock_guard<std::mutex> lock(lityx::ai::g_ai_registry_mu);
+        uint64_t id = lityx::ai::g_next_ai_id++;
+        lityx::ai::g_ai_models[id] = std::move(eng);
+        return id;
+    } catch (const std::exception& ex) {
+        std::cerr << "[Lityx AI] Error: " << ex.what() << "\n";
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void lityx_rt_ai_set_epochs(uint64_t id, int64_t epochs) {
+    try {
+        auto e = lityx::ai::find_engine(id);
+        if (e) e->set_epochs(epochs);
+    } catch (...) {}
+}
+
+void lityx_rt_ai_set_precision(uint64_t id, const uint8_t* prec_ptr, size_t prec_len) {
+    try {
+        std::string p = lityx::ai::to_lower_ascii(lityx::ai::c_bytes_to_str(prec_ptr, prec_len));
+        auto e = lityx::ai::find_engine(id);
+        if (e) e->set_precision(parse_precision_str(p));
+    } catch (...) {}
+}
+
+void lityx_rt_ai_set_system(uint64_t id, const uint8_t* sys_ptr, size_t sys_len) {
+    try {
+        std::string sys = lityx::ai::c_bytes_to_str(sys_ptr, sys_len);
+        auto e = lityx::ai::find_engine(id);
+        if (e) e->set_system_prompt(sys);
+    } catch (...) {}
+}
+
+bool lityx_rt_ai_train(
+    uint64_t id,
+    const uint8_t* dataset_ptr,
+    size_t dataset_len,
+    const uint8_t* out_lai_ptr,
+    size_t out_lai_len
+) {
+    try {
+        auto e = lityx::ai::find_engine(id);
+        if (!e) return false;
+        std::string ds = lityx::ai::c_bytes_to_str(dataset_ptr, dataset_len);
+        std::string out = lityx::ai::c_bytes_to_str(out_lai_ptr, out_lai_len);
+        return e->train_on_dataset(ds, out);
+    } catch (const std::exception& ex) {
+        std::cerr << "[Lityx AI] Error: " << ex.what() << "\n";
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool lityx_rt_ai_train_file(
+    const uint8_t* dataset_ptr,
+    size_t dataset_len,
+    const uint8_t* out_lai_ptr,
+    size_t out_lai_len
+) {
+    try {
+        std::string ds = lityx::ai::c_bytes_to_str(dataset_ptr, dataset_len);
+        std::string out = lityx::ai::c_bytes_to_str(out_lai_ptr, out_lai_len);
+        lityx::ai::LityxNeuralEngine engine("lityx-auto", "auto");
+        return engine.train_on_dataset(ds, out);
+    } catch (const std::exception& ex) {
+        std::cerr << "[Lityx AI] Error: " << ex.what() << "\n";
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+uint64_t lityx_rt_ai_load(const uint8_t* lai_ptr, size_t lai_len) {
+    try {
+        std::string path = lityx::ai::c_bytes_to_str(lai_ptr, lai_len);
+        auto engine = std::make_shared<lityx::ai::LityxNeuralEngine>("loaded", "auto");
+        if (!engine->load_lai(path)) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> lock(lityx::ai::g_ai_registry_mu);
+        uint64_t id = lityx::ai::g_next_ai_id++;
+        lityx::ai::g_ai_models[id] = std::move(engine);
+        return id;
+    } catch (const std::exception& ex) {
+        std::cerr << "[Lityx AI] Error: " << ex.what() << "\n";
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+LityxStrSlice lityx_rt_ai_ask(uint64_t id, const uint8_t* prompt_ptr, size_t prompt_len) {
+    return lityx_rt_ai_ask_opts(id, prompt_ptr, prompt_len, 128, 0.25);
+}
+
+LityxStrSlice lityx_rt_ai_ask_opts(
+    uint64_t id,
+    const uint8_t* prompt_ptr,
+    size_t prompt_len,
+    int64_t max_tokens,
+    double temperature
+) {
+    try {
+        auto e = lityx::ai::find_engine(id);
+        if (!e) return lityx::ai::make_c_slice("");
+        std::string prompt = lityx::ai::c_bytes_to_str(prompt_ptr, prompt_len);
+        uint32_t mt = max_tokens > 0 ? static_cast<uint32_t>(max_tokens) : 128U;
+        float temp = static_cast<float>(std::max(0.0, std::min(2.0, temperature)));
+        return lityx::ai::make_c_slice(e->generate(prompt, mt, temp, 16, 0.90f, 1.12f));
+    } catch (const std::exception& ex) {
+        std::cerr << "[Lityx AI] Error: " << ex.what() << "\n";
+        return lityx::ai::make_c_slice("");
+    } catch (...) {
+        return lityx::ai::make_c_slice("");
+    }
+}
+
+LityxStrSlice lityx_rt_ai_info(uint64_t id) {
+    try {
+        auto e = lityx::ai::find_engine(id);
+        if (!e) return lityx::ai::make_c_slice("");
+        return lityx::ai::make_c_slice(e->describe());
+    } catch (...) {
+        return lityx::ai::make_c_slice("");
+    }
+}
+
+void lityx_rt_ai_destroy(uint64_t id) {
+    try {
+        std::lock_guard<std::mutex> lock(lityx::ai::g_ai_registry_mu);
+        lityx::ai::g_ai_models.erase(id);
+    } catch (...) {}
+}
+
+int32_t lityx_rt_ai_runai_repl(const uint8_t* lai_ptr, size_t lai_len) {
+    try {
+        return lityx::ai::run_interactive_chat(lityx::ai::c_bytes_to_str(lai_ptr, lai_len));
+    } catch (const std::exception& ex) {
+        std::cerr << "[Lityx AI] Error: " << ex.what() << "\n";
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+bool lityx_rt_ai_enable_pack(uint64_t id, const uint8_t* pack_ptr, size_t pack_len, bool deep) {
+    try {
+        auto e = lityx::ai::find_engine(id);
+        if (!e) return false;
+        std::string pack = lityx::ai::c_bytes_to_str(pack_ptr, pack_len);
+        return e->enable_knowledge_pack(pack, deep);
+    } catch (const std::exception& ex) {
+        std::cerr << "[Lityx AI] Error: " << ex.what() << "\n";
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+void lityx_rt_ai_trainer_reset() {
+    try {
+        std::lock_guard<std::mutex> lock(lityx::ai::g_default_trainer_mu);
+        lityx::ai::g_default_trainer = std::make_shared<lityx::ai::LityxNeuralEngine>("lityx-trainer", "auto");
+    } catch (...) {}
+}
+
+bool lityx_rt_ai_trainer_enable(const uint8_t* pack_ptr, size_t pack_len, bool deep) {
+    try {
+        std::string pack = lityx::ai::c_bytes_to_str(pack_ptr, pack_len);
+        std::lock_guard<std::mutex> lock(lityx::ai::g_default_trainer_mu);
+        return lityx::ai::get_default_trainer_locked()->enable_knowledge_pack(pack, deep);
+    } catch (const std::exception& ex) {
+        std::cerr << "[Lityx AI] Error: " << ex.what() << "\n";
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+void lityx_rt_ai_trainer_set_name(const uint8_t* name_ptr, size_t name_len) {
+    try {
+        std::string n = lityx::ai::c_bytes_to_str(name_ptr, name_len);
+        std::lock_guard<std::mutex> lock(lityx::ai::g_default_trainer_mu);
+        auto cur = lityx::ai::get_default_trainer_locked();
+        auto prev_packs = cur->enabled_packs();
+        auto prev_prec = cur->precision();
+        auto prev_sys = cur->system_prompt();
+        auto prev_preset = cur->preset();
+        lityx::ai::g_default_trainer = std::make_shared<lityx::ai::LityxNeuralEngine>(n, prev_preset);
+        lityx::ai::g_default_trainer->set_precision(prev_prec);
+        if (!prev_sys.empty()) lityx::ai::g_default_trainer->set_system_prompt(prev_sys);
+        for (const auto& p : prev_packs) lityx::ai::g_default_trainer->enable_knowledge_pack(p.name, p.deep);
+    } catch (...) {}
+}
+
+void lityx_rt_ai_trainer_set_preset(const uint8_t* preset_ptr, size_t preset_len) {
+    try {
+        std::string pr = lityx::ai::c_bytes_to_str(preset_ptr, preset_len);
+        std::lock_guard<std::mutex> lock(lityx::ai::g_default_trainer_mu);
+        lityx::ai::get_default_trainer_locked()->set_preset(pr);
+    } catch (...) {}
+}
+
+void lityx_rt_ai_trainer_set_epochs(int64_t epochs) {
+    try {
+        std::lock_guard<std::mutex> lock(lityx::ai::g_default_trainer_mu);
+        lityx::ai::get_default_trainer_locked()->set_epochs(epochs);
+    } catch (...) {}
+}
+
+void lityx_rt_ai_trainer_set_precision(const uint8_t* prec_ptr, size_t prec_len) {
+    try {
+        std::string p = lityx::ai::to_lower_ascii(lityx::ai::c_bytes_to_str(prec_ptr, prec_len));
+        std::lock_guard<std::mutex> lock(lityx::ai::g_default_trainer_mu);
+        lityx::ai::get_default_trainer_locked()->set_precision(parse_precision_str(p));
+    } catch (...) {}
+}
+
+void lityx_rt_ai_trainer_set_system(const uint8_t* sys_ptr, size_t sys_len) {
+    try {
+        std::string s = lityx::ai::c_bytes_to_str(sys_ptr, sys_len);
+        std::lock_guard<std::mutex> lock(lityx::ai::g_default_trainer_mu);
+        lityx::ai::get_default_trainer_locked()->set_system_prompt(s);
+    } catch (...) {}
+}
+
+bool lityx_rt_ai_trainer_train(
+    const uint8_t* dataset_ptr,
+    size_t dataset_len,
+    const uint8_t* out_lai_ptr,
+    size_t out_lai_len
+) {
+    try {
+        std::string ds = lityx::ai::c_bytes_to_str(dataset_ptr, dataset_len);
+        std::string out = lityx::ai::c_bytes_to_str(out_lai_ptr, out_lai_len);
+        std::lock_guard<std::mutex> lock(lityx::ai::g_default_trainer_mu);
+        return lityx::ai::get_default_trainer_locked()->train_on_dataset(ds, out);
+    } catch (const std::exception& ex) {
+        std::cerr << "[Lityx AI] Error: " << ex.what() << "\n";
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+LityxStrSlice lityx_rt_ai_trainer_ask(const uint8_t* prompt_ptr, size_t prompt_len) {
+    try {
+        std::string p = lityx::ai::c_bytes_to_str(prompt_ptr, prompt_len);
+        std::lock_guard<std::mutex> lock(lityx::ai::g_default_trainer_mu);
+        return lityx::ai::make_c_slice(
+            lityx::ai::get_default_trainer_locked()->generate(p, 128, 0.25f, 16, 0.90f, 1.12f));
+    } catch (...) {
+        return lityx::ai::make_c_slice("");
+    }
+}
+
+LityxStrSlice lityx_rt_ai_trainer_info() {
+    try {
+        std::lock_guard<std::mutex> lock(lityx::ai::g_default_trainer_mu);
+        return lityx::ai::make_c_slice(lityx::ai::get_default_trainer_locked()->describe());
+    } catch (...) {
+        return lityx::ai::make_c_slice("");
+    }
+}
+
+void lityx_rt_ai_free_str(LityxStrSlice s) {
+    std::free(const_cast<uint8_t*>(s.ptr));
+}
+
+} // extern "C"

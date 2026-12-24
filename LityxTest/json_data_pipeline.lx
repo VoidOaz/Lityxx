@@ -1,0 +1,21 @@
+package LityxTest.json_data_pipeline;
+
+import json;
+
+print("=== JSON Ayrıştırma & Doğrulama ===");
+str raw = "{\"proje\":\"Lityx 20.0\",\"şehir\":\"İstanbul\",\"aktif\":true,\"puanlar\":[92,88,97]}";
+print("Geçerli JSON mu? " + to_str(json.valid(raw)));
+print("Bozuk JSON testi: " + to_str(json.valid("{eksik")));
+
+var data = json.parse(raw);
+print("Proje: " + data["proje"]);
+print("Şehir: " + data["şehir"]);
+print("Aktif: " + to_str(data["aktif"]));
+print("Puan sayısı: " + to_str(data["puanlar"].len()));
+print("Tek satır JSON: " + json.stringify(data));
+print("Güzel JSON:\n" + json.pretty(data, 2));
+
+assert(json.valid(raw) == true, "valid json expected");
+assert(json.valid("{broken") == false, "invalid json expected");
+assert(data["şehir"] == "İstanbul", "utf8 json field mismatch");
+print("JSON PIPELINE OK");
