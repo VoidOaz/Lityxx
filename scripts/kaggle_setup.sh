@@ -93,6 +93,50 @@ echo "[Lityx] Compiling native lx-fast with $CXX (-O3 -funroll-loops)..."
   -o "$LITYX_ROOT/lx-fast" \
   -lpthread -ldl
 
+# 3b. Compile optional resident Multi-GPU CUDA + cuBLAS trainer (liblityx_cuda.so) when nvcc is available
+NVCC_BIN=""
+if command -v nvcc >/dev/null 2>&1; then
+  NVCC_BIN="$(command -v nvcc)"
+elif [[ -x "/usr/local/cuda/bin/nvcc" ]]; then
+  NVCC_BIN="/usr/local/cuda/bin/nvcc"
+fi
+if [[ -n "$NVCC_BIN" && -f "$COMPILER_DIR/cpp-runtime/src/lityx_cuda_trainer.cu" ]]; then
+  GPU_ARCH=""
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    CC_RAW="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' .' || true)"
+    if [[ "$CC_RAW" =~ ^[0-9]+$ ]]; then
+      GPU_ARCH="-arch=sm_${CC_RAW}"
+    fi
+  fi
+  echo "[Lityx] Compiling resident Multi-GPU CUDA engine (liblityx_cuda.so) with $NVCC_BIN ${GPU_ARCH:-multi-arch}..."
+  NVCC_OK=0
+  if [[ -n "$GPU_ARCH" ]]; then
+    if "$NVCC_BIN" -O3 -std=c++17 "$GPU_ARCH" --shared -Xcompiler -fPIC \
+      "$COMPILER_DIR/cpp-runtime/src/lityx_cuda_trainer.cu" \
+      -o "$LITYX_ROOT/liblityx_cuda.so" -lcublas -lcudart; then
+      NVCC_OK=1
+    fi
+  else
+    if "$NVCC_BIN" -O3 -std=c++17 \
+      -gencode arch=compute_75,code=sm_75 \
+      -gencode arch=compute_80,code=sm_80 \
+      -gencode arch=compute_86,code=sm_86 \
+      -gencode arch=compute_89,code=sm_89 \
+      --shared -Xcompiler -fPIC \
+      "$COMPILER_DIR/cpp-runtime/src/lityx_cuda_trainer.cu" \
+      -o "$LITYX_ROOT/liblityx_cuda.so" -lcublas -lcudart; then
+      NVCC_OK=1
+    fi
+  fi
+  if [[ "$NVCC_OK" == "1" ]]; then
+    cp "$LITYX_ROOT/liblityx_cuda.so" "$LX_HOME/bin/liblityx_cuda.so"
+    echo "[Lityx] Resident CUDA engine ready: $LITYX_ROOT/liblityx_cuda.so"
+  else
+    rm -f "$LITYX_ROOT/liblityx_cuda.so"
+    echo "[Lityx] WARNING: nvcc build failed; falling back to built-in CUDA/cuBLAS GEMM engine." >&2
+  fi
+fi
+
 # Sync revision stamp if bin/lx exists
 if [[ -f "$LITYX_ROOT/bin/lx" ]]; then
   chmod +x "$LITYX_ROOT/bin/lx"

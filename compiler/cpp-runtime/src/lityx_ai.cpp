@@ -2597,6 +2597,87 @@ static thread_local ActiveEngineGpuContext g_tls_gpu_ctx{};
 static std::atomic<uint64_t> g_next_engine_uid{1};
 
 // ============================================================================
+// Optional Resident Multi-GPU CUDA + cuBLAS Trainer (liblityx_cuda.so)
+// Loaded dynamically via dlopen when compiled with nvcc (e.g. Kaggle 2x T4).
+// Keeps weights, activations, attention, norms, CE+Z-loss, and AdamW+EMA in VRAM.
+// ============================================================================
+struct CudaResidentApi {
+    void* (*create)(int n_gpus, int L, int D, int H, int F, int V, int max_T, int max_micro_bs,
+                    float norm_eps, int use_ema, const float* rope_cos, const float* rope_sin) = nullptr;
+    void (*destroy)(void* handle) = nullptr;
+    int (*upload_tensor)(void* handle, int idx, const float* src, size_t n) = nullptr;
+    int (*download_tensor)(void* handle, int idx, float* dst, size_t n, int from_ema) = nullptr;
+    int (*train_step)(void* handle, int cur_bs, int T_stride,
+                      const int* tokens_flat, const int* lens, const int* plens, const uint8_t* loss_mask_flat,
+                      float label_smoothing, float dropout, uint64_t drop_seed,
+                      float clip_limit, float beta1, float beta2, float inv_bc1, float inv_bc2,
+                      float lr, float wd, float eps, int use_ema, float ema_decay,
+                      double* out_loss, float* out_grad_norm) = nullptr;
+    int (*eval_loss)(void* handle, int n_seqs, int T_stride,
+                     const int* tokens_flat, const int* lens, const int* plens, const uint8_t* loss_mask_flat,
+                     float label_smoothing, int use_ema_weights, double* out_loss) = nullptr;
+    void* lib = nullptr;
+    bool ok = false;
+};
+
+static const CudaResidentApi* load_cuda_resident_api() {
+#if defined(_WIN32)
+    return nullptr;
+#else
+    static CudaResidentApi api;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        std::vector<std::string> candidates;
+        if (const char* er = std::getenv("LITYX_EXT_ROOT")) {
+            if (*er) candidates.push_back(std::string(er) + "/liblityx_cuda.so");
+        }
+        candidates.push_back("/opt/lityx/liblityx_cuda.so");
+        if (const char* hm = std::getenv("HOME")) {
+            if (*hm) candidates.push_back(std::string(hm) + "/.lityx/bin/liblityx_cuda.so");
+        }
+        candidates.push_back("./liblityx_cuda.so");
+        candidates.push_back("liblityx_cuda.so");
+        for (const auto& path : candidates) {
+            void* h = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            if (!h) continue;
+            api.create = reinterpret_cast<decltype(api.create)>(dlsym(h, "lx_cuda_create"));
+            api.destroy = reinterpret_cast<decltype(api.destroy)>(dlsym(h, "lx_cuda_destroy"));
+            api.upload_tensor = reinterpret_cast<decltype(api.upload_tensor)>(dlsym(h, "lx_cuda_upload_tensor"));
+            api.download_tensor = reinterpret_cast<decltype(api.download_tensor)>(dlsym(h, "lx_cuda_download_tensor"));
+            api.train_step = reinterpret_cast<decltype(api.train_step)>(dlsym(h, "lx_cuda_train_step"));
+            api.eval_loss = reinterpret_cast<decltype(api.eval_loss)>(dlsym(h, "lx_cuda_eval_loss"));
+            if (api.create && api.destroy && api.upload_tensor && api.download_tensor && api.train_step && api.eval_loss) {
+                api.lib = h;
+                api.ok = true;
+                break;
+            }
+            dlclose(h);
+        }
+    });
+    return api.ok ? &api : nullptr;
+#endif
+}
+
+static int choose_cuda_micro_bs(const HardwareProfile& hw, uint64_t params, uint32_t max_T, uint32_t V, uint32_t D, uint32_t F, uint32_t L) {
+    uint64_t min_free_mb = 0;
+    for (const auto& g : hw.gpus) {
+        uint64_t f = g.vram_free_mb > 0 ? g.vram_free_mb : g.vram_total_mb;
+        if (f > 0 && (min_free_mb == 0 || f < min_free_mb)) min_free_mb = f;
+    }
+    if (min_free_mb == 0) min_free_mb = 4096ULL;
+    const uint64_t budget_bytes = (min_free_mb * 1024ULL * 1024ULL * 60ULL) / 100ULL;
+    const uint64_t model_bytes = params * 4ULL * 6ULL; // W + G + M + V + EMA + peer
+    if (budget_bytes <= model_bytes) return 1;
+    const uint64_t rem = budget_bytes - model_bytes;
+    const uint64_t per_tok_bytes = (static_cast<uint64_t>(L) * (9ULL * D + 5ULL * F) + 2ULL * V + 8ULL * D + 3ULL * F) * 4ULL;
+    const uint64_t per_seq_bytes = std::max<uint64_t>(1ULL, static_cast<uint64_t>(max_T) * per_tok_bytes);
+    uint64_t fit = rem / per_seq_bytes;
+    if (fit < 1) fit = 1;
+    if (fit > 8) fit = 8;
+    return static_cast<int>(fit);
+}
+
+// ============================================================================
 // Runtime Handle Registry (shared_ptr + Exception-Safe Helpers for extern "C")
 // ============================================================================
 using EnginePtr = std::shared_ptr<LityxNeuralEngine>;
@@ -7175,6 +7256,44 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
         : 0.0;
     double non_ascii_pct = ds_total_chars > 0 ? (100.0 * static_cast<double>(ds_non_ascii_bytes) / static_cast<double>(ds_total_chars)) : 0.0;
 
+    const CudaResidentApi* cuda_api = nullptr;
+    void* cuda_handle = nullptr;
+    int cuda_micro_bs = 0;
+    int cuda_n_gpus = 0;
+    const bool use_ema = !use_ssd_ckpt_spill;
+    if (hw_.gpu_count > 0 && hw_.gpu_backend.find("CUDA") != std::string::npos &&
+        cfg_.n_heads > 0 && (cfg_.d_model % cfg_.n_heads == 0) && (((cfg_.d_model / cfg_.n_heads) % 2) == 0)) {
+        cuda_api = load_cuda_resident_api();
+        if (cuda_api) {
+            cuda_n_gpus = static_cast<int>(hw_.gpu_count);
+            cuda_micro_bs = choose_cuda_micro_bs(hw_, params, cfg_.max_seq_len, cfg_.vocab_size, cfg_.d_model, cfg_.d_ff, cfg_.n_layers);
+            cuda_handle = cuda_api->create(
+                cuda_n_gpus,
+                static_cast<int>(cfg_.n_layers),
+                static_cast<int>(cfg_.d_model),
+                static_cast<int>(cfg_.n_heads),
+                static_cast<int>(cfg_.d_ff),
+                static_cast<int>(cfg_.vocab_size),
+                static_cast<int>(cfg_.max_seq_len),
+                cuda_micro_bs,
+                cfg_.norm_eps,
+                use_ema ? 1 : 0,
+                rope_cos_.data(),
+                rope_sin_.data());
+            if (!cuda_handle) {
+                cuda_api = nullptr;
+                cuda_n_gpus = 0;
+                cuda_micro_bs = 0;
+            }
+        }
+    }
+    struct CudaResidentGuard {
+        const CudaResidentApi* api;
+        void* handle;
+        ~CudaResidentGuard() { if (api && handle) api->destroy(handle); }
+    } cuda_guard{cuda_api, cuda_handle};
+    const bool cuda_res_active = (cuda_api != nullptr && cuda_handle != nullptr);
+
     std::cout << " Output File  : " << effective_out_lai << " (est. ~" << format_bytes(est_bytes) << ")\n";
     std::cout << " Data Profile : uniq_words=" << ds_uniq_words.size()
               << " | avg_tok=" << std::fixed << std::setprecision(1) << avg_tok_per_seq
@@ -7193,10 +7312,13 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
               << (hw_.cpu_ghz > 0.1 ? ([&]() { std::ostringstream gs; gs << " @ " << std::fixed << std::setprecision(2) << hw_.cpu_ghz << " GHz"; return gs.str(); }()) : "")
               << ")" << (hw_.avx2_supported ? (hw_.fma_supported ? " [AVX2+FMA]" : " [AVX2]") : (hw_.neon_supported ? " [NEON]" : "")) << "\n";
     if (hw_.gpu_count > 0) {
-        const char* cluster_mode = pure_multi_gpu
-            ? (hw_.gpu_count >= 2 ? "Multi-GPU Dedicated" : "GPU Dedicated")
-            : (hw_.gpu_count >= 2 ? "Multi-GPU + CPU Hybrid" : "GPU + CPU Hybrid");
+        const char* cluster_mode = cuda_res_active
+            ? (hw_.gpu_count >= 2 ? "Multi-GPU Data-Parallel (Resident VRAM)" : "GPU Resident VRAM")
+            : (pure_multi_gpu
+                ? (hw_.gpu_count >= 2 ? "Multi-GPU Dedicated" : "GPU Dedicated")
+                : (hw_.gpu_count >= 2 ? "Multi-GPU + CPU Hybrid" : "GPU + CPU Hybrid"));
         std::cout << " GPU Cluster  : " << hw_.gpu_count << " device(s) active [" << hw_.gpu_backend
+                  << (cuda_res_active ? " Resident" : "")
                   << "] | Total VRAM " << std::fixed << std::setprecision(1)
                   << (static_cast<double>(hw_.total_gpu_vram_mb) / 1024.0) << " GB | Mode: "
                   << cluster_mode << "\n";
@@ -7212,12 +7334,16 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
         std::cout << " GPU Cluster  : None (running Multi-Core CPU AVX2/BLAS Hybrid)\n";
     }
     const size_t cpu_grad_workers = (num_grad_workers > gpu_workers) ? (num_grad_workers - gpu_workers) : 0ULL;
-    std::cout << " Engine Math  : " << hw_.blas_backend
-              << (gpu_workers > 0
-                  ? (" + " + hw_.gpu_backend + " (" + std::to_string(gpu_workers) + " GPU"
-                     + (pure_multi_gpu ? " dedicated" : (" + " + std::to_string(cpu_grad_workers) + " CPU"))
-                     + " workers)")
-                  : "") << "\n";
+    if (cuda_res_active) {
+        std::cout << " Engine Math  : CUDA/cuBLAS Resident (" << cuda_n_gpus << " GPU, micro_bs=" << cuda_micro_bs << ", FP32 Exact)\n";
+    } else {
+        std::cout << " Engine Math  : " << hw_.blas_backend
+                  << (gpu_workers > 0
+                      ? (" + " + hw_.gpu_backend + " (" + std::to_string(gpu_workers) + " GPU"
+                         + (pure_multi_gpu ? " dedicated" : (" + " + std::to_string(cpu_grad_workers) + " CPU"))
+                         + " workers)")
+                      : "") << "\n";
+    }
     std::cout << " RAM & SSD    : RAM " << std::fixed << std::setprecision(1)
               << (static_cast<double>(hw_.ram_free_mb) / 1024.0) << "/" << (static_cast<double>(hw_.ram_total_mb) / 1024.0) << " GB | "
               << hw_.storage_type << " " << hw_.storage_free_gb << " GB free"
@@ -7351,12 +7477,64 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     std::vector<LayerWeights> best_layers;
     bool has_ssd_ckpt = false;
 
-    const bool use_ema = !use_ssd_ckpt_spill;
+    bool cuda_weights_uploaded = false;
+    if (cuda_res_active) {
+        cuda_weights_uploaded = true;
+        for (size_t ti = 0; ti < trefs.size(); ++ti) {
+            if (!cuda_api->upload_tensor(cuda_handle, static_cast<int>(ti), trefs[ti].w->data(), trefs[ti].w->size())) {
+                cuda_weights_uploaded = false;
+                break;
+            }
+        }
+        if (!cuda_weights_uploaded) {
+            std::cerr << "[Lityx AI] Warning: CUDA resident weight upload failed; falling back to CPU/GEMM path.\n";
+        }
+    }
+    const bool use_cuda_res = (cuda_res_active && cuda_weights_uploaded);
+    auto cuda_download_all_weights = [&](int from_ema) -> bool {
+        if (!use_cuda_res) return false;
+        for (size_t ti = 0; ti < trefs.size(); ++ti) {
+            if (!cuda_api->download_tensor(cuda_handle, static_cast<int>(ti), trefs[ti].w->data(), trefs[ti].w->size(), from_ema)) {
+                return false;
+            }
+        }
+        bump_weights_version();
+        return true;
+    };
+    auto cuda_download_to_best = [&](int from_ema) -> bool {
+        if (!use_cuda_res) return false;
+        best_tok_emb.resize(tok_emb_.size());
+        best_rms_final.resize(rms_final_.size());
+        best_layers.resize(cfg_.n_layers);
+        if (!cuda_api->download_tensor(cuda_handle, 0, best_tok_emb.data(), best_tok_emb.size(), from_ema)) return false;
+        if (!cuda_api->download_tensor(cuda_handle, 1, best_rms_final.data(), best_rms_final.size(), from_ema)) return false;
+        for (size_t l = 0; l < cfg_.n_layers; ++l) {
+            auto& bl = best_layers[l];
+            const auto& lw = layers_[l];
+            size_t base = 2 + l * 9;
+            bl.rms_att.resize(lw.rms_att.size()); bl.wq.resize(lw.wq.size()); bl.wk.resize(lw.wk.size());
+            bl.wv.resize(lw.wv.size()); bl.wo.resize(lw.wo.size()); bl.rms_ffn.resize(lw.rms_ffn.size());
+            bl.w_gate.resize(lw.w_gate.size()); bl.w_up.resize(lw.w_up.size()); bl.w_down.resize(lw.w_down.size());
+            if (!cuda_api->download_tensor(cuda_handle, static_cast<int>(base + 0), bl.rms_att.data(), bl.rms_att.size(), from_ema) ||
+                !cuda_api->download_tensor(cuda_handle, static_cast<int>(base + 1), bl.wq.data(), bl.wq.size(), from_ema) ||
+                !cuda_api->download_tensor(cuda_handle, static_cast<int>(base + 2), bl.wk.data(), bl.wk.size(), from_ema) ||
+                !cuda_api->download_tensor(cuda_handle, static_cast<int>(base + 3), bl.wv.data(), bl.wv.size(), from_ema) ||
+                !cuda_api->download_tensor(cuda_handle, static_cast<int>(base + 4), bl.wo.data(), bl.wo.size(), from_ema) ||
+                !cuda_api->download_tensor(cuda_handle, static_cast<int>(base + 5), bl.rms_ffn.data(), bl.rms_ffn.size(), from_ema) ||
+                !cuda_api->download_tensor(cuda_handle, static_cast<int>(base + 6), bl.w_gate.data(), bl.w_gate.size(), from_ema) ||
+                !cuda_api->download_tensor(cuda_handle, static_cast<int>(base + 7), bl.w_up.data(), bl.w_up.size(), from_ema) ||
+                !cuda_api->download_tensor(cuda_handle, static_cast<int>(base + 8), bl.w_down.data(), bl.w_down.size(), from_ema)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     std::vector<float> ema_tok_emb;
     std::vector<float> ema_rms_final;
     std::vector<LayerWeights> ema_layers;
     std::vector<std::vector<float>*> ema_ptrs;
-    if (use_ema) {
+    if (use_ema && !use_cuda_res) {
         ema_tok_emb = tok_emb_;
         ema_rms_final = rms_final_;
         ema_layers = layers_;
@@ -7426,7 +7604,73 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
         return vsum / static_cast<double>(val_probes.size());
     };
 
+    auto cuda_eval_val = [&](int from_ema) -> double {
+        if (!use_cuda_res || val_probes.empty()) return last_epoch_loss;
+        int n_vp = static_cast<int>(val_probes.size());
+        int max_l = 2;
+        bool any_mask = false;
+        for (const auto& vp : val_probes) {
+            int lb = static_cast<int>(std::min<size_t>(vp.tokens.size(), cfg_.max_seq_len));
+            if (lb > max_l) max_l = lb;
+            if (!vp.loss_mask.empty()) any_mask = true;
+        }
+        std::vector<int> v_tok(static_cast<size_t>(n_vp) * max_l, 0);
+        std::vector<int> v_lens(n_vp, 0), v_plens(n_vp, 0);
+        std::vector<uint8_t> v_mask;
+        if (any_mask) v_mask.assign(static_cast<size_t>(n_vp) * max_l, 0);
+        for (int i = 0; i < n_vp; ++i) {
+            const auto& vp = val_probes[i];
+            int lb = static_cast<int>(std::min<size_t>(vp.tokens.size(), cfg_.max_seq_len));
+            v_lens[i] = lb;
+            v_plens[i] = static_cast<int>(std::min<size_t>(vp.prompt_len, static_cast<size_t>(lb)));
+            for (int t = 0; t < lb; ++t) v_tok[static_cast<size_t>(i) * max_l + t] = static_cast<int>(vp.tokens[t]);
+            if (any_mask) {
+                if (!vp.loss_mask.empty()) {
+                    size_t ml = std::min<size_t>(vp.loss_mask.size(), static_cast<size_t>(lb));
+                    std::memcpy(v_mask.data() + static_cast<size_t>(i) * max_l, vp.loss_mask.data(), ml);
+                } else {
+                    for (int t = v_plens[i]; t < lb; ++t) v_mask[static_cast<size_t>(i) * max_l + t] = 1U;
+                }
+            }
+        }
+        double vloss = 0.0;
+        if (!cuda_api->eval_loss(cuda_handle, n_vp, max_l, v_tok.data(), v_lens.data(), v_plens.data(),
+                                 any_mask ? v_mask.data() : nullptr, hp.label_smoothing, from_ema, &vloss)) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        return vloss / static_cast<double>(n_vp);
+    };
+
     auto eval_raw_and_ema_checkpoint = [&](bool count_patience) {
+        if (use_cuda_res) {
+            double raw_val = cuda_eval_val(0);
+            double chosen_val = raw_val;
+            bool ema_won = false;
+            if (use_ema) {
+                double ema_val = cuda_eval_val(1);
+                if (std::isfinite(ema_val) && (!std::isfinite(raw_val) || ema_val <= raw_val)) {
+                    chosen_val = ema_val;
+                    ema_won = true;
+                }
+            }
+            if (std::isfinite(chosen_val) && chosen_val + 0.0015 < best_gen_loss) {
+                best_gen_loss = chosen_val;
+                best_train_loss = last_epoch_loss;
+                best_epoch = actual_epochs;
+                if (count_patience) no_improve_evals = 0;
+                if (use_ssd_ckpt_spill) {
+                    if (cuda_download_all_weights(ema_won ? 1 : 0)) {
+                        has_ssd_ckpt = save_lai_with_precision(ssd_ckpt_path, ModelPrecision::F32);
+                    }
+                } else {
+                    cuda_download_to_best(ema_won ? 1 : 0);
+                }
+            } else if (count_patience && actual_epochs >= std::max<uint32_t>(compact_mode ? 2 : 12, epochs / 3)) {
+                ++no_improve_evals;
+            }
+            last_gen_loss = chosen_val;
+            return;
+        }
         double raw_val = eval_validation();
         double chosen_val = raw_val;
         bool ema_won = false;
@@ -7491,6 +7735,121 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
         for (size_t b_start = 0; b_start < order.size(); b_start += batch_size) {
             size_t b_end = std::min(order.size(), b_start + batch_size);
             size_t cur_bs = b_end - b_start;
+
+            if (use_cuda_res) {
+                // Resident Multi-GPU CUDA + cuBLAS path: pack integer tokens only, zero per-GEMM PCIe bounce!
+                std::vector<int> b_lens(cur_bs, 0), b_plens(cur_bs, 0);
+                std::vector<std::vector<uint32_t>> b_toks(cur_bs);
+                std::vector<std::vector<uint8_t>> b_masks(cur_bs);
+                int max_len = 2;
+                bool any_mask = false;
+                uint64_t step_tokens = 0;
+                for (size_t local_i = 0; local_i < cur_bs; ++local_i) {
+                    const size_t row_idx = order[b_start + local_i];
+                    uint64_t seed = (static_cast<uint64_t>(ep) * 1000003ULL) ^
+                                    (static_cast<uint64_t>(b_start + local_i) * 911382323ULL);
+                    size_t plen = 0;
+                    if (!compact_mode) {
+                        const auto& sg = samples[row_idx];
+                        size_t v_idx = 0;
+                        if (sg.variants.size() > 1) {
+                            uint64_t v_rng = seed ^ 0x9E3779B97F4A7C15ULL;
+                            uint64_t vr = xorshift64(v_rng);
+                            if ((vr % 100ULL) >= 60ULL) {
+                                v_idx = 1 + (static_cast<size_t>(vr >> 8) % (sg.variants.size() - 1));
+                            }
+                        }
+                        const auto& samp = sg.variants[v_idx];
+                        plen = samp.prompt_len;
+                        b_toks[local_i] = samp.tokens;
+                        if (!samp.loss_mask.empty()) { b_masks[local_i] = samp.loss_mask; any_mask = true; }
+                    } else {
+                        const uint64_t off_b = csr_offsets[row_idx];
+                        const uint64_t off_e = csr_offsets[row_idx + 1];
+                        b_toks[local_i].assign(
+                            csr_tokens.begin() + static_cast<std::ptrdiff_t>(off_b),
+                            csr_tokens.begin() + static_cast<std::ptrdiff_t>(off_e));
+                        plen = csr_plens[row_idx];
+                        const uint64_t m_b = csr_loss_offsets[row_idx];
+                        const uint64_t m_e = csr_loss_offsets[row_idx + 1];
+                        if (m_e > m_b) {
+                            b_masks[local_i].assign(
+                                csr_loss_masks.begin() + static_cast<std::ptrdiff_t>(m_b),
+                                csr_loss_masks.begin() + static_cast<std::ptrdiff_t>(m_e));
+                            any_mask = true;
+                        }
+                    }
+                    if (hp.prompt_drop > 0.001f && plen > 12 && ((seed & 1ULL) == 0)) {
+                        size_t first = 1;
+                        for (size_t pi = 0; pi < plen; ++pi) {
+                            if (b_toks[local_i][pi] == BpeTokenizer::TOK_USER) { first = pi + 1; break; }
+                        }
+                        uint64_t m_rng = seed ^ 0x5555555555555555ULL;
+                        uint64_t mask_thresh = static_cast<uint64_t>(hp.prompt_drop * static_cast<double>(0xFFFFFFFFU));
+                        for (size_t pi = first; pi + 1 < plen; ++pi) {
+                            if (b_toks[local_i][pi] < BpeTokenizer::NUM_SPECIAL) continue;
+                            if (!b_masks[local_i].empty() && pi < b_masks[local_i].size() && b_masks[local_i][pi] == 1) continue;
+                            if ((xorshift64(m_rng) & 0xFFFFFFFFU) < mask_thresh) {
+                                b_toks[local_i][pi] = BpeTokenizer::TOK_SEP;
+                            }
+                        }
+                    }
+                    int lb = static_cast<int>(std::min<size_t>(b_toks[local_i].size(), cfg_.max_seq_len));
+                    b_lens[local_i] = lb;
+                    b_plens[local_i] = static_cast<int>(std::min<size_t>(plen, static_cast<size_t>(lb)));
+                    if (lb > max_len) max_len = lb;
+                    step_tokens += static_cast<uint64_t>(lb);
+                }
+
+                std::vector<int> flat_tok(cur_bs * static_cast<size_t>(max_len), 0);
+                std::vector<uint8_t> flat_mask;
+                if (any_mask) flat_mask.assign(cur_bs * static_cast<size_t>(max_len), 0);
+                for (size_t local_i = 0; local_i < cur_bs; ++local_i) {
+                    int lb = b_lens[local_i];
+                    for (int t = 0; t < lb; ++t) flat_tok[local_i * max_len + t] = static_cast<int>(b_toks[local_i][t]);
+                    if (any_mask) {
+                        if (!b_masks[local_i].empty()) {
+                            size_t ml = std::min<size_t>(b_masks[local_i].size(), static_cast<size_t>(lb));
+                            std::memcpy(flat_mask.data() + local_i * max_len, b_masks[local_i].data(), ml);
+                        } else {
+                            for (int t = b_plens[local_i]; t < lb; ++t) flat_mask[local_i * max_len + t] = 1U;
+                        }
+                    }
+                }
+
+                ++step;
+                float lr = peak_lr;
+                if (step < warmup_steps) {
+                    lr = peak_lr * (static_cast<float>(step) / static_cast<float>(warmup_steps));
+                } else {
+                    double prog = static_cast<double>(step - warmup_steps) /
+                                  static_cast<double>(std::max<uint64_t>(1, total_steps - warmup_steps));
+                    prog = std::min(1.0, std::max(0.0, prog));
+                    lr = min_lr + 0.5f * (peak_lr - min_lr) * static_cast<float>(1.0 + std::cos(3.14159265358979323846 * prog));
+                }
+                const float grad_clip_limit = std::max(0.25f, hp.grad_clip);
+                const float inv_bc1 = 1.0f / std::max(1e-7f, 1.0f - std::pow(beta1, static_cast<float>(step)));
+                const float inv_bc2 = 1.0f / std::max(1e-7f, 1.0f - std::pow(beta2, static_cast<float>(step)));
+                const float ema_decay = std::min(0.995f, (1.0f + static_cast<float>(step)) / (10.0f + static_cast<float>(step)));
+                double step_loss = 0.0;
+                float grad_norm = 0.0f;
+                uint64_t step_seed = (static_cast<uint64_t>(ep) * 1000003ULL) ^ (static_cast<uint64_t>(b_start) * 911382323ULL);
+                if (!cuda_api->train_step(
+                        cuda_handle, static_cast<int>(cur_bs), max_len,
+                        flat_tok.data(), b_lens.data(), b_plens.data(), any_mask ? flat_mask.data() : nullptr,
+                        hp.label_smoothing, hp.dropout, step_seed,
+                        grad_clip_limit, beta1, beta2, inv_bc1, inv_bc2,
+                        lr, hp.weight_decay, eps, use_ema ? 1 : 0, ema_decay,
+                        &step_loss, &grad_norm)) {
+                    std::cerr << "[Lityx AI] Error: CUDA resident train_step failed.\n";
+                    return false;
+                }
+                epoch_loss += step_loss;
+                epoch_count += cur_bs;
+                total_tokens_trained += step_tokens;
+                last_lr = lr;
+                last_grad_norm = grad_norm;
+            } else {
 
             for (size_t wid = 0; wid < num_grad_workers; ++wid) {
                 auto& ws_st = wstates[wid];
@@ -7681,6 +8040,8 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
             });
             bump_weights_version();
 
+            } // end else (CPU/GEMM path)
+
             const size_t step_in_ep = (b_start / batch_size) + 1;
             if (steps_per_epoch >= 16) {
                 auto now = std::chrono::steady_clock::now();
@@ -7756,6 +8117,11 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
             last_print = now;
         }
         if (early_stopped) break;
+    }
+
+    if (use_cuda_res) {
+        // Sync latest trained weights from GPU 0 back to CPU before checkpoint restore & saving .lai
+        cuda_download_all_weights(0);
     }
 
     // Guard against silently rolling back to an underfit early checkpoint on disjoint factual Q&A.

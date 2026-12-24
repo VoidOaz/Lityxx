@@ -1149,7 +1149,7 @@ class LityxVM {
         exit: (code = 0) => process.exit(Number(code) || 0),
       },
       lai: (() => {
-        const LAI_FAST_REV = '20.2.11-lai1';
+        const LAI_FAST_REV = '20.2.12-lai1';
         const findFastBin = () => {
           const name = process.platform === 'win32' ? 'lx-fast.exe' : 'lx-fast';
           const bundled = path.join(__dirname, name);
@@ -2325,7 +2325,7 @@ if (require.main === module) {
       const rev = fs.existsSync(revFile) ? fs.readFileSync(revFile, 'utf8').trim() : '';
       const fast = fs.existsSync(bundled)
         ? bundled
-        : (fs.existsSync(homeBin) && rev === '20.2.11-lai1' ? homeBin : '');
+        : (fs.existsSync(homeBin) && rev === '20.2.12-lai1' ? homeBin : '');
       if (fast) {
         const res = spawnSync(fast, ['run', 'test', modelPath], { stdio: 'inherit' });
         process.exit(res.status || 0);
@@ -2346,7 +2346,7 @@ if (require.main === module) {
     const rev = fs.existsSync(revFile) ? fs.readFileSync(revFile, 'utf8').trim() : '';
     const fast = fs.existsSync(bundled)
       ? bundled
-      : (fs.existsSync(homeBin) && rev === '20.2.11-lai1' ? homeBin : '');
+      : (fs.existsSync(homeBin) && rev === '20.2.12-lai1' ? homeBin : '');
     if (fast) {
       const res = spawnSync(fast, ['runai', modelPath], { stdio: 'inherit' });
       process.exit(res.status || 0);
