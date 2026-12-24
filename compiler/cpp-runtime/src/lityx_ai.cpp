@@ -5939,8 +5939,8 @@ std::vector<AutoHyperParams> LityxNeuralEngine::build_search_candidates(const Da
             {6, 256, 8, 5, 2, 448,  3584, "pro-6L"},
         };
         if (hw_.gpu_count > 0) {
-            archs.push_back({6, 320, 8, 8, 3, 512, 4096, "gpu-6L"});
-            archs.push_back({8, 384, 8, 8, 3, 576, 4096, "gpu-8L"});
+            // Keep medium-tier GPU candidate under the 15M SSD-ckpt spill threshold for fast training on 1.5k-4k rows
+            archs.push_back({6, 320, 8, 5, 2, 448, 3584, "gpu-6L"});
         }
     } else {
         archs = {
@@ -6305,8 +6305,20 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
         for (size_t sr = 0; sr < sys_reps; ++sr) corpus.push_back(system_prompt_);
     }
     uint32_t probe_vocab = round1.front().target_vocab;
+    std::cout << "[AutoML] Searching " << out_candidates_evaluated
+              << " configs (Stage-2: " << round1.size()
+              << ", Stage-3: " << out_finalists_probed << ") on "
+              << (hw_.gpu_count > 0 ? (std::to_string(hw_.gpu_count) + " GPU(s) dedicated") : (std::to_string(hw_.cpu_threads) + " CPU thread(s)"))
+              << "...\n";
+    std::cout << "[AutoML] Building probe BPE tokenizer (vocab=" << probe_vocab
+              << ", corpus=" << corpus.size() << " texts)...\n";
+    std::cout.flush();
+    auto bpe_t0 = std::chrono::steady_clock::now();
     BpeTokenizer probe_tok;
     probe_tok.train(corpus, probe_vocab);
+    double bpe_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - bpe_t0).count();
+    std::cout << "[AutoML] Probe BPE ready in " << std::fixed << std::setprecision(1) << bpe_sec << "s.\n";
+    std::cout.flush();
 
     // Deterministic representative split for uncontaminated tournament scoring
     const size_t pool_limit = std::min<size_t>(dataset.size(), 2000);
@@ -6317,8 +6329,8 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
     std::mt19937_64 sp_rng(777123ULL);
     std::shuffle(idxs.begin(), idxs.end(), sp_rng);
 
-    const size_t val_n = std::max<size_t>(4, std::min<size_t>(hw_.gpu_count == 0 ? 24U : 32U, idxs.size() / 6));
-    const size_t tr_n = std::min<size_t>(hw_.gpu_count == 0 ? 64U : 96U, idxs.size() - val_n);
+    const size_t val_n = std::max<size_t>(4, std::min<size_t>(hw_.gpu_count == 0 ? 24U : 16U, idxs.size() / 6));
+    const size_t tr_n = std::min<size_t>(hw_.gpu_count == 0 ? 64U : 48U, idxs.size() - val_n);
 
     struct ProbeSeq {
         std::vector<uint32_t> tok;
@@ -6351,14 +6363,25 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
         return round1.front();
     }
 
-    // Parallel probe evaluator distributed across ALL GPUs (wid < G) + CPU workers
-    auto evaluate_probe_group = [&](std::vector<AutoHyperParams>& group, int probe_epochs, uint64_t seed_salt)
+    // Parallel probe evaluator: use dedicated GPU workers when GPUs are present so slow
+    // single-core CPU threads never stall the tournament barrier on large GPU candidates.
+    auto evaluate_probe_group = [&](std::vector<AutoHyperParams>& group, int probe_epochs, uint64_t seed_salt, const char* stage_label)
         -> std::vector<double> {
         std::vector<double> scores(group.size(), std::numeric_limits<double>::max());
         std::atomic<size_t> next_cand{0};
+        std::atomic<size_t> done_cand{0};
+        std::mutex log_mtx;
+        auto& cluster_ref = GpuCluster::instance();
+        const size_t active_gpu_cnt = cluster_ref.device_count();
+        std::cout << "[AutoML] " << stage_label << ": probing " << group.size()
+                  << " candidate(s) x " << probe_epochs << " ep ("
+                  << tr_seqs.size() << " train / " << val_seqs.size() << " val seqs)...\n";
+        std::cout.flush();
         auto worker_fn = [&](size_t wid, size_t /*nthreads*/) {
             auto& cluster = GpuCluster::instance();
-            GpuCluster::GpuDevice* dev = (wid < cluster.device_count()) ? cluster.device_at(wid) : nullptr;
+            const size_t gcnt = cluster.device_count();
+            if (gcnt > 0 && wid >= gcnt) return;
+            GpuCluster::GpuDevice* dev = (wid < gcnt) ? cluster.device_at(wid) : nullptr;
             struct TlsClear {
                 ~TlsClear() { g_tls_gpu_ctx = {}; }
             } tls_clear;
@@ -6366,6 +6389,7 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
             while (true) {
                 size_t fi = next_cand.fetch_add(1, std::memory_order_relaxed);
                 if (fi >= group.size()) break;
+                auto cand_t0 = std::chrono::steady_clock::now();
 
                 auto& f = group[fi];
                 LityxNeuralEngine probe_eng("probe", "fast", false);
@@ -6472,10 +6496,22 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
                 // so micro-probes do not favor underpowered generic-bigram models.
                 const double tr_w = (dataset.size() <= 5000) ? 0.50 : 0.35;
                 scores[fi] = ((1.0 - tr_w) * val_loss) + (tr_w * tr_loss) + (0.08 * f.probe_gap) + (0.06 * f.analytic_score);
+                double cand_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - cand_t0).count();
+                size_t finished = done_cand.fetch_add(1, std::memory_order_relaxed) + 1;
+                {
+                    std::lock_guard<std::mutex> lk(log_mtx);
+                    std::cout << "[AutoML]   [" << finished << "/" << group.size() << "] " << f.tag
+                              << " | tr=" << std::fixed << std::setprecision(3) << tr_loss
+                              << " val=" << val_loss
+                              << " (" << std::setprecision(1) << cand_sec << "s)"
+                              << (dev ? (" [GPU" + std::to_string(dev->global_index) + "]") : " [CPU]")
+                              << "\n";
+                    std::cout.flush();
+                }
             }
         };
 
-        if (pool_ && group.size() > 1) {
+        if (pool_ && group.size() > 1 && active_gpu_cnt != 1) {
             BlasSingleThreadGuard blas_guard(pool_->thread_count() > 1);
             pool_->run_per_thread(worker_fn);
         } else {
@@ -6484,15 +6520,17 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
         return scores;
     };
 
-    // Stage 2: Parallel 3-epoch micro-probe on Top 8 diverse candidates
-    std::vector<double> r1_scores = evaluate_probe_group(round1, 3, 0xABCDEF1234ULL);
+    // Stage 2: Parallel micro-probe on Top diverse candidates (2 ep on GPU, 3 ep on CPU)
+    const int stage2_ep = (hw_.gpu_count > 0) ? 2 : 3;
+    const int stage3_ep = (hw_.gpu_count > 0) ? 3 : 6;
+    std::vector<double> r1_scores = evaluate_probe_group(round1, stage2_ep, 0xABCDEF1234ULL, "Stage-2");
     std::vector<size_t> order_r1(round1.size());
     std::iota(order_r1.begin(), order_r1.end(), 0);
     std::sort(order_r1.begin(), order_r1.end(), [&](size_t a, size_t b) {
         return r1_scores[a] < r1_scores[b];
     });
 
-    // Stage 3: Deep 6-epoch validation probe on Top 3 finalists from Stage 2
+    // Stage 3: Deeper validation probe on Top 3 finalists from Stage 2
     std::vector<AutoHyperParams> finalists;
     const size_t finalist_k = std::min<size_t>(3, order_r1.size());
     finalists.reserve(finalist_k);
@@ -6501,7 +6539,7 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
     }
     out_finalists_probed = finalists.size();
 
-    std::vector<double> r2_scores = evaluate_probe_group(finalists, 6, 0xF1EA571234ULL);
+    std::vector<double> r2_scores = evaluate_probe_group(finalists, stage3_ep, 0xF1EA571234ULL, "Stage-3");
     size_t best_idx = 0;
     double best_score = std::numeric_limits<double>::max();
     for (size_t fi = 0; fi < finalists.size(); ++fi) {
@@ -6554,6 +6592,12 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
         uint32_t pool_threads = std::max(hw_.cpu_threads, hw_.gpu_count);
         pool_ = std::make_unique<ThreadPool>(pool_threads);
     }
+
+    std::cout << "[Lityx AI] Hardware probed: " << hw_.cpu_threads << " CPU thread(s), "
+              << hw_.gpu_count << " GPU(s)"
+              << (hw_.gpu_count > 0 ? (" [" + hw_.gpu_backend + "]") : "")
+              << ". Loading dataset...\n";
+    std::cout.flush();
 
     std::string err;
     std::vector<TrainingExample> user_dataset;
@@ -6743,6 +6787,9 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
             const size_t sys_reps = std::min<size_t>(12, std::max<size_t>(2, (train_indices.size() + 199) / 200));
             for (size_t sr = 0; sr < sys_reps; ++sr) corpus.push_back(system_prompt_);
         }
+        std::cout << "[Lityx AI] Selected [" << hp.tag << "] — training BPE tokenizer (vocab="
+                  << hp.target_vocab << ", corpus=" << corpus.size() << " texts)...\n";
+        std::cout.flush();
         tokenizer_.train(corpus, hp.target_vocab);
         if (!bpe_cache_path.empty()) {
             static std::atomic<uint64_t> bpe_tmp_seq{0};
@@ -6841,6 +6888,10 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
 
     size_t num_sequences = 0;
     size_t tokens_per_epoch = 0;
+
+    std::cout << "[Lityx AI] Tokenizing " << train_indices.size() << " training rows"
+              << (compact_mode ? " (compact CSR)" : "") << "...\n";
+    std::cout.flush();
 
     if (!compact_mode) {
         std::vector<SampleGroup> raw_samples(train_indices.size());
@@ -7040,7 +7091,11 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
 
     const std::string& effective_out_lai = resolved_out;
     const uint64_t f32_param_bytes = params * 4ULL;
-    const size_t num_grad_workers = std::max<size_t>(1, std::min<size_t>(num_workers, std::max<size_t>(1, batch_size)));
+    const size_t gpu_workers = std::min<size_t>(num_workers, hw_.gpu_count);
+    // Avoid letting slow single-core CPU workers stall multi-GPU barriers on heavy models (>= 2.5M params)
+    const bool pure_multi_gpu = (gpu_workers > 0 && params >= 2500000ULL);
+    const size_t eff_train_workers = pure_multi_gpu ? gpu_workers : num_workers;
+    const size_t num_grad_workers = std::max<size_t>(1, std::min<size_t>(eff_train_workers, std::max<size_t>(1, batch_size)));
     const uint64_t worker_grad_bytes = static_cast<uint64_t>(num_grad_workers) * f32_param_bytes;
     const uint64_t optimizer_ram_bytes = f32_param_bytes * 5ULL + worker_grad_bytes; // w + g + m + v + ema + worker grads
     const uint64_t ram_budget_bytes = (hw_.ram_free_mb > 0 ? hw_.ram_free_mb : 2048ULL) * 1024ULL * 1024ULL;
@@ -7133,16 +7188,18 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     std::cout << " Architecture : " << cfg_.n_layers << "L | d=" << cfg_.d_model
               << " | heads=" << cfg_.n_heads << " | ff=" << cfg_.d_ff
               << " | vocab=" << cfg_.vocab_size << " | params=" << params << "\n";
-    const size_t gpu_workers = std::min<size_t>(num_workers, hw_.gpu_count);
     std::cout << " CPU / Cores  : " << hw_.cpu_brand << " (" << hw_.cpu_physical_cores << "C / "
               << hw_.cpu_threads << "T"
               << (hw_.cpu_ghz > 0.1 ? ([&]() { std::ostringstream gs; gs << " @ " << std::fixed << std::setprecision(2) << hw_.cpu_ghz << " GHz"; return gs.str(); }()) : "")
               << ")" << (hw_.avx2_supported ? (hw_.fma_supported ? " [AVX2+FMA]" : " [AVX2]") : (hw_.neon_supported ? " [NEON]" : "")) << "\n";
     if (hw_.gpu_count > 0) {
+        const char* cluster_mode = pure_multi_gpu
+            ? (hw_.gpu_count >= 2 ? "Multi-GPU Dedicated" : "GPU Dedicated")
+            : (hw_.gpu_count >= 2 ? "Multi-GPU + CPU Hybrid" : "GPU + CPU Hybrid");
         std::cout << " GPU Cluster  : " << hw_.gpu_count << " device(s) active [" << hw_.gpu_backend
                   << "] | Total VRAM " << std::fixed << std::setprecision(1)
                   << (static_cast<double>(hw_.total_gpu_vram_mb) / 1024.0) << " GB | Mode: "
-                  << (hw_.gpu_count >= 2 ? "Multi-GPU + CPU Hybrid" : "GPU + CPU Hybrid") << "\n";
+                  << cluster_mode << "\n";
         for (const auto& g : hw_.gpus) {
             std::cout << "   [GPU " << g.global_index << "]   : " << g.name
                       << " (" << g.backend << ", " << g.compute_units << " CUs, "
@@ -7154,8 +7211,13 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     } else {
         std::cout << " GPU Cluster  : None (running Multi-Core CPU AVX2/BLAS Hybrid)\n";
     }
+    const size_t cpu_grad_workers = (num_grad_workers > gpu_workers) ? (num_grad_workers - gpu_workers) : 0ULL;
     std::cout << " Engine Math  : " << hw_.blas_backend
-              << (gpu_workers > 0 ? (" + " + hw_.gpu_backend + " (" + std::to_string(gpu_workers) + " GPU + " + std::to_string(num_workers) + " workers)") : "") << "\n";
+              << (gpu_workers > 0
+                  ? (" + " + hw_.gpu_backend + " (" + std::to_string(gpu_workers) + " GPU"
+                     + (pure_multi_gpu ? " dedicated" : (" + " + std::to_string(cpu_grad_workers) + " CPU"))
+                     + " workers)")
+                  : "") << "\n";
     std::cout << " RAM & SSD    : RAM " << std::fixed << std::setprecision(1)
               << (static_cast<double>(hw_.ram_free_mb) / 1024.0) << "/" << (static_cast<double>(hw_.ram_total_mb) / 1024.0) << " GB | "
               << hw_.storage_type << " " << hw_.storage_free_gb << " GB free"

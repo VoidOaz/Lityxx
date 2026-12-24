@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Lityx (LAI1) Kaggle / Linux Installer — pulls from https://github.com/VoidOaz/Lityx
+# Lityx (LAI1) Kaggle / Linux Installer — pulls from https://github.com/VoidOaz/Lityxx
 # Auto-enables all available CUDA GPUs (e.g. 2x T4 on Kaggle) + CPU AVX2+FMA hybrid (incl. i5-13420H).
 
-REPO_URL="https://github.com/VoidOaz/Lityx.git"
-REPO_API="https://api.github.com/repos/VoidOaz/Lityx/releases/latest"
+REPO_URL="https://github.com/VoidOaz/Lityxx.git"
+REPO_API="https://api.github.com/repos/VoidOaz/Lityxx/releases/latest"
 LITYX_ROOT="/opt/lityx"
 LX_HOME="${HOME}/.lityx"
 WORKDIR="$(mktemp -d)"
@@ -139,6 +139,9 @@ export LITYX_EXT_ROOT="$LITYX_ROOT"
 if [[ -n "$CUDA_LD" ]]; then
   export LD_LIBRARY_PATH="$CUDA_LD\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 fi
+if command -v stdbuf >/dev/null 2>&1; then
+  exec stdbuf -oL -eL "$LITYX_ROOT/lx-fast" "\$@"
+fi
 exec "$LITYX_ROOT/lx-fast" "\$@"
 EOF
 chmod +x /usr/local/bin/lx
@@ -147,6 +150,7 @@ echo "[Lityx] Installed successfully at /usr/local/bin/lx"
 echo "[Lityx] Running hardware probe via Lityx (lai.hw() / lai.devices())..."
 cat > "$WORKDIR/hw_check.lx" <<'LXEOF'
 package hw_check;
+import lai;
 print("HW: " + lai.hw());
 print("DEVICES: " + lai.devices());
 LXEOF
