@@ -1475,17 +1475,19 @@ void* lx_cuda_create(
             if (!alloc_dev(&ac.drop_ffn, BT * F)) goto fail;
         }
     }
-    const char* cuda_verb = std::getenv("LITYX_CUDA_VERBOSE");
-    if (cuda_verb && cuda_verb[0] == '1') {
-        if (ctx->use_amp) {
-            std::printf("[CUDA] AMP FP16 Tensor Core enabled on %d GPU(s) (sm_%d%d) [FP32 master weights/norms/softmax/AdamW]\n",
-                        ctx->n_gpus, ctx->min_cc_major, ctx->min_cc_minor);
-        } else {
-            std::printf("[CUDA] FP32 Exact GEMM mode on %d GPU(s) (sm_%d%d)%s\n",
-                        ctx->n_gpus, ctx->min_cc_major, ctx->min_cc_minor,
-                        force_fp32 ? " [LITYX_CUDA_FP32=1]" : "");
+    {
+        const char* cuda_verb = std::getenv("LITYX_CUDA_VERBOSE");
+        if (cuda_verb && cuda_verb[0] == '1') {
+            if (ctx->use_amp) {
+                std::printf("[CUDA] AMP FP16 Tensor Core enabled on %d GPU(s) (sm_%d%d) [FP32 master weights/norms/softmax/AdamW]\n",
+                            ctx->n_gpus, ctx->min_cc_major, ctx->min_cc_minor);
+            } else {
+                std::printf("[CUDA] FP32 Exact GEMM mode on %d GPU(s) (sm_%d%d)%s\n",
+                            ctx->n_gpus, ctx->min_cc_major, ctx->min_cc_minor,
+                            force_fp32 ? " [LITYX_CUDA_FP32=1]" : "");
+            }
+            std::fflush(stdout);
         }
-        std::fflush(stdout);
     }
     return ctx;
 

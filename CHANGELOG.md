@@ -2,6 +2,11 @@
 
 All notable changes to the **Lityx** programming language and **`LAI1`** neural engine are documented in this file.
 
+## [20.2.21-lai1] - 2026-12-25
+### Fixed
+- **CUDA (`nvcc`) build error**: wrapped `cuda_verb` declaration inside a scoped block in `lx_cuda_create` (`lityx_cuda_trainer.cu`) so `goto fail;` jumps never bypass variable initialization (`63` errors fixed).
+- **GCC 13 warning**: pre-reserved `archs` in `build_search_candidates` (`lityx_ai.cpp`) to silence the `-Wnonnull` diagnostic on `std::vector::_M_assign_aux`.
+
 ## [20.2.20-lai1] - 2026-12-25
 ### Fixed
 - **AutoML Stage-2 diversity collapse**: rotated Pass 1 across all 3 regularization buckets (`light/crisp`, `balanced/anti-mem`, `strict/ultra`) and guaranteed underrepresented `(reg, lr)` strata so Stage-2 no longer selects almost all `anti-mem` configs.

@@ -1,0 +1,350 @@
+[Lityx] Preparing directories...
+[Lityx] Cloning https://github.com/VoidOaz/Lityxx.git ...
+[Lityx] Extracting repository VSIX: Lityx-20.0.0.vsix
+[Lityx] Compiling native lx-fast with g++ (-O3 -funroll-loops)...
+[Lityx] Compiling resident Multi-GPU CUDA engine (liblityx_cuda.so) with /usr/local/cuda/bin/nvcc -arch=sm_75...
+[Lityx] Installed successfully at /usr/local/bin/lx
+[Lityx] Running hardware probe via Lityx (lai.hw() / lai.devices())...
+HW: {"cpu_brand":"GenuineIntel CPU","cpu_physical_cores":2,"cpu_threads":4,"cpu_ghz":2.00,"blas_backend":"OpenBLAS + AVX2+FMA","avx2":true,"fma":true,"neon":false,"ram_total_mb":32098,"ram_free_mb":25000,"storage_type":"SSD","storage_free_gb":19.50,"cuda_driver":true,"hip_driver":true,"opencl_driver":true,"gpu_count":2,"gpu_backend":"CUDA/cuBLAS","total_gpu_vram_mb":29822,"gpus":[{"index":0,"backend":"CUDA/cuBLAS","name":"Tesla T4","vendor":"NVIDIA","compute_units":40,"vram_free_mb":14794,"vram_total_mb":14911,"score":60.00},{"index":1,"backend":"CUDA/cuBLAS","name":"Tesla T4","vendor":"NVIDIA","compute_units":40,"vram_free_mb":14794,"vram_total_mb":14911,"score":60.00}]}
+DEVICES: [{"api":"CUDA/cuBLAS","name":"Tesla T4","memory_bytes":15635316736,"compute_units":40,"is_gpu":true},{"api":"CUDA/cuBLAS","name":"Tesla T4","memory_bytes":15635316736,"compute_units":40,"is_gpu":true},{"api":"CPU","name":"GenuineIntel CPU","memory_bytes":33657192448,"compute_units":4,"is_gpu":false}]
+Cloning into '/tmp/tmp.EZIckE5VP5/repo'...
+Cloning into '/tmp/tmp.hXMBNBXfks/repo'...
+In file included from /usr/include/c++/13/algorithm:60,
+                 from /opt/lityx/compiler/cpp-vm/lityx_fast_vm.cpp:11:
+In static member function ‘static _Up* std::__copy_move<_IsMove, true, std::random_access_iterator_tag>::__copy_m(_Tp*, _Tp*, _Up*) [with _Tp = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec; _Up = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec; bool _IsMove = false]’,
+    inlined from ‘_OI std::__copy_move_a2(_II, _II, _OI) [with bool _IsMove = false; _II = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*; _OI = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*]’ at /usr/include/c++/13/bits/stl_algobase.h:506:30,
+    inlined from ‘_OI std::__copy_move_a1(_II, _II, _OI) [with bool _IsMove = false; _II = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*; _OI = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*]’ at /usr/include/c++/13/bits/stl_algobase.h:533:42,
+    inlined from ‘_OI std::__copy_move_a(_II, _II, _OI) [with bool _IsMove = false; _II = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*; _OI = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*]’ at /usr/include/c++/13/bits/stl_algobase.h:540:31,
+    inlined from ‘_OI std::copy(_II, _II, _OI) [with _II = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*; _OI = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*]’ at /usr/include/c++/13/bits/stl_algobase.h:633:7,
+    inlined from ‘void std::vector<_Tp, _Alloc>::_M_assign_aux(_ForwardIterator, _ForwardIterator, std::forward_iterator_tag) [with _ForwardIterator = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*; _Tp = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec; _Alloc = std::allocator<lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec>]’ at /usr/include/c++/13/bits/vector.tcc:336:19:
+/usr/include/c++/13/bits/stl_algobase.h:437:30: warning: argument 1 null where non-null expected [-Wnonnull]
+  437 |             __builtin_memmove(__result, __first, sizeof(_Tp) * _Num);
+      |             ~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/usr/include/c++/13/bits/stl_algobase.h:437:30: note: in a call to built-in function ‘void* __builtin_memmove(void*, const void*, long unsigned int)’
+In static member function ‘static _Up* std::__copy_move<_IsMove, true, std::random_access_iterator_tag>::__copy_m(_Tp*, _Tp*, _Up*) [with _Tp = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec; _Up = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec; bool _IsMove = false]’,
+    inlined from ‘_OI std::__copy_move_a2(_II, _II, _OI) [with bool _IsMove = false; _II = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*; _OI = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*]’ at /usr/include/c++/13/bits/stl_algobase.h:506:30,
+    inlined from ‘_OI std::__copy_move_a1(_II, _II, _OI) [with bool _IsMove = false; _II = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*; _OI = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*]’ at /usr/include/c++/13/bits/stl_algobase.h:533:42,
+    inlined from ‘_OI std::__copy_move_a(_II, _II, _OI) [with bool _IsMove = false; _II = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*; _OI = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*]’ at /usr/include/c++/13/bits/stl_algobase.h:540:31,
+    inlined from ‘_OI std::copy(_II, _II, _OI) [with _II = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*; _OI = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*]’ at /usr/include/c++/13/bits/stl_algobase.h:633:7,
+    inlined from ‘void std::vector<_Tp, _Alloc>::_M_assign_aux(_ForwardIterator, _ForwardIterator, std::forward_iterator_tag) [with _ForwardIterator = const lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec*; _Tp = lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec; _Alloc = std::allocator<lityx::ai::LityxNeuralEngine::build_search_candidates(const lityx::ai::DatasetStats&) const::ArchSpec>]’ at /usr/include/c++/13/bits/vector.tcc:341:15:
+/usr/include/c++/13/bits/stl_algobase.h:437:30: warning: argument 1 null where non-null expected [-Wnonnull]
+  437 |             __builtin_memmove(__result, __first, sizeof(_Tp) * _Num);
+      |             ~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/usr/include/c++/13/bits/stl_algobase.h:437:30: note: in a call to built-in function ‘void* __builtin_memmove(void*, const void*, long unsigned int)’
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1371): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!cuda_ok(cudaSetDevice(g))) { goto fail; }
+                                            ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1372): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (cublasCreate_v2(&gs.handle) != CUBLAS_STATUS_SUCCESS) { goto fail; }
+                                                                      ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1402): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_W, ctx->total_params)) goto fail;
+                                                      ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1403): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_G, ctx->total_params)) goto fail;
+                                                      ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1405): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&gs.d_M, ctx->total_params)) goto fail;
+                                                          ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1406): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&gs.d_V, ctx->total_params)) goto fail;
+                                                          ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1407): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&gs.d_WD_mask, ctx->total_params)) goto fail;
+                                                                ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1409): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+                  if (!alloc_dev(&gs.d_EMA, ctx->total_params)) goto fail;
+                                                                ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1412): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+                  if (!alloc_dev(&gs.d_G_peer, ctx->total_params)) goto fail;
+                                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1414): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!cuda_ok(cudaMemset(gs.d_M, 0, ctx->total_params * sizeof(float)))) goto fail;
+                                                                                      ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1415): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!cuda_ok(cudaMemset(gs.d_V, 0, ctx->total_params * sizeof(float)))) goto fail;
+                                                                                      ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1416): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!cuda_ok(cudaMemcpy(gs.d_WD_mask, ctx->h_wd_mask.data(), ctx->total_params * sizeof(float), cudaMemcpyHostToDevice))) goto fail;
+                                                                                                                                        ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1419): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_rope_cos, rope_sz)) goto fail;
+                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1420): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_rope_sin, rope_sz)) goto fail;
+                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1421): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!cuda_ok(cudaMemcpy(gs.d_rope_cos, rope_cos, rope_sz * sizeof(float), cudaMemcpyHostToDevice))) goto fail;
+                                                                                                              ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1422): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!cuda_ok(cudaMemcpy(gs.d_rope_sin, rope_sin, rope_sz * sizeof(float), cudaMemcpyHostToDevice))) goto fail;
+                                                                                                              ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1424): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_tokens, BT)) goto fail;
+                                            ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1425): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_lens, static_cast<size_t>(max_micro_bs))) goto fail;
+                                                                         ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1426): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_plens, static_cast<size_t>(max_micro_bs))) goto fail;
+                                                                          ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1427): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_loss_mask, BT)) goto fail;
+                                               ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1428): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_pos_w, BT)) goto fail;
+                                           ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1429): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_seq_total_w, static_cast<size_t>(max_micro_bs))) goto fail;
+                                                                                ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1430): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_loss, 1)) goto fail;
+                                         ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1432): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_x, BT * D)) goto fail;
+                                           ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1433): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_emb_drop, BT * D)) goto fail;
+                                                  ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1434): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_attn_proj, BT * D)) goto fail;
+                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1435): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_ffn_out, BT * D)) goto fail;
+                                                 ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1436): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_x_before_final, BT * D)) goto fail;
+                                                        ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1437): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_x_final, BT * D)) goto fail;
+                                                 ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1438): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_inv_rms_final, BT)) goto fail;
+                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1439): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_logits, BT * V)) goto fail;
+                                                ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1440): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_d_logits, BT * V)) goto fail;
+                                                  ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1441): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_dx_final, BT * D)) goto fail;
+                                                  ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1442): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_dx, BT * D)) goto fail;
+                                            ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1443): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_d_x_mid, BT * D)) goto fail;
+                                                 ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1444): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_d_ffn_act, BT * F)) goto fail;
+                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1445): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_d_gate, BT * F)) goto fail;
+                                                ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1446): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_d_up, BT * F)) goto fail;
+                                              ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1447): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_d_x_norm2, BT * D)) goto fail;
+                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1448): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_d_ctx, BT * D)) goto fail;
+                                               ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1449): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_dq, BT * D)) goto fail;
+                                            ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1450): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_dk, BT * D)) goto fail;
+                                            ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1451): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_dv, BT * D)) goto fail;
+                                            ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1452): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_attn_lse, BT * H)) goto fail;
+                                                  ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1453): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_attn_rdot, BT * H)) goto fail;
+                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1454): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_rms_dw_partials, static_cast<size_t>(32) * D)) goto fail;
+                                                                              ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1455): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+          if (!alloc_dev(&gs.d_d_x_norm1, BT * D)) goto fail;
+                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1460): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.x_in, BT * D)) goto fail;
+                                                ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1461): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.x_norm1, BT * D)) goto fail;
+                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1462): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.inv_rms1, BT)) goto fail;
+                                                ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1463): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.q, BT * D)) goto fail;
+                                             ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1464): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.k, BT * D)) goto fail;
+                                             ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1465): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.v, BT * D)) goto fail;
+                                             ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1466): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.attn_ctx, BT * D)) goto fail;
+                                                    ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1467): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.drop_att, BT * D)) goto fail;
+                                                    ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1468): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.x_mid, BT * D)) goto fail;
+                                                 ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1469): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.x_norm2, BT * D)) goto fail;
+                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1470): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.inv_rms2, BT)) goto fail;
+                                                ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1471): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.gate, BT * F)) goto fail;
+                                                ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1472): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.up, BT * F)) goto fail;
+                                              ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1473): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.silu_gate, BT * F)) goto fail;
+                                                     ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1474): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.ffn_act, BT * F)) goto fail;
+                                                   ^
+
+/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu(1475): error: transfer of control bypasses initialization of:
+            variable "cuda_verb" (declared at line 1478)
+              if (!alloc_dev(&ac.drop_ffn, BT * F)) goto fail;
+                                                    ^
+
+63 errors detected in the compilation of "/opt/lityx/compiler/cpp-runtime/src/lityx_cuda_trainer.cu".
+[Lityx] WARNING: nvcc build failed; falling back to built-in CUDA/cuBLAS GEMM engine.

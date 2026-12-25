@@ -6102,6 +6102,7 @@ std::vector<AutoHyperParams> LityxNeuralEngine::build_search_candidates(const Da
 
     struct ArchSpec { uint32_t L, D, H, FF_mult_num, FF_mult_den, seq_cap, v_cap; const char* name; };
     std::vector<ArchSpec> archs;
+    archs.reserve(16);
     if (!is_auto) {
         ArchSpec a{3, 128, 4, 5, 2, 192, 640, "custom"};
         if (preset_ == "nano")        a = {2, 96,   4, 8,  3, 192,  640,  "nano"};
