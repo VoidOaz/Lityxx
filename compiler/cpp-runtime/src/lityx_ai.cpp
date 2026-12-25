@@ -5368,6 +5368,26 @@ static LITYX_TARGET_AVX2_FMA double vec_scale_norm_sq_avx2(float* dst, float sca
     return sum_sq;
 }
 
+static LITYX_TARGET_AVX2_FMA double vec_norm_sq_avx2(const float* src, size_t n) {
+    __m256d vacc = _mm256_setzero_pd();
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 v = _mm256_loadu_ps(src + i);
+        __m256d lo = _mm256_cvtps_pd(_mm256_castps256_ps128(v));
+        __m256d hi = _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1));
+        vacc = _mm256_fmadd_pd(lo, lo, vacc);
+        vacc = _mm256_fmadd_pd(hi, hi, vacc);
+    }
+    alignas(32) double tmp[4];
+    _mm256_storeu_pd(tmp, vacc);
+    double sum_sq = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    for (; i < n; ++i) {
+        double v = static_cast<double>(src[i]);
+        sum_sq += v * v;
+    }
+    return sum_sq;
+}
+
 static LITYX_TARGET_AVX2_FMA void softmax_probs_row_avx2(float* pr, size_t n) {
     float max_s = pr[0];
     size_t i = 1;
@@ -5442,15 +5462,16 @@ static LITYX_TARGET_AVX2_FMA void swiglu_bwd_avx2(
         __m256 vg = _mm256_loadu_ps(gate + i);
         __m256 vc = _mm256_max_ps(vneg, _mm256_min_ps(vpos, vg));
         __m256 vsig = _mm256_div_ps(vone, _mm256_add_ps(vone, exp256_ps(_mm256_sub_ps(vzero, vc))));
-        __m256 vdsilu = _mm256_mul_ps(vsig, _mm256_fmadd_ps(vg, _mm256_sub_ps(vone, vsig), vone));
+        __m256 vdsilu = _mm256_mul_ps(vsig, _mm256_fmadd_ps(vc, _mm256_sub_ps(vone, vsig), vone));
         __m256 vdf = _mm256_loadu_ps(d_ffn_act + i);
         _mm256_storeu_ps(d_up + i, _mm256_mul_ps(vdf, _mm256_loadu_ps(silu_gate + i)));
         _mm256_storeu_ps(d_gate + i, _mm256_mul_ps(_mm256_mul_ps(vdf, _mm256_loadu_ps(up + i)), vdsilu));
     }
     for (; i < n; ++i) {
         float g = gate[i];
-        float sig = 1.0f / (1.0f + std::exp(-std::max(-30.0f, std::min(30.0f, g))));
-        float dsilu_dg = sig * (1.0f + g * (1.0f - sig));
+        float gc = std::max(-30.0f, std::min(30.0f, g));
+        float sig = 1.0f / (1.0f + std::exp(-gc));
+        float dsilu_dg = sig * (1.0f + gc * (1.0f - sig));
         float df = d_ffn_act[i];
         d_up[i] = df * silu_gate[i];
         d_gate[i] = (df * up[i]) * dsilu_dg;
@@ -5650,6 +5671,18 @@ static inline double vec_scale_norm_sq_ps(float* dst, float scale, size_t n) {
     return sum_sq;
 }
 
+static inline double vec_norm_sq_ps(const float* src, size_t n) {
+#if LITYX_ENABLE_AVX2_FMA_KERNELS
+    if (use_avx2_fma_runtime()) return vec_norm_sq_avx2(src, n);
+#endif
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double v = static_cast<double>(src[i]);
+        sum_sq += v * v;
+    }
+    return sum_sq;
+}
+
 static inline void softmax_probs_row(float* pr, size_t n) {
     if (n == 0) return;
 #if LITYX_ENABLE_AVX2_FMA_KERNELS
@@ -5835,19 +5868,26 @@ double LityxNeuralEngine::forward_backward_seq(
             }
         }
 
-        // Vectorized Causal Multi-Head Self-Attention (O(T) row buffer)
+        // Vectorized Causal Multi-Head Self-Attention (O(T) row buffer, hoisted head pointers)
         std::memset(ac.attn_ctx.data(), 0, T * D * sizeof(float));
         for (size_t h = 0; h < H; ++h) {
+            const size_t h_off = h * HD;
+            const float* q_hbase = ac.q.data() + h_off;
+            const float* k_hbase = ac.k.data() + h_off;
+            const float* v_hbase = ac.v.data() + h_off;
+            float* out_hbase = ac.attn_ctx.data() + h_off;
             for (size_t t = 0; t < T; ++t) {
-                const float* qh = ac.q.data() + t * D + h * HD;
+                const float* qh = q_hbase + t * D;
                 float* pr = ws.attn_row_probs.data();
-                for (size_t s = 0; s <= t; ++s) {
-                    pr[s] = vec_dot_ps(qh, ac.k.data() + s * D + h * HD, HD) * attn_scale;
+                const float* ks = k_hbase;
+                for (size_t s = 0; s <= t; ++s, ks += D) {
+                    pr[s] = vec_dot_ps(qh, ks, HD) * attn_scale;
                 }
                 softmax_probs_row(pr, t + 1);
-                float* out_h = ac.attn_ctx.data() + t * D + h * HD;
-                for (size_t sp = 0; sp <= t; ++sp) {
-                    vec_fmadd_scalar_ps(out_h, ac.v.data() + sp * D + h * HD, pr[sp], HD);
+                float* out_h = out_hbase + t * D;
+                const float* vs = v_hbase;
+                for (size_t sp = 0; sp <= t; ++sp, vs += D) {
+                    vec_fmadd_scalar_ps(out_h, vs, pr[sp], HD);
                 }
             }
         }
@@ -6022,34 +6062,45 @@ double LityxNeuralEngine::forward_backward_seq(
         std::memset(ws.d_k.data(), 0, T * D * sizeof(float));
         std::memset(ws.d_v.data(), 0, T * D * sizeof(float));
 
-        // Recompute attention probabilities on the fly per (h, t) row (O(T) scratch memory)
+        // Recompute attention probabilities on the fly per (h, t) row (O(T) scratch memory, hoisted pointers)
         for (size_t h = 0; h < H; ++h) {
+            const size_t h_off = h * HD;
+            const float* q_hbase = ac.q.data() + h_off;
+            const float* k_hbase = ac.k.data() + h_off;
+            const float* v_hbase = ac.v.data() + h_off;
+            const float* dout_hbase = ws.d_ctx.data() + h_off;
+            float* dq_hbase = ws.d_q.data() + h_off;
+            float* dk_hbase = ws.d_k.data() + h_off;
+            float* dv_hbase = ws.d_v.data() + h_off;
             for (size_t t = 0; t < T; ++t) {
-                const float* d_outh = ws.d_ctx.data() + t * D + h * HD;
-                const float* qh = ac.q.data() + t * D + h * HD;
-                float* dqh = ws.d_q.data() + t * D + h * HD;
+                const float* d_outh = dout_hbase + t * D;
+                const float* qh = q_hbase + t * D;
+                float* dqh = dq_hbase + t * D;
                 float* pr = ws.attn_row_probs.data();
 
-                for (size_t s = 0; s <= t; ++s) {
-                    pr[s] = vec_dot_ps(qh, ac.k.data() + s * D + h * HD, HD) * attn_scale;
+                const float* ks = k_hbase;
+                for (size_t s = 0; s <= t; ++s, ks += D) {
+                    pr[s] = vec_dot_ps(qh, ks, HD) * attn_scale;
                 }
                 softmax_probs_row(pr, t + 1);
 
                 float row_dot = 0.0f;
-                for (size_t s = 0; s <= t; ++s) {
-                    const float* vh = ac.v.data() + s * D + h * HD;
-                    float* dvh = ws.d_v.data() + s * D + h * HD;
+                const float* vs = v_hbase;
+                float* dvs = dv_hbase;
+                for (size_t s = 0; s <= t; ++s, vs += D, dvs += D) {
                     float p = pr[s];
-                    float dp = vec_dot_ps(d_outh, vh, HD);
-                    vec_fmadd_scalar_ps(dvh, d_outh, p, HD);
+                    float dp = vec_dot_ps(d_outh, vs, HD);
+                    vec_fmadd_scalar_ps(dvs, d_outh, p, HD);
                     ws.d_probs[s] = dp;
                     row_dot += p * dp;
                 }
 
-                for (size_t s = 0; s <= t; ++s) {
+                ks = k_hbase;
+                float* dks = dk_hbase;
+                for (size_t s = 0; s <= t; ++s, ks += D, dks += D) {
                     float dscore = pr[s] * (ws.d_probs[s] - row_dot) * attn_scale;
-                    vec_fmadd_scalar_ps(dqh, ac.k.data() + s * D + h * HD, dscore, HD);
-                    vec_fmadd_scalar_ps(ws.d_k.data() + s * D + h * HD, qh, dscore, HD);
+                    vec_fmadd_scalar_ps(dqh, ks, dscore, HD);
+                    vec_fmadd_scalar_ps(dks, qh, dscore, HD);
                 }
             }
         }
@@ -7008,9 +7059,7 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
                             lr = f.peak_lr * (0.10f + 0.90f * 0.5f * (1.0f + std::cos(3.14159265f * prog)));
                         }
                         auto sq_sum = [](const std::vector<float>& g) -> double {
-                            double s = 0.0;
-                            for (float x : g) s += static_cast<double>(x) * static_cast<double>(x);
-                            return s;
+                            return vec_norm_sq_ps(g.data(), g.size());
                         };
                         double g_sq = sq_sum(d_tok) + sq_sum(d_rms_f);
                         for (size_t l = 0; l < probe_eng.cfg_.n_layers; ++l) {
@@ -7021,7 +7070,7 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
                         float g_norm = static_cast<float>(std::sqrt(g_sq)) * inv_bs;
                         float clip_lim = std::max(0.25f, f.grad_clip);
                         float g_scale = inv_bs * ((g_norm > clip_lim && std::isfinite(g_norm)) ? (clip_lim / g_norm) : 1.0f);
-                        if (!std::isfinite(g_norm)) continue;
+                        if (!std::isfinite(tr_loss_sum) || !std::isfinite(g_sq) || !std::isfinite(g_norm)) continue;
                         auto p_upd = [&](std::vector<float>& w, const std::vector<float>& g,
                                          std::vector<float>& m, std::vector<float>& v, float wd) {
                             adamw_ema_update_array(w.data(), g.data(), m.data(), v.data(), nullptr,
@@ -8374,6 +8423,43 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     for (uint32_t ep = 1; ep <= epochs; ++ep) {
         actual_epochs = ep;
         std::shuffle(order.begin(), order.end(), shuffle_rng);
+        // Mega-batch length bucketing for resident GPU batches cuts PAD waste dramatically
+        // while keeping mini-batch order randomized each epoch.
+        if (use_cuda_res && order.size() > batch_size * 2) {
+            auto seq_len_of = [&](size_t ridx) -> size_t {
+                if (!compact_mode) {
+                    const auto& sg = samples[ridx];
+                    return sg.variants.empty() ? 0 : sg.variants[0].tokens.size();
+                }
+                return static_cast<size_t>(csr_offsets[ridx + 1] - csr_offsets[ridx]);
+            };
+            const size_t mega = batch_size * 8;
+            for (size_t ms = 0; ms < order.size(); ms += mega) {
+                size_t me = std::min(order.size(), ms + mega);
+                std::sort(order.begin() + static_cast<std::ptrdiff_t>(ms),
+                          order.begin() + static_cast<std::ptrdiff_t>(me),
+                          [&](size_t a, size_t b) { return seq_len_of(a) < seq_len_of(b); });
+            }
+            const size_t n_full = order.size() / batch_size;
+            if (n_full > 1) {
+                std::vector<size_t> b_ids(n_full);
+                std::iota(b_ids.begin(), b_ids.end(), 0);
+                std::shuffle(b_ids.begin(), b_ids.end(), shuffle_rng);
+                std::vector<size_t> reordered;
+                reordered.reserve(order.size());
+                for (size_t bi : b_ids) {
+                    reordered.insert(reordered.end(),
+                                     order.begin() + static_cast<std::ptrdiff_t>(bi * batch_size),
+                                     order.begin() + static_cast<std::ptrdiff_t>((bi + 1) * batch_size));
+                }
+                if (n_full * batch_size < order.size()) {
+                    reordered.insert(reordered.end(),
+                                     order.begin() + static_cast<std::ptrdiff_t>(n_full * batch_size),
+                                     order.end());
+                }
+                order.swap(reordered);
+            }
+        }
         double epoch_loss = 0.0;
         size_t epoch_count = 0;
 
@@ -8568,10 +8654,6 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                             plen = samp.prompt_len;
                             tok_ptr = &samp.tokens;
                             if (!samp.loss_mask.empty()) mask_ptr = &samp.loss_mask;
-                            if (hp.prompt_drop > 0.001f && plen > 12 && ((seed & 1ULL) == 0)) {
-                                ws_st.scratch_tokens = samp.tokens;
-                                tok_ptr = &ws_st.scratch_tokens;
-                            }
                         } else {
                             const uint64_t off_b = csr_offsets[row_idx];
                             const uint64_t off_e = csr_offsets[row_idx + 1];
@@ -9745,11 +9827,7 @@ void LityxNeuralEngine::forward_step_kv(uint32_t token_id, uint32_t pos, KVCache
 
         matmul_nt(xb.data(), lw.w_gate.data(), gate.data(), 1, F, D, false, true, true, true);
         matmul_nt(xb.data(), lw.w_up.data(), up.data(), 1, F, D, false, true, true, true);
-        for (size_t i = 0; i < F; ++i) {
-            float g = gate[i];
-            float sig = 1.0f / (1.0f + std::exp(-std::max(-30.0f, std::min(30.0f, g))));
-            ffn_in[i] = (g * sig) * up[i];
-        }
+        swiglu_fwd_vec(gate.data(), up.data(), nullptr, ffn_in.data(), F);
         matmul_nt(ffn_in.data(), lw.w_down.data(), ffn_out.data(), 1, D, F, false, true, true, true);
         vec_fmadd_scalar_ps(x.data(), ffn_out.data(), 1.0f, D);
     }
@@ -9760,6 +9838,103 @@ void LityxNeuralEngine::forward_step_kv(uint32_t token_id, uint32_t pos, KVCache
     logits_out.resize(V);
     matmul_nt(xb.data(), tok_emb_.data(), logits_out.data(), 1, V, D, false, true, true, true);
     cache.cur_len = pos + 1;
+}
+
+void LityxNeuralEngine::forward_prefill_kv(
+    const std::vector<uint32_t>& prompt_ids, KVCache& cache, std::vector<float>& logits_out
+) {
+    const size_t P = std::min<size_t>(prompt_ids.size(), cache.max_len);
+    if (P == 0) return;
+    if (P == 1) {
+        forward_step_kv(prompt_ids[0], 0, cache, logits_out);
+        return;
+    }
+    const size_t D = cfg_.d_model;
+    const size_t H = cfg_.n_heads;
+    const size_t HD = D / H;
+    const size_t HALF = HD / 2;
+    const size_t F = cfg_.d_ff;
+    const size_t V = cfg_.vocab_size;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+    std::vector<float> x(P * D), xb(P * D), q(P * D), ctx(P * D), attn_out(P * D);
+    std::vector<float> gate(P * F), up(P * F), ffn_in(P * F), ffn_out(P * D), probs(P);
+
+    for (size_t t = 0; t < P; ++t) {
+        uint32_t tid = prompt_ids[t] < V ? prompt_ids[t] : 0;
+        std::memcpy(x.data() + t * D, tok_emb_.data() + static_cast<size_t>(tid) * D, D * sizeof(float));
+    }
+
+    for (size_t l = 0; l < cfg_.n_layers; ++l) {
+        const auto& lw = layers_[l];
+        float* k_dst = cache.k[l].data();
+        float* v_dst = cache.v[l].data();
+
+        for (size_t t = 0; t < P; ++t) {
+            float dummy_inv = 1.0f;
+            rmsnorm_fwd_row(x.data() + t * D, lw.rms_att.data(), xb.data() + t * D, D, cfg_.norm_eps, dummy_inv);
+        }
+        matmul_nt(xb.data(), lw.wq.data(), q.data(), P, D, D, false, true, true, true);
+        matmul_nt(xb.data(), lw.wk.data(), k_dst, P, D, D, false, true, true, true);
+        matmul_nt(xb.data(), lw.wv.data(), v_dst, P, D, D, false, true, true, true);
+
+        for (size_t t = 0; t < P; ++t) {
+            const float* cs = rope_cos_.data() + t * HALF;
+            const float* sn = rope_sin_.data() + t * HALF;
+            for (size_t h = 0; h < H; ++h) {
+                float* qh = q.data() + t * D + h * HD;
+                float* kh = k_dst + t * D + h * HD;
+                for (size_t i = 0; i < HALF; ++i) {
+                    float c = cs[i], s = sn[i];
+                    float q0 = qh[2 * i], q1 = qh[2 * i + 1];
+                    qh[2 * i] = q0 * c - q1 * s; qh[2 * i + 1] = q0 * s + q1 * c;
+                    float k0 = kh[2 * i], k1 = kh[2 * i + 1];
+                    kh[2 * i] = k0 * c - k1 * s; kh[2 * i + 1] = k0 * s + k1 * c;
+                }
+            }
+        }
+
+        std::memset(ctx.data(), 0, P * D * sizeof(float));
+        for (size_t h = 0; h < H; ++h) {
+            const size_t h_off = h * HD;
+            const float* q_hbase = q.data() + h_off;
+            const float* k_hbase = k_dst + h_off;
+            const float* v_hbase = v_dst + h_off;
+            float* out_hbase = ctx.data() + h_off;
+            for (size_t t = 0; t < P; ++t) {
+                const float* qh = q_hbase + t * D;
+                const float* ks = k_hbase;
+                for (size_t s = 0; s <= t; ++s, ks += D) {
+                    probs[s] = vec_dot_ps(qh, ks, HD) * attn_scale;
+                }
+                softmax_probs_row(probs.data(), t + 1);
+                float* out_h = out_hbase + t * D;
+                const float* vs = v_hbase;
+                for (size_t s = 0; s <= t; ++s, vs += D) {
+                    vec_fmadd_scalar_ps(out_h, vs, probs[s], HD);
+                }
+            }
+        }
+
+        matmul_nt(ctx.data(), lw.wo.data(), attn_out.data(), P, D, D, false, true, true, true);
+        vec_add_ps(x.data(), x.data(), attn_out.data(), P * D);
+
+        for (size_t t = 0; t < P; ++t) {
+            float dummy_inv = 1.0f;
+            rmsnorm_fwd_row(x.data() + t * D, lw.rms_ffn.data(), xb.data() + t * D, D, cfg_.norm_eps, dummy_inv);
+        }
+        matmul_nt(xb.data(), lw.w_gate.data(), gate.data(), P, F, D, false, true, true, true);
+        matmul_nt(xb.data(), lw.w_up.data(), up.data(), P, F, D, false, true, true, true);
+        swiglu_fwd_vec(gate.data(), up.data(), nullptr, ffn_in.data(), P * F);
+        matmul_nt(ffn_in.data(), lw.w_down.data(), ffn_out.data(), P, D, F, false, true, true, true);
+        vec_add_ps(x.data(), x.data(), ffn_out.data(), P * D);
+    }
+
+    float invf = 1.0f;
+    rmsnorm_fwd_row(x.data() + (P - 1) * D, rms_final_.data(), xb.data(), D, cfg_.norm_eps, invf);
+    logits_out.resize(V);
+    matmul_nt(xb.data(), tok_emb_.data(), logits_out.data(), 1, V, D, false, true, true, true);
+    cache.cur_len = static_cast<uint32_t>(P);
 }
 
 uint32_t LityxNeuralEngine::sample_next_token_utf8(
@@ -9774,7 +9949,8 @@ uint32_t LityxNeuralEngine::sample_next_token_utf8(
     uint64_t& rng_state,
     double* out_token_logp,
     std::vector<std::pair<float, uint32_t>>* cand_buf,
-    std::vector<uint32_t>* seen_buf
+    std::vector<uint32_t>* seen_buf,
+    std::vector<std::pair<uint32_t, float>>* saved_logits_buf
 ) const {
     const size_t V = logits.size();
     if (V == 0) return BpeTokenizer::TOK_EOS;
@@ -9792,12 +9968,12 @@ uint32_t LityxNeuralEngine::sample_next_token_utf8(
         if (!std::isfinite(lv)) lv = -1e9f;
     }
 
-    // 1. Suppress control tokens; block EOS/USER mid-UTF-8 character
+    // 1. Suppress control tokens; block EOS/USER mid-UTF-8 character or on the very first token
     if (BpeTokenizer::TOK_PAD < V) logits[BpeTokenizer::TOK_PAD] = -1e9f;
     if (BpeTokenizer::TOK_BOS < V) logits[BpeTokenizer::TOK_BOS] = -1e9f;
     if (BpeTokenizer::TOK_BOT < V) logits[BpeTokenizer::TOK_BOT] = -1e9f;
     if (BpeTokenizer::TOK_SEP < V) logits[BpeTokenizer::TOK_SEP] = -1e9f;
-    if (utf8_state > 0) {
+    if (utf8_state > 0 || generated.empty()) {
         if (BpeTokenizer::TOK_EOS < V) logits[BpeTokenizer::TOK_EOS] = -1e9f;
         if (BpeTokenizer::TOK_USER < V) logits[BpeTokenizer::TOK_USER] = -1e9f;
     }
@@ -9809,7 +9985,7 @@ uint32_t LityxNeuralEngine::sample_next_token_utf8(
         for (size_t v = 0; v < V; ++v) {
             uint32_t vid = static_cast<uint32_t>(v);
             if (vid == BpeTokenizer::TOK_EOS || vid == BpeTokenizer::TOK_USER) {
-                ++any_valid_count;
+                if (!generated.empty()) ++any_valid_count;
                 continue;
             }
             if (vid < BpeTokenizer::NUM_SPECIAL) continue;
@@ -9839,18 +10015,27 @@ uint32_t LityxNeuralEngine::sample_next_token_utf8(
         }
     }
 
-    // Compute clean pre-penalty log-partition so rollout confidence is not distorted by repeat penalty
+    // Compute clean pre-penalty log-partition so rollout confidence is not distorted by repeat penalty,
+    // recording only modified (id, orig_logit) entries to avoid a V-sized heap allocation per token.
     float max_clean = *std::max_element(logits.begin(), logits.end());
     double clean_log_z = static_cast<double>(max_clean);
-    std::vector<float> clean_logits_snap;
+    std::vector<std::pair<uint32_t, float>> local_saved;
+    auto& saved = saved_logits_buf ? *saved_logits_buf : local_saved;
+    saved.clear();
     if (out_token_logp != nullptr) {
         double sum_exp_clean = 0.0;
         for (float lv : logits) {
             if (lv > -1e8f) sum_exp_clean += std::exp(static_cast<double>(lv - max_clean));
         }
         clean_log_z = static_cast<double>(max_clean) + std::log(sum_exp_clean + 1e-12);
-        clean_logits_snap = logits;
     }
+    auto save_before_edit = [&](uint32_t tid) {
+        if (out_token_logp == nullptr) return;
+        for (const auto& kv : saved) {
+            if (kv.first == tid) return; // Keep first (cleanest) pre-penalty value
+        }
+        saved.emplace_back(tid, logits[tid]);
+    };
 
     // 3. Frequency-aware repetition penalty: gently discourage first reuse of common words,
     //    and strongly penalize immediate repeats or repeated words (including 2+ char Turkish words).
@@ -9878,20 +10063,32 @@ uint32_t LityxNeuralEngine::sample_next_token_utf8(
                 eff_pen = 1.0f + (repeat_penalty - 1.0f) * 0.45f;
             }
             if (eff_pen > 1.0f) {
+                save_before_edit(prev_id);
                 if (logits[prev_id] > 0.0f) logits[prev_id] /= eff_pen;
                 else logits[prev_id] *= eff_pen;
             }
         }
     }
 
-    // 4. Word-boundary-safe 3-gram & 5-gram no-repeat blocking (catches short ping-pong loops like "senin de ... sana da ... senin de")
+    // 4. Word-boundary-safe ping-pong (A B A -> !B), 3-gram soft penalty, & 5-gram hard block
+    if (generated.size() >= 3 && utf8_state == 0) {
+        const size_t gn = generated.size();
+        if (generated[gn - 3] == generated[gn - 1]) {
+            uint32_t banned = generated[gn - 2];
+            if (banned < V && banned >= BpeTokenizer::NUM_SPECIAL && tokenizer_.is_word_start(banned) && logits[banned] > -1e8f) {
+                save_before_edit(banned);
+                logits[banned] -= 1.8f;
+            }
+        }
+    }
     if (generated.size() >= 2 && utf8_state == 0) {
         const uint32_t p1 = generated[generated.size() - 2];
         const uint32_t p2 = generated[generated.size() - 1];
         for (size_t i = 0; i + 2 < generated.size(); ++i) {
             if (generated[i] == p1 && generated[i + 1] == p2) {
                 uint32_t banned = generated[i + 2];
-                if (banned < V && banned >= BpeTokenizer::NUM_SPECIAL && tokenizer_.is_word_start(banned)) {
+                if (banned < V && banned >= BpeTokenizer::NUM_SPECIAL && tokenizer_.is_word_start(banned) && logits[banned] > -1e8f) {
+                    save_before_edit(banned);
                     logits[banned] -= 1.5f;
                 }
             }
@@ -9906,7 +10103,8 @@ uint32_t LityxNeuralEngine::sample_next_token_utf8(
             if (generated[i] == a && generated[i + 1] == b &&
                 generated[i + 2] == c && generated[i + 3] == d) {
                 uint32_t banned = generated[i + 4];
-                if (banned < V && banned >= BpeTokenizer::NUM_SPECIAL && tokenizer_.is_word_start(banned)) {
+                if (banned < V && banned >= BpeTokenizer::NUM_SPECIAL && tokenizer_.is_word_start(banned) && logits[banned] > -1e8f) {
+                    save_before_edit(banned);
                     logits[banned] = -1e9f;
                 }
             }
@@ -9970,8 +10168,11 @@ uint32_t LityxNeuralEngine::sample_next_token_utf8(
     }
 
     if (out_token_logp != nullptr) {
-        const float lv = (next_id < clean_logits_snap.size()) ? clean_logits_snap[next_id] : logits[next_id];
-        *out_token_logp = static_cast<double>(lv) - clean_log_z;
+        float clean_lv = logits[next_id];
+        for (const auto& kv : saved) {
+            if (kv.first == next_id) { clean_lv = kv.second; break; }
+        }
+        *out_token_logp = static_cast<double>(clean_lv) - clean_log_z;
     }
     return next_id;
 }
@@ -10011,7 +10212,8 @@ std::string LityxNeuralEngine::run_rollout_from_prefix(
         uint32_t next_id = sample_next_token_utf8(
             logits, generated, utf8_state,
             temperature, top_k, top_p, default_decode_.min_p, repeat_penalty,
-            rng_state, &tok_lp, &scratch_cache.sample_cand_buf, &scratch_cache.sample_seen_buf);
+            rng_state, &tok_lp, &scratch_cache.sample_cand_buf, &scratch_cache.sample_seen_buf,
+            &scratch_cache.sample_saved_logits_buf);
 
         if (next_id == BpeTokenizer::TOK_EOS || next_id == BpeTokenizer::TOK_USER) {
             out_clean_eos = true;
@@ -10071,10 +10273,8 @@ std::string LityxNeuralEngine::generate(
     KVCache cache;
     init_kv_cache(cache, kv_cap);
     std::vector<float> logits;
-    uint32_t pos = 0;
-    for (uint32_t tid : prompt_ids) {
-        forward_step_kv(tid, pos++, cache, logits);
-    }
+    forward_prefill_kv(prompt_ids, cache, logits);
+    uint32_t pos = cache.cur_len;
 
     KVCache scratch;
     init_kv_cache(scratch, kv_cap);
@@ -10155,8 +10355,8 @@ std::string LityxNeuralEngine::run_planned_generation(
         init_kv_cache(prefix_cache, kv_cap);
         init_kv_cache(scratch, kv_cap);
         std::vector<float> p_logits;
-        uint32_t ppos = 0;
-        for (uint32_t tid : p_ids) forward_step_kv(tid, ppos++, prefix_cache, p_logits);
+        forward_prefill_kv(p_ids, prefix_cache, p_logits);
+        uint32_t ppos = prefix_cache.cur_len;
         if (on_stream_start) on_stream_start();
         double avg_lp = -10.0;
         bool clean_eos = false;
@@ -10201,11 +10401,8 @@ std::string LityxNeuralEngine::run_planned_generation(
         if (cached_ready[pi]) return;
         const auto& p_ids = clamped_prompts[pi];
         init_kv_cache(cached_prefixes[pi], max_kv_cap);
-        uint32_t ppos = 0;
-        for (uint32_t tid : p_ids) {
-            forward_step_kv(tid, ppos++, cached_prefixes[pi], cached_logits[pi]);
-        }
-        cached_ppos[pi] = ppos;
+        forward_prefill_kv(p_ids, cached_prefixes[pi], cached_logits[pi]);
+        cached_ppos[pi] = cached_prefixes[pi].cur_len;
         cached_ready[pi] = 1;
     };
 

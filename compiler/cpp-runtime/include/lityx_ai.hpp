@@ -445,6 +445,7 @@ struct KVCache {
     // Reusable sampling scratch buffers (thread-safe per KV cache)
     std::vector<std::pair<float, uint32_t>> sample_cand_buf;
     std::vector<uint32_t> sample_seen_buf;
+    std::vector<std::pair<uint32_t, float>> sample_saved_logits_buf;
 };
 
 class LityxNeuralEngine {
@@ -596,6 +597,7 @@ private:
     );
 
     void forward_step_kv(uint32_t token_id, uint32_t pos, KVCache& cache, std::vector<float>& logits_out);
+    void forward_prefill_kv(const std::vector<uint32_t>& prompt_ids, KVCache& cache, std::vector<float>& logits_out);
     void init_kv_cache(KVCache& cache, uint32_t max_len_override = 0) const;
     void clone_kv_prefix(const KVCache& src, uint32_t prefix_len, KVCache& dst) const;
     uint32_t sample_next_token_utf8(
@@ -610,7 +612,8 @@ private:
         uint64_t& rng_state,
         double* out_token_logp = nullptr,
         std::vector<std::pair<float, uint32_t>>* cand_buf = nullptr,
-        std::vector<uint32_t>* seen_buf = nullptr
+        std::vector<uint32_t>* seen_buf = nullptr,
+        std::vector<std::pair<uint32_t, float>>* saved_logits_buf = nullptr
     ) const;
     uint32_t last_generated_tokens_ = 0;
     float last_confidence_ = 0.0f;
