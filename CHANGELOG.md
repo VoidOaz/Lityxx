@@ -2,6 +2,10 @@
 
 All notable changes to the **Lityx** programming language and **`LAI1`** neural engine are documented in this file.
 
+## [20.2.22-lai1] - 2026-12-25
+### Fixed
+- **Test Studio `/api/chat` history poisoning**: defaulted `/api/chat` to clean single-turn `ask_model` (matching `lx runai` safe mode) unless the client explicitly sends `"use_history": true`, stopping previous garbled assistant replies from contaminating subsequent prompts on single-turn Q/A models.
+
 ## [20.2.21-lai1] - 2026-12-25
 ### Fixed
 - **CUDA (`nvcc`) build error**: wrapped `cuda_verb` declaration inside a scoped block in `lx_cuda_create` (`lityx_cuda_trainer.cu`) so `goto fail;` jumps never bypass variable initialization (`63` errors fixed).

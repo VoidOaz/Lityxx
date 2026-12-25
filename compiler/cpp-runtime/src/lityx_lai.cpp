@@ -2278,6 +2278,7 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
       std::vector<ChatMessage> history;
       int steps = 4;
       float temp = 0.0f;
+      bool use_history = false;
       if (JsonParser(req.body).parse(jreq) && jreq.kind == JsonVal::J_OBJ) {
         if (const auto* mv = jreq.get("message"); mv && mv->kind == JsonVal::J_STR) msg = mv->str;
         if (const auto* sv = jreq.get("think_steps"); sv && sv->kind == JsonVal::J_NUM && std::isfinite(sv->num)) {
@@ -2285,6 +2286,9 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
         }
         if (const auto* tv = jreq.get("temperature"); tv && tv->kind == JsonVal::J_NUM && std::isfinite(tv->num)) {
           temp = std::clamp(static_cast<float>(tv->num), 0.0f, 2.0f);
+        }
+        if (const auto* uh = jreq.get("use_history"); uh && uh->kind == JsonVal::J_BOOL) {
+          use_history = uh->b;
         }
         if (const auto* hv = jreq.get("history"); hv && hv->kind == JsonVal::J_ARR) {
           for (const auto& item : hv->arr) {
@@ -2301,10 +2305,20 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
                            "{\"ok\":false,\"error\":\"invalid_json\"}");
         return;
       }
+      if (msg.empty() && !history.empty()) {
+        for (size_t hi = history.size(); hi-- > 0;) {
+          std::string rl = ascii_lower(history[hi].role);
+          if (rl == "user" || rl == "human" || rl == "kullanici") {
+            msg = history[hi].content;
+            break;
+          }
+        }
+        if (msg.empty()) msg = history.back().content;
+      }
       ThinkResult tr;
       {
         std::lock_guard<std::mutex> ilk(s->infer_mu);
-        tr = history.size() > 1
+        tr = (use_history && history.size() > 1)
             ? ask_chat(s->lai_path, history, steps, temp)
             : ask_model(s->lai_path, msg, steps, temp);
       }

@@ -114,7 +114,7 @@ function ensureNativeFastVmInBackground(extensionPath) {
   const outBin = path.join(binDir, exeName);
   const cppRuntimeInc = path.join(extensionPath, 'compiler', 'cpp-runtime', 'include');
   const revFile = path.join(lxHome, '.fast_rev');
-  const targetRev = '20.2.21-lai1';
+  const targetRev = '20.2.22-lai1';
   try {
     if (fs.existsSync(outBin) && fs.existsSync(revFile) && fs.readFileSync(revFile, 'utf8').trim() === targetRev) {
       return;
