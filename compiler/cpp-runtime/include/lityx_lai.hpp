@@ -130,14 +130,14 @@ std::string inspect_model_json(const std::string& lai_path);
 ThinkResult ask_model(const std::string& lai_path,
                       const std::string& prompt,
                       int think_steps = 0,
-                      float temperature = 0.25f,
+                      float temperature = 0.05f,
                       int max_tokens = 128);
 
 // Multi-turn conversation planning against a .lai file.
 ThinkResult ask_chat(const std::string& lai_path,
                      const std::vector<ChatMessage>& history,
                      int think_steps = 0,
-                     float temperature = 0.25f,
+                     float temperature = 0.05f,
                      int max_tokens = 128);
 
 // Start the lightweight black HTML+CSS local chat test server (`lx run test model.lai`).
