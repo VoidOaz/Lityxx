@@ -558,4 +558,106 @@ inline const uint8_t* glyph_5x7_cp(uint32_t cp) {
 
 } // namespace lx_utf8
 
+#include <cmath>
+#include <cstdlib>
+#include <sstream>
+#include <locale>
+
+namespace lx_locale {
+
+// Locale-independent ASCII floating-point parser (immune to tr_TR.UTF-8 comma decimal separator).
+inline double parse_double_c(const char* s, const char** end_out = nullptr) {
+  if (!s) {
+    if (end_out) *end_out = s;
+    return 0.0;
+  }
+  const char* p = s;
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == '\f' || *p == '\v') ++p;
+  const char* start = p;
+  bool neg = false;
+  if (*p == '-') { neg = true; ++p; }
+  else if (*p == '+') { ++p; }
+
+  const char* digits_start = p;
+  double int_part = 0.0;
+  bool has_digit = false;
+  while (*p >= '0' && *p <= '9') {
+    has_digit = true;
+    int_part = int_part * 10.0 + static_cast<double>(*p - '0');
+    ++p;
+  }
+  double frac_part = 0.0;
+  double frac_scale = 0.1;
+  if (*p == '.') {
+    ++p;
+    while (*p >= '0' && *p <= '9') {
+      has_digit = true;
+      frac_part += static_cast<double>(*p - '0') * frac_scale;
+      frac_scale *= 0.1;
+      ++p;
+    }
+  }
+  if (!has_digit) {
+    if (end_out) *end_out = s;
+    return 0.0;
+  }
+  double val = int_part + frac_part;
+  const char* before_exp = p;
+  if (*p == 'e' || *p == 'E') {
+    ++p;
+    bool eneg = false;
+    if (*p == '-') { eneg = true; ++p; }
+    else if (*p == '+') { ++p; }
+    int exp_val = 0;
+    bool has_exp = false;
+    while (*p >= '0' && *p <= '9') {
+      has_exp = true;
+      if (exp_val < 1000) exp_val = exp_val * 10 + (*p - '0');
+      ++p;
+    }
+    if (!has_exp) {
+      p = before_exp;
+    } else {
+      // For extreme exponents or long mantissas, fall back to classic-C-locale stream parser for exact rounding
+      if (exp_val > 300 || (before_exp - digits_start) > 15) {
+        std::string tok(start, static_cast<size_t>(p - start));
+        std::istringstream iss(tok);
+        iss.imbue(std::locale::classic());
+        double exact = 0.0;
+        if (iss >> exact) {
+          if (end_out) *end_out = p;
+          return exact;
+        }
+      }
+      val *= std::pow(10.0, eneg ? -exp_val : exp_val);
+    }
+  }
+  if ((before_exp - digits_start) > 15 && std::isfinite(val)) {
+    std::string tok(start, static_cast<size_t>(p - start));
+    std::istringstream iss(tok);
+    iss.imbue(std::locale::classic());
+    double exact = 0.0;
+    if (iss >> exact) {
+      if (end_out) *end_out = p;
+      return exact;
+    }
+  }
+  if (end_out) *end_out = p;
+  return neg ? -val : val;
+}
+
+inline double parse_double_c(const std::string& s, bool* ok_out = nullptr) {
+  const char* endp = nullptr;
+  double v = parse_double_c(s.c_str(), &endp);
+  if (ok_out) *ok_out = (endp != s.c_str());
+  return v;
+}
+
+inline float parse_float_c(const char* s, const char** end_out = nullptr) {
+  return static_cast<float>(parse_double_c(s, end_out));
+}
+
+} // namespace lx_locale
+
 #endif // LITYX_UTF8_HPP
+

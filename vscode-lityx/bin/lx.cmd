@@ -7,7 +7,7 @@ set "EXT_ROOT=%BIN_DIR%.."
 if "%EXT_ROOT:~-1%"=="\" set "EXT_ROOT=%EXT_ROOT:~0,-1%"
 set "LITYX_EXT_ROOT=%EXT_ROOT%"
 set "LX_HOME=%USERPROFILE%\.lityx"
-set "LX_REV=20.2.14-lai1"
+set "LX_REV=20.2.19-lai1"
 set "CUR_REV="
 if exist "%LX_HOME%\.toolchain_rev" set /p CUR_REV=<"%LX_HOME%\.toolchain_rev"
 if defined CUR_REV set "CUR_REV=%CUR_REV: =%"
@@ -19,6 +19,7 @@ if defined FAST_REV set "FAST_REV=%FAST_REV: =%"
 if "%~1"=="" goto :usage
 if /I "%~1"=="run" goto :cmd_run
 if /I "%~1"=="runai" goto :cmd_run
+if /I "%~1"=="chat" goto :cmd_run
 if /I "%~1"=="run-native" goto :cmd_run_native
 if /I "%~1"=="check" goto :cmd_run
 if /I "%~1"=="version" goto :cmd_run
@@ -37,6 +38,7 @@ rem Auto-rebuild lx-fast.exe (C++ only, no Rust required) when outdated or missi
 call :build_fast_quiet
 if not errorlevel 1 if exist "%LX_HOME%\bin\lx-fast.exe" goto :run_fast_native
 if /I "%~1"=="runai" goto :err_no_lai_engine
+if /I "%~1"=="chat" goto :err_no_lai_engine
 if /I "%~2"=="test" goto :err_no_lai_engine
 if exist "%BIN_DIR%lx-fast.exe" goto :run_bin_fast_native
 
@@ -199,7 +201,7 @@ exit /b 1
 echo Lityx CLI v20.0.0 (UTF-8 TR + LAI1 Transformer + LiGame 3D OpenGL 3.3 + C ABI)
 echo   lx run ^<file.lx^>                       Run Lityx file immediately
 echo   lx run test ^<model.lai^>                Open lightweight HTML/CSS LAI1 test app
-echo   lx runai ^<model.lai^>                   Start interactive terminal chat with a .lai model
+echo   lx runai^|chat ^<model.lai^> [--ask q]     Single-load terminal chat with a .lai model
 echo   lx build ^<file.lx^> [-o out]            Compile via Rust + C++ + LLVM to native binary
 echo   lx build ^<file.lx^> --shared [-o lib]   Compile C-ABI shared library (.dll) + .h header
 echo   lx build ^<file.lx^> --emit-llvm         Emit SSA LLVM IR

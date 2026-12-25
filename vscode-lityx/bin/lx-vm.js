@@ -784,6 +784,7 @@ class LityxVM {
     this.visitedFiles = new Set();
     this.sources = new Map();
     this.currentFile = '<input>';
+    this.entryFile = '';
     this.stdout = stdoutFn;
   }
 
@@ -1037,10 +1038,135 @@ class LityxVM {
       ]));
     };
 
+    const resolveLxPath = (rawPath) => {
+      const p = String(rawPath ?? '');
+      if (!p || path.isAbsolute(p)) return p;
+      const tryDirs = [];
+      if (vm.entryFile && vm.entryFile !== '<input>') {
+        tryDirs.push(path.dirname(path.resolve(vm.entryFile)));
+      }
+      if (vm.currentFile && vm.currentFile !== '<input>') {
+        const cd = path.dirname(path.resolve(vm.currentFile));
+        if (!tryDirs.includes(cd)) tryDirs.push(cd);
+      }
+      for (const dir of tryDirs) {
+        const cand = path.join(dir, p);
+        if (fs.existsSync(cand)) return cand;
+      }
+      return p;
+    };
+
+    const splitFileLines = (text) => {
+      if (!text) return [];
+      const raw = text.split('\n');
+      if (raw.length > 0 && raw[raw.length - 1] === '') raw.pop();
+      return raw.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+    };
+
+    const countNonOverlapping = (haystack, needle) => {
+      if (!needle) return 0;
+      let count = 0;
+      let pos = 0;
+      while (true) {
+        const idx = haystack.indexOf(needle, pos);
+        if (idx === -1) break;
+        count++;
+        pos = idx + needle.length;
+      }
+      return count;
+    };
+
+    const runFileSearch = (rawPath, rawTerms, caseSensitive = true) => {
+      const reqPath = String(rawPath ?? '');
+      const resolved = resolveLxPath(reqPath);
+      const termList = Array.isArray(rawTerms)
+        ? rawTerms.map((t) => String(t))
+        : (rawTerms !== undefined && rawTerms !== null ? [String(rawTerms)] : []);
+      if (!resolved || !fs.existsSync(resolved)) {
+        return vm.trackObj(new Map([
+          ['path', reqPath],
+          ['resolved_path', resolved],
+          ['found', false],
+          ['total_lines', 0],
+          ['total_matches', 0],
+          ['results', vm.trackObj([])],
+        ]));
+      }
+      const content = fs.readFileSync(resolved, 'utf8');
+      const lines = splitFileLines(content);
+      const normLines = caseSensitive ? lines : lines.map((l) => trLower(l));
+      let totalMatches = 0;
+      const results = [];
+      for (const term of termList) {
+        const needle = caseSensitive ? term : trLower(term);
+        let termCount = 0;
+        const matchedLines = [];
+        const lineCounts = new Map();
+        if (needle.length > 0) {
+          for (let i = 0; i < normLines.length; i++) {
+            const c = countNonOverlapping(normLines[i], needle);
+            if (c > 0) {
+              const ln = i + 1;
+              termCount += c;
+              matchedLines.push(ln);
+              lineCounts.set(String(ln), c);
+            }
+          }
+        }
+        totalMatches += termCount;
+        results.push(vm.trackObj(new Map([
+          ['term', term],
+          ['count', termCount],
+          ['lines', vm.trackObj(matchedLines)],
+          ['line_counts', vm.trackObj(lineCounts)],
+        ])));
+      }
+      return vm.trackObj(new Map([
+        ['path', reqPath],
+        ['resolved_path', resolved],
+        ['found', true],
+        ['total_lines', lines.length],
+        ['total_matches', totalMatches],
+        ['results', vm.trackObj(results)],
+      ]));
+    };
+
     const ioMod = {
-      read_file: (p) => (fs.existsSync(String(p)) ? fs.readFileSync(String(p), 'utf8') : ''),
+      read_file: (p) => {
+        const rp = resolveLxPath(p);
+        return rp && fs.existsSync(rp) ? fs.readFileSync(rp, 'utf8') : '';
+      },
+      read_lines: (p) => {
+        const rp = resolveLxPath(p);
+        if (!rp || !fs.existsSync(rp)) return vm.trackObj([]);
+        return vm.trackObj(splitFileLines(fs.readFileSync(rp, 'utf8')));
+      },
       write_file: (p, c) => { fs.writeFileSync(String(p), String(c), 'utf8'); return true; },
-      exists: (p) => fs.existsSync(String(p)),
+      exists: (p) => {
+        const rp = resolveLxPath(p);
+        return Boolean(rp) && fs.existsSync(rp);
+      },
+      search: (p, terms, caseSensitive = true) => runFileSearch(p, terms, Boolean(caseSensitive)),
+      search_report: (p, terms, caseSensitive = true) => {
+        const res = runFileSearch(p, terms, Boolean(caseSensitive));
+        if (!res.get('found')) {
+          vm.stdout(`Dosya bulunamadı: ${res.get('path')}`);
+          return res;
+        }
+        vm.stdout(`=== Dosya Tarama Raporu: ${res.get('path')} (${res.get('total_lines')} satır) ===`);
+        for (const item of res.get('results')) {
+          const term = item.get('term');
+          const count = item.get('count');
+          const lines = item.get('lines');
+          if (count > 0) {
+            vm.stdout(`'${term}': ${count} adet | Satırlar: ${lines.join(', ')}`);
+          } else {
+            vm.stdout(`'${term}': 0 adet | Bulunamadı`);
+          }
+        }
+        vm.stdout(`Toplam eşleşme: ${res.get('total_matches')}`);
+        return res;
+      },
       input: (prompt = '') => {
         if (prompt) process.stdout.write(String(prompt));
         const buf = Buffer.alloc(4096);
@@ -1087,6 +1213,79 @@ class LityxVM {
       url_decode: (s) => decodeURIComponent(String(s).replace(/\+/g, ' ')),
     };
 
+    const intGcd = (a, b) => {
+      let x = Math.abs(Math.trunc(Number(a) || 0));
+      let y = Math.abs(Math.trunc(Number(b) || 0));
+      while (y !== 0) {
+        const t = x % y;
+        x = y;
+        y = t;
+      }
+      return x;
+    };
+
+    const intLcm = (a, b) => {
+      const x = Math.abs(Math.trunc(Number(a) || 0));
+      const y = Math.abs(Math.trunc(Number(b) || 0));
+      if (x === 0 || y === 0) return 0;
+      return Math.trunc(x / intGcd(x, y)) * y;
+    };
+
+    const makeFracObj = (num, den) => {
+      let n = Math.trunc(Number(num));
+      let d = Math.trunc(Number(den));
+      if (!Number.isFinite(n) || !Number.isFinite(d)) {
+        throw new ThrowSignal('ValueError: invalid fraction operands');
+      }
+      if (d === 0) throw new ThrowSignal('Division by zero');
+      if (d < 0) { n = -n; d = -d; }
+      if (n === 0) {
+        return vm.trackObj(new Map([['num', 0], ['den', 1], ['str', '0'], ['value', 0]]));
+      }
+      const g = intGcd(n, d);
+      n = Math.trunc(n / g);
+      d = Math.trunc(d / g);
+      const s = d === 1 ? String(n) : `${n}/${d}`;
+      return vm.trackObj(new Map([['num', n], ['den', d], ['str', s], ['value', n / d]]));
+    };
+
+    const parseFrac = (v, denOpt) => {
+      if (denOpt !== undefined) return makeFracObj(v, denOpt);
+      if (v instanceof Map && v.has('num') && v.has('den')) {
+        return makeFracObj(v.get('num'), v.get('den'));
+      }
+      if (typeof v === 'string') {
+        const trimmed = v.trim();
+        if (!trimmed) throw new ThrowSignal('ValueError: empty fraction string');
+        const parts = trimmed.split('/');
+        if (parts.length === 1) {
+          if (!/^[+-]?\d+$/.test(parts[0].trim())) {
+            throw new ThrowSignal(`ValueError: invalid fraction '${v}'`);
+          }
+          return makeFracObj(Number(parts[0].trim()), 1);
+        }
+        if (parts.length === 2) {
+          const ns = parts[0].trim();
+          const ds = parts[1].trim();
+          if (!/^[+-]?\d+$/.test(ns) || !/^[+-]?\d+$/.test(ds)) {
+            throw new ThrowSignal(`ValueError: invalid fraction '${v}'`);
+          }
+          return makeFracObj(Number(ns), Number(ds));
+        }
+        throw new ThrowSignal(`ValueError: invalid fraction '${v}'`);
+      }
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        if (Number.isInteger(v)) return makeFracObj(v, 1);
+        throw new ThrowSignal('ValueError: use math.frac_from_float() for floating-point numbers');
+      }
+      throw new ThrowSignal('ValueError: invalid fraction input');
+    };
+
+    const readNumList = (arr, fnName) => {
+      if (!Array.isArray(arr)) throw new ThrowSignal(`TypeError: math.${fnName}() expects a list`);
+      return arr.map((x) => Number(x));
+    };
+
     return {
       math: {
         PI: Math.PI,
@@ -1102,8 +1301,10 @@ class LityxVM {
         fdiv: (a, b) => a / b,
         pow: (a, b) => Math.pow(a, b),
         sqrt: (x) => Math.sqrt(x),
+        cbrt: (x) => Math.cbrt(x),
         abs: (x) => Math.abs(x),
         fabs: (x) => Math.abs(x),
+        sign: (x) => (x > 0 ? 1 : x < 0 ? -1 : 0),
         min: (a, b) => Math.min(a, b),
         max: (a, b) => Math.max(a, b),
         clamp: (x, lo, hi) => Math.min(Math.max(x, lo), hi),
@@ -1111,11 +1312,131 @@ class LityxVM {
         cos: (x) => Math.cos(x),
         tan: (x) => Math.tan(x),
         log: (x) => Math.log(x),
+        log10: (x) => Math.log10(x),
+        log2: (x) => Math.log2(x),
         exp: (x) => Math.exp(x),
+        deg: (r) => (r * 180) / Math.PI,
+        rad: (d) => (d * Math.PI) / 180,
         floor: (x) => Math.floor(x),
         ceil: (x) => Math.ceil(x),
         round: (x) => Math.round(x),
         hypot: (x, y) => Math.hypot(x, y),
+        gcd: (a, b) => intGcd(a, b),
+        lcm: (a, b) => intLcm(a, b),
+        factorial: (n) => {
+          const k = Math.trunc(Number(n));
+          if (k < 0 || k > 20) throw new ThrowSignal('ValueError: factorial argument must be between 0 and 20');
+          let r = 1;
+          for (let i = 2; i <= k; i++) r *= i;
+          return r;
+        },
+        perm: (n, k) => {
+          const nn = Math.trunc(Number(n));
+          const kk = Math.trunc(Number(k));
+          if (nn < 0) throw new ThrowSignal('ValueError: perm argument n must be >= 0');
+          if (kk < 0 || kk > nn) return 0;
+          let r = 1;
+          for (let i = 0; i < kk; i++) r *= (nn - i);
+          return r;
+        },
+        comb: (n, k) => {
+          const nn = Math.trunc(Number(n));
+          let kk = Math.trunc(Number(k));
+          if (nn < 0) throw new ThrowSignal('ValueError: comb argument n must be >= 0');
+          if (kk < 0 || kk > nn) return 0;
+          if (kk > nn - kk) kk = nn - kk;
+          let num = 1;
+          let den = 1;
+          for (let i = 1; i <= kk; i++) {
+            num *= (nn - kk + i);
+            den *= i;
+            const g = intGcd(num, den);
+            num = Math.trunc(num / g);
+            den = Math.trunc(den / g);
+          }
+          return Math.trunc(num / den);
+        },
+        is_prime: (n) => {
+          const k = Math.trunc(Number(n));
+          if (k < 2) return false;
+          if (k === 2 || k === 3) return true;
+          if (k % 2 === 0 || k % 3 === 0) return false;
+          for (let i = 5; i * i <= k; i += 6) {
+            if (k % i === 0 || k % (i + 2) === 0) return false;
+          }
+          return true;
+        },
+        sum: (arr) => readNumList(arr, 'sum').reduce((acc, x) => acc + x, 0),
+        mean: (arr) => {
+          const vals = readNumList(arr, 'mean');
+          if (vals.length === 0) throw new ThrowSignal('ValueError: mean() of empty list');
+          return vals.reduce((acc, x) => acc + x, 0) / vals.length;
+        },
+        median: (arr) => {
+          const vals = readNumList(arr, 'median');
+          if (vals.length === 0) throw new ThrowSignal('ValueError: median() of empty list');
+          vals.sort((a, b) => a - b);
+          const mid = Math.trunc(vals.length / 2);
+          return vals.length % 2 === 1 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
+        },
+        frac: (a, b) => parseFrac(a, b),
+        frac_simplify: (a, b) => parseFrac(a, b),
+        frac_add: (a, b) => {
+          const f1 = parseFrac(a);
+          const f2 = parseFrac(b);
+          return makeFracObj(f1.get('num') * f2.get('den') + f2.get('num') * f1.get('den'), f1.get('den') * f2.get('den'));
+        },
+        frac_sub: (a, b) => {
+          const f1 = parseFrac(a);
+          const f2 = parseFrac(b);
+          return makeFracObj(f1.get('num') * f2.get('den') - f2.get('num') * f1.get('den'), f1.get('den') * f2.get('den'));
+        },
+        frac_mul: (a, b) => {
+          const f1 = parseFrac(a);
+          const f2 = parseFrac(b);
+          return makeFracObj(f1.get('num') * f2.get('num'), f1.get('den') * f2.get('den'));
+        },
+        frac_div: (a, b) => {
+          const f1 = parseFrac(a);
+          const f2 = parseFrac(b);
+          if (f2.get('num') === 0) throw new ThrowSignal('Division by zero');
+          return makeFracObj(f1.get('num') * f2.get('den'), f1.get('den') * f2.get('num'));
+        },
+        frac_eq: (a, b) => {
+          const f1 = parseFrac(a);
+          const f2 = parseFrac(b);
+          return f1.get('num') === f2.get('num') && f1.get('den') === f2.get('den');
+        },
+        frac_cmp: (a, b) => {
+          const f1 = parseFrac(a);
+          const f2 = parseFrac(b);
+          const lhs = f1.get('num') * f2.get('den');
+          const rhs = f2.get('num') * f1.get('den');
+          return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+        },
+        frac_to_float: (a) => parseFrac(a).get('value'),
+        frac_to_str: (a) => parseFrac(a).get('str'),
+        frac_from_float: (x, maxDen = 10000) => {
+          let val = Number(x);
+          const md = Math.max(1, Math.trunc(Number(maxDen) || 10000));
+          if (!Number.isFinite(val)) throw new ThrowSignal('ValueError: cannot convert non-finite float to fraction');
+          const neg = val < 0;
+          val = Math.abs(val);
+          let h1 = 1, h2 = 0, k1 = 0, k2 = 1;
+          let b = val;
+          for (let i = 0; i < 64; i++) {
+            const a = Math.floor(b);
+            const h = a * h1 + h2;
+            const k = a * k1 + k2;
+            if (k > md) break;
+            h2 = h1; h1 = h;
+            k2 = k1; k1 = k;
+            const rem = b - a;
+            if (rem < 1e-12) break;
+            b = 1 / rem;
+          }
+          return makeFracObj(neg ? -h1 : h1, k1);
+        },
         rand: () => Math.random(),
         rand_int: (lo, hi) => Math.floor(Math.random() * (hi - lo + 1)) + lo,
       },
@@ -1149,7 +1470,7 @@ class LityxVM {
         exit: (code = 0) => process.exit(Number(code) || 0),
       },
       lai: (() => {
-        const LAI_FAST_REV = '20.2.14-lai1';
+        const LAI_FAST_REV = '20.2.19-lai1';
         const findFastBin = () => {
           const name = process.platform === 'win32' ? 'lx-fast.exe' : 'lx-fast';
           const bundled = path.join(__dirname, name);
@@ -1275,8 +1596,11 @@ class LityxVM {
         set_env: (k, v) => { process.env[String(k)] = String(v ?? ''); return true; },
         pid: () => process.pid,
         read_file: ioMod.read_file,
+        read_lines: ioMod.read_lines,
         write_file: ioMod.write_file,
         exists: ioMod.exists,
+        search: ioMod.search,
+        search_report: ioMod.search_report,
         append_file: (p, c) => { fs.appendFileSync(String(p), String(c), 'utf8'); return true; },
         is_dir: (p) => { try { return fs.statSync(String(p)).isDirectory(); } catch { return false; } },
         is_file: (p) => { try { return fs.statSync(String(p)).isFile(); } catch { return false; } },
@@ -1862,6 +2186,7 @@ class LityxVM {
       if (!cond) throw new ThrowSignal(String(msg));
     });
 
+    this.entryFile = entryPath;
     const prog = this.loadProgram(entryPath, rootScope);
     if (!prog) return;
     this.execBlock(prog.topStmts, rootScope);
@@ -2325,7 +2650,7 @@ if (require.main === module) {
       const rev = fs.existsSync(revFile) ? fs.readFileSync(revFile, 'utf8').trim() : '';
       const fast = fs.existsSync(bundled)
         ? bundled
-        : (fs.existsSync(homeBin) && rev === '20.2.14-lai1' ? homeBin : '');
+        : (fs.existsSync(homeBin) && rev === '20.2.19-lai1' ? homeBin : '');
       if (fast) {
         const res = spawnSync(fast, ['run', 'test', modelPath], { stdio: 'inherit' });
         process.exit(res.status || 0);
@@ -2334,8 +2659,9 @@ if (require.main === module) {
       process.exit(1);
     }
     process.exit(runLityxFile(args[1]));
-  } else if (cmd === 'runai') {
-    const modelPath = args[1] || 'model.lai';
+  } else if (cmd === 'runai' || cmd === 'chat') {
+    const passArgs = args.slice(1);
+    if (passArgs.length === 0) passArgs.push('model.lai');
     const { spawnSync } = require('child_process');
     const name = process.platform === 'win32' ? 'lx-fast.exe' : 'lx-fast';
     const bundled = path.join(__dirname, name);
@@ -2346,9 +2672,9 @@ if (require.main === module) {
     const rev = fs.existsSync(revFile) ? fs.readFileSync(revFile, 'utf8').trim() : '';
     const fast = fs.existsSync(bundled)
       ? bundled
-      : (fs.existsSync(homeBin) && rev === '20.2.14-lai1' ? homeBin : '');
+      : (fs.existsSync(homeBin) && rev === '20.2.19-lai1' ? homeBin : '');
     if (fast) {
-      const res = spawnSync(fast, ['runai', modelPath], { stdio: 'inherit' });
+      const res = spawnSync(fast, [cmd, ...passArgs], { stdio: 'inherit' });
       process.exit(res.status || 0);
     }
     console.error(`Lityx Error: up-to-date native LAI1 engine (${name}) not found. Install g++ or clang++ and run 'lx setup'.`);

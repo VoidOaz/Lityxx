@@ -1,6 +1,7 @@
 #include "lityx_lai.hpp"
 #include "lityx_ai.hpp"
 #include "lityx_knowledge_packs.hpp"
+#include "lityx_utf8.hpp"
 
 // Unity-include the full LAI1 neural engine so both Fast-VM unity builds
 // and standalone lityx_lai.o builds link automatically with zero extra flags.
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -64,6 +66,7 @@
   #include <dlfcn.h>
   #include <fcntl.h>
   #include <netinet/in.h>
+  #include <poll.h>
   #include <spawn.h>
   #include <sys/resource.h>
   #include <sys/select.h>
@@ -71,6 +74,9 @@
   #include <sys/types.h>
   #include <sys/wait.h>
   #include <unistd.h>
+  #if defined(__linux__)
+    #include <sys/epoll.h>
+  #endif
   #if defined(__APPLE__)
     #include <mach/mach.h>
   #endif
@@ -338,9 +344,9 @@ struct LiveMetricsSampler {
         unsigned long pid = std::strtoul(buf, &end1, 10);
         if (end1 == buf || pid != self_pid) continue;
         while (*end1 == ' ' || *end1 == '\t' || *end1 == ',') ++end1;
-        char* end2 = nullptr;
-        double used = std::strtod(end1, &end2);
-        if (end2 != end1 && std::isfinite(used) && used > 0.0) {
+        const char* end2 = nullptr;
+        double used = lx_locale::parse_double_c(end1, &end2);
+        if (end2 && end2 != end1 && std::isfinite(used) && used > 0.0) {
           mb += used;
         }
       }
@@ -570,7 +576,7 @@ struct JsonParser {
         while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
       }
       out.kind = JsonVal::J_NUM;
-      out.num = std::strtod(s.substr(start, i - start).c_str(), nullptr);
+      out.num = lx_locale::parse_double_c(s.substr(start, i - start).c_str(), nullptr);
       ok = (i > start);
     }
     --depth;
@@ -1118,7 +1124,7 @@ function renderAI(el, data) {
     const det = document.createElement('details');
     det.className = 'think';
     const sum = document.createElement('summary');
-    sum.textContent = `Thinking Process (${data.steps_count || 0} steps)`;
+    sum.textContent = `Decoding Notes (template-based, ${data.steps_count || 0} steps)`;
     const body = document.createElement('div');
     body.className = 'think-body';
     body.textContent = data.thinking;
@@ -1365,11 +1371,22 @@ static bool send_all(LaiSocket s, const char* data, size_t len) {
 struct HttpRequest {
   std::string method;
   std::string path;
+  std::string query_key;
+  std::string cookie_sid;
   std::string body;
   std::string host;
   std::string origin;
   std::string token;
+  std::string content_type;
 };
+
+static bool is_json_content_type(const std::string& ct) {
+  std::string t = ascii_lower(trim_copy(ct));
+  if (t.empty()) return false;
+  size_t semi = t.find(';');
+  if (semi != std::string::npos) t = trim_copy(t.substr(0, semi));
+  return t == "application/json";
+}
 
 static bool parse_strict_content_length(const std::string& val, size_t max_bytes, size_t& out_len) {
   std::string t = trim_copy(val);
@@ -1429,7 +1446,21 @@ static bool recv_http_request(LaiSocket client, HttpRequest& out, int* out_http_
         return false;
       }
       size_t q = out.path.find('?');
-      if (q != std::string::npos) out.path = out.path.substr(0, q);
+      if (q != std::string::npos) {
+        std::string qs = out.path.substr(q + 1);
+        out.path = out.path.substr(0, q);
+        size_t qp = 0;
+        while (qp < qs.size()) {
+          size_t amp = qs.find('&', qp);
+          if (amp == std::string::npos) amp = qs.size();
+          std::string kv = qs.substr(qp, amp - qp);
+          qp = (amp < qs.size()) ? (amp + 1) : qs.size();
+          size_t eq = kv.find('=');
+          if (eq != std::string::npos && kv.substr(0, eq) == "key") {
+            out.query_key = kv.substr(eq + 1);
+          }
+        }
+      }
 
       size_t pos = line_end + 2;
       while (pos < hdrs.size()) {
@@ -1445,8 +1476,21 @@ static bool recv_http_request(LaiSocket client, HttpRequest& out, int* out_http_
           out.host = hval;
         } else if (hname == "origin") {
           out.origin = hval;
+        } else if (hname == "content-type") {
+          out.content_type = hval;
         } else if (hname == "x-lai-token") {
           out.token = hval;
+        } else if (hname == "cookie") {
+          size_t cp = 0;
+          while (cp < hval.size()) {
+            size_t semi = hval.find(';', cp);
+            if (semi == std::string::npos) semi = hval.size();
+            std::string ck = trim_copy(hval.substr(cp, semi - cp));
+            cp = (semi < hval.size()) ? (semi + 1) : hval.size();
+            if (ck.rfind("lai_sid=", 0) == 0) {
+              out.cookie_sid = ck.substr(8);
+            }
+          }
         } else if (hname == "transfer-encoding") {
           if (ascii_lower(hval) != "identity") {
             if (out_http_err) *out_http_err = 501;
@@ -1491,7 +1535,8 @@ static bool recv_http_request(LaiSocket client, HttpRequest& out, int* out_http_
 }
 
 static void send_http_response(LaiSocket client, int code, const char* status,
-                               const char* ctype, const std::string& body) {
+                               const char* ctype, const std::string& body,
+                               const std::string& extra_headers = "") {
   std::ostringstream oss;
   oss << "HTTP/1.1 " << code << " " << status << "\r\n"
       << "Content-Type: " << ctype << "\r\n"
@@ -1500,7 +1545,9 @@ static void send_http_response(LaiSocket client, int code, const char* status,
       << "Cache-Control: no-store\r\n"
       << "X-Content-Type-Options: nosniff\r\n"
       << "Referrer-Policy: no-referrer\r\n"
-      << "X-Frame-Options: DENY\r\n\r\n";
+      << "X-Frame-Options: DENY\r\n"
+      << extra_headers
+      << "\r\n";
   std::string hdr = oss.str();
   if (!send_all(client, hdr.data(), hdr.size())) return;
   if (!body.empty()) {
@@ -1883,9 +1930,9 @@ std::string inspect_model_json(const std::string& lai_path) {
 namespace {
 
 static uint32_t rollouts_from_think_steps(int think_steps) {
-  if (think_steps <= 0) return 0;
-  if (think_steps <= 2) return 2; // Evaluate both prompt perspectives at greedy temp=0
-  return 4;                       // Exact parity with Kaggle lai.ask() & post-training Sample Check
+  if (think_steps <= 4) return 1; // Fast single rollout by default (matches Kaggle lai.ask() default)
+  if (think_steps <= 8) return 2; // Two deterministic prompt perspectives
+  return 4;                       // Full multi-view decoding when explicitly requested
 }
 
 static ThinkResult run_ask_impl(const std::string& lai_path,
@@ -1914,7 +1961,8 @@ static ThinkResult run_ask_impl(const std::string& lai_path,
     return res;
   }
   const auto& dc = eng->default_decode();
-  float eff_temp = (temperature > 0.0f && std::isfinite(temperature)) ? temperature : dc.temperature;
+  // Respect explicit greedy temperature == 0.0f; negative values mean "use model default".
+  float eff_temp = (temperature >= 0.0f && std::isfinite(temperature)) ? temperature : dc.temperature;
   uint32_t eff_max = static_cast<uint32_t>(std::max(16, std::min(512, max_tokens > 0 ? max_tokens : 128)));
   if (think_steps >= 12) eff_max = std::max<uint32_t>(eff_max, 256);
   else if (think_steps >= 8) eff_max = std::max<uint32_t>(eff_max, 192);
@@ -2016,12 +2064,12 @@ ThinkResult ask_chat(const std::string& lai_path,
   return run_ask_impl(lai_path, "", &history, think_steps, temperature, max_tokens);
 }
 
-int run_interactive_chat(const std::string& lai_path) {
+int run_interactive_chat(const std::string& lai_path, const std::string& single_prompt) {
   if (is_legacy_pre_transformer_header(lai_path)) {
     std::cerr << "[LAI1] This file uses the legacy pre-Transformer format. Retrain as LAI1.\n";
     return 1;
   }
-  return lityx::ai::run_interactive_chat(lai_path);
+  return lityx::ai::run_interactive_chat(lai_path, single_prompt);
 }
 
 int run_test_server(const std::string& lai_path, int preferred_port, bool open_browser) {
@@ -2093,45 +2141,58 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
   }
 
   const std::string session_token = generate_session_token();
+  const std::string launch_nonce = generate_session_token();
   const std::string html_page = replace_token_placeholder(kLaiTestHtml, session_token);
-  const std::string url = "http://127.0.0.1:" + std::to_string(port);
+  const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/?key=" + launch_nonce;
   std::cout << "[LAI Test Environment] Model loaded: " << lai_path << "\n";
   std::cout << "[LAI Test Environment] Running at: " << url << " (closes automatically with window)\n" << std::flush;
   if (open_browser) open_url_in_browser(url);
 
-  std::atomic<bool> running{true};
-  std::atomic<int> active_workers{0};
-  static constexpr int kMaxWorkers = 16;
-  std::mutex infer_mu;
-  std::mutex state_mu;
-  bool client_seen = false;
-  bool bye_pending = false;
-  auto last_ping = std::chrono::steady_clock::now();
-  auto bye_time = std::chrono::steady_clock::now();
-  std::mutex threads_mu;
-  std::condition_variable workers_cv;
+  struct ServerState {
+    std::atomic<bool> running{true};
+    std::mutex infer_mu;
+    std::mutex state_mu;
+    bool client_seen = false;
+    bool bye_pending = false;
+    std::chrono::steady_clock::time_point last_ping = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point bye_time = std::chrono::steady_clock::now();
+    std::mutex queue_mu;
+    std::condition_variable queue_cv;
+    std::deque<LaiSocket> req_queue;
+    std::string lai_path;
+    std::string session_token;
+    std::string launch_nonce;
+    std::string html_page;
+    std::string info_json;
+    int port = 0;
+    bool gpu_present = false;
+    LiveMetricsSampler metrics;
+  };
+  static constexpr size_t kWorkerThreads = 8;
+  static constexpr size_t kMaxQueue = 32;
+  auto st = std::make_shared<ServerState>();
+  st->lai_path = lai_path;
+  st->session_token = session_token;
+  st->launch_nonce = launch_nonce;
+  st->html_page = html_page;
+  st->info_json = info_json;
+  st->port = port;
+  st->gpu_present = gpu_present;
+  st->metrics.sample_json(gpu_present);
+  metrics.stop(); // ServerState owns its self-contained LiveMetricsSampler
 
-  auto touch_heartbeat = [&]() {
-    std::lock_guard<std::mutex> lk(state_mu);
-    client_seen = true;
-    bye_pending = false;
-    last_ping = std::chrono::steady_clock::now();
+  auto touch_heartbeat = [](const std::shared_ptr<ServerState>& s) {
+    std::lock_guard<std::mutex> lk(s->state_mu);
+    s->client_seen = true;
+    s->bye_pending = false;
+    s->last_ping = std::chrono::steady_clock::now();
   };
 
-  auto handle_client = [&](LaiSocket client) {
-    struct WorkerGuard {
-      std::atomic<int>& cnt;
-      std::mutex& mu;
-      std::condition_variable& cv;
+  auto handle_client = [touch_heartbeat](const std::shared_ptr<ServerState>& s, LaiSocket client) {
+    struct SocketGuard {
       LaiSocket sock;
-      ~WorkerGuard() {
-        lai_close_sock(sock);
-        if (cnt.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-          std::lock_guard<std::mutex> lk(mu);
-          cv.notify_all();
-        }
-      }
-    } guard{active_workers, threads_mu, workers_cv, client};
+      ~SocketGuard() { lai_close_sock(sock); }
+    } sock_guard{client};
 
     HttpRequest req;
     int parse_err = 0;
@@ -2152,7 +2213,7 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
       return;
     }
 
-    if (!is_allowed_host(req.host, port) || !is_allowed_origin(req.origin, port)) {
+    if (!is_allowed_host(req.host, s->port) || !is_allowed_origin(req.origin, s->port)) {
       send_http_response(client, 403, "Forbidden", "application/json",
                          "{\"ok\":false,\"error\":\"forbidden\"}");
       return;
@@ -2164,8 +2225,18 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
                            "{\"ok\":false,\"error\":\"method_not_allowed\"}");
         return;
       }
-      touch_heartbeat();
-      send_http_response(client, 200, "OK", "text/html; charset=utf-8", html_page);
+      const bool valid_key = constant_time_eq(req.query_key, s->launch_nonce);
+      const bool valid_cookie = constant_time_eq(req.cookie_sid, s->session_token);
+      if (!valid_key && !valid_cookie) {
+        send_http_response(client, 403, "Forbidden", "application/json",
+                           "{\"ok\":false,\"error\":\"missing_or_invalid_launch_key\"}");
+        return;
+      }
+      touch_heartbeat(s);
+      const std::string cookie_hdr = valid_key
+          ? ("Set-Cookie: lai_sid=" + s->session_token + "; HttpOnly; SameSite=Strict; Path=/\r\n")
+          : "";
+      send_http_response(client, 200, "OK", "text/html; charset=utf-8", s->html_page, cookie_hdr);
     } else if (req.path == "/style.css") {
       if (req.method != "GET" && req.method != "HEAD") {
         send_http_response(client, 405, "Method Not Allowed", "application/json",
@@ -2174,29 +2245,34 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
       }
       send_http_response(client, 200, "OK", "text/css; charset=utf-8", kLaiTestCss);
     } else if (req.path == "/api/info") {
-      if (!constant_time_eq(req.token, session_token)) {
+      if (!constant_time_eq(req.token, s->session_token)) {
         send_http_response(client, 403, "Forbidden", "application/json",
                            "{\"ok\":false,\"error\":\"forbidden\"}");
         return;
       }
-      touch_heartbeat();
-      send_http_response(client, 200, "OK", "application/json; charset=utf-8", info_json);
+      touch_heartbeat(s);
+      send_http_response(client, 200, "OK", "application/json; charset=utf-8", s->info_json);
     } else if (req.path == "/api/stats") {
-      if (!constant_time_eq(req.token, session_token)) {
+      if (!constant_time_eq(req.token, s->session_token)) {
         send_http_response(client, 403, "Forbidden", "application/json",
                            "{\"ok\":false,\"error\":\"forbidden\"}");
         return;
       }
-      touch_heartbeat();
+      touch_heartbeat(s);
       send_http_response(client, 200, "OK", "application/json; charset=utf-8",
-                         metrics.sample_json(gpu_present));
+                         s->metrics.sample_json(s->gpu_present));
     } else if (req.path == "/api/chat" && req.method == "POST") {
-      if (!constant_time_eq(req.token, session_token)) {
+      if (!constant_time_eq(req.token, s->session_token)) {
         send_http_response(client, 403, "Forbidden", "application/json",
                            "{\"ok\":false,\"error\":\"forbidden\"}");
         return;
       }
-      touch_heartbeat();
+      if (!is_json_content_type(req.content_type)) {
+        send_http_response(client, 415, "Unsupported Media Type", "application/json; charset=utf-8",
+                           "{\"ok\":false,\"error\":\"unsupported_media_type\",\"expected\":\"application/json\"}");
+        return;
+      }
+      touch_heartbeat(s);
       JsonVal jreq;
       std::string msg;
       std::vector<ChatMessage> history;
@@ -2227,13 +2303,12 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
       }
       ThinkResult tr;
       {
-        std::lock_guard<std::mutex> ilk(infer_mu);
+        std::lock_guard<std::mutex> ilk(s->infer_mu);
         tr = history.size() > 1
-            ? ask_chat(lai_path, history, steps, temp)
-            : ask_model(lai_path, msg, steps, temp);
+            ? ask_chat(s->lai_path, history, steps, temp)
+            : ask_model(s->lai_path, msg, steps, temp);
       }
-      // Refresh heartbeat AFTER inference so long CPU generations never trigger timeout exit.
-      touch_heartbeat();
+      touch_heartbeat(s);
       std::ostringstream resp;
       resp << "{"
            << "\"ok\":" << (tr.ok ? "true" : "false") << ","
@@ -2250,6 +2325,11 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
       const char* status = tr.ok ? "OK" : (code == 400 ? "Bad Request" : "Internal Server Error");
       send_http_response(client, code, status, "application/json; charset=utf-8", resp.str());
     } else if (req.path == "/api/bye" && req.method == "POST") {
+      if (!req.body.empty() && !is_json_content_type(req.content_type)) {
+        send_http_response(client, 415, "Unsupported Media Type", "application/json; charset=utf-8",
+                           "{\"ok\":false,\"error\":\"unsupported_media_type\",\"expected\":\"application/json\"}");
+        return;
+      }
       std::string tok = req.token;
       if (tok.empty() && !req.body.empty()) {
         JsonVal jreq;
@@ -2259,93 +2339,160 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
           }
         }
       }
-      if (!constant_time_eq(tok, session_token)) {
+      if (!constant_time_eq(tok, s->session_token)) {
         send_http_response(client, 403, "Forbidden", "application/json",
                            "{\"ok\":false,\"error\":\"forbidden\"}");
         return;
       }
       {
-        std::lock_guard<std::mutex> lk(state_mu);
-        bye_pending = true;
-        bye_time = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(s->state_mu);
+        s->bye_pending = true;
+        s->bye_time = std::chrono::steady_clock::now();
       }
       send_http_response(client, 200, "OK", "application/json", "{\"ok\":true}");
     } else if (req.path == "/api/shutdown" && req.method == "POST") {
-      if (!constant_time_eq(req.token, session_token)) {
+      if (!constant_time_eq(req.token, s->session_token)) {
         send_http_response(client, 403, "Forbidden", "application/json",
                            "{\"ok\":false,\"error\":\"forbidden\"}");
         return;
       }
       send_http_response(client, 200, "OK", "application/json", "{\"ok\":true}");
-      running.store(false, std::memory_order_release);
+      s->running.store(false, std::memory_order_release);
+      s->queue_cv.notify_all();
     } else {
       send_http_response(client, 404, "Not Found", "application/json",
                          "{\"ok\":false,\"error\":\"not_found\"}");
     }
   };
 
-  while (running.load(std::memory_order_acquire)) {
+  // Bounded fixed-size worker pool consuming accepted sockets from a FIFO queue.
+  std::vector<std::thread> worker_pool;
+  worker_pool.reserve(kWorkerThreads);
+  for (size_t wi = 0; wi < kWorkerThreads; ++wi) {
+    worker_pool.emplace_back([st, &handle_client]() {
+      while (true) {
+        LaiSocket client = kInvalidSock;
+        {
+          std::unique_lock<std::mutex> qlk(st->queue_mu);
+          st->queue_cv.wait(qlk, [&]() {
+            return !st->req_queue.empty() || !st->running.load(std::memory_order_acquire);
+          });
+          if (st->req_queue.empty()) {
+            if (!st->running.load(std::memory_order_acquire)) break;
+            continue;
+          }
+          client = st->req_queue.front();
+          st->req_queue.pop_front();
+        }
+        handle_client(st, client);
+      }
+    });
+  }
+
+  auto enqueue_client = [&](LaiSocket client) {
+    bool queued = false;
+    {
+      std::lock_guard<std::mutex> qlk(st->queue_mu);
+      if (st->req_queue.size() < kMaxQueue && st->running.load(std::memory_order_acquire)) {
+        st->req_queue.push_back(client);
+        queued = true;
+      }
+    }
+    if (queued) {
+      st->queue_cv.notify_one();
+    } else {
+      configure_client_socket(client, 1000);
+      send_http_response(client, 503, "Service Unavailable", "application/json",
+                         "{\"ok\":false,\"error\":\"server_busy\"}");
+      lai_close_sock(client);
+    }
+  };
+
+#if defined(__linux__)
+  int epfd = epoll_create1(EPOLL_CLOEXEC);
+  if (epfd >= 0) {
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.fd = srv;
+    if (epoll_ctl(epfd, EPOLL_CTL_ADD, srv, &ev) != 0) {
+      close(epfd);
+      epfd = -1;
+    }
+  }
+#endif
+
+  while (st->running.load(std::memory_order_acquire)) {
+    bool ready = false;
+#if defined(__linux__)
+    if (epfd >= 0) {
+      epoll_event ev{};
+      int n = epoll_wait(epfd, &ev, 1, 250);
+      ready = (n > 0 && (ev.events & EPOLLIN));
+    } else {
+      pollfd pfd{};
+      pfd.fd = srv;
+      pfd.events = POLLIN;
+      int n = poll(&pfd, 1, 250);
+      ready = (n > 0 && (pfd.revents & POLLIN));
+    }
+#elif !defined(_WIN32)
+    pollfd pfd{};
+    pfd.fd = srv;
+    pfd.events = POLLIN;
+    int n = poll(&pfd, 1, 250);
+    ready = (n > 0 && (pfd.revents & POLLIN));
+#else
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(srv, &rfds);
     timeval tv{};
     tv.tv_sec = 0;
     tv.tv_usec = 250000;
-
     int sel = select(static_cast<int>(srv + 1), &rfds, nullptr, nullptr, &tv);
+    ready = (sel > 0 && FD_ISSET(srv, &rfds));
+#endif
     auto now = std::chrono::steady_clock::now();
 
-    if (sel > 0 && FD_ISSET(srv, &rfds)) {
+    if (ready) {
       sockaddr_in cli{};
       socklen_t clen = sizeof(cli);
       LaiSocket client = accept(srv, reinterpret_cast<sockaddr*>(&cli), &clen);
       if (client != kInvalidSock) {
-        if (active_workers.load(std::memory_order_acquire) >= kMaxWorkers) {
-          configure_client_socket(client, 1000);
-          send_http_response(client, 503, "Service Unavailable", "application/json",
-                             "{\"ok\":false,\"error\":\"server_busy\"}");
-          lai_close_sock(client);
-        } else {
-          active_workers.fetch_add(1, std::memory_order_acq_rel);
-          try {
-            std::thread(handle_client, client).detach();
-          } catch (...) {
-            if (active_workers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-              std::lock_guard<std::mutex> lk(threads_mu);
-              workers_cv.notify_all();
-            }
-            lai_close_sock(client);
-          }
-        }
+        enqueue_client(client);
       }
     }
 
     // Auto-stop and unload model when window closes (2.5s grace allows F5 reload).
     bool should_stop = false;
     {
-      std::lock_guard<std::mutex> lk(state_mu);
-      if (bye_pending &&
-          std::chrono::duration_cast<std::chrono::milliseconds>(now - bye_time).count() >= 2500) {
+      std::lock_guard<std::mutex> lk(st->state_mu);
+      if (st->bye_pending &&
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - st->bye_time).count() >= 2500) {
         should_stop = true;
       }
-      // 120s heartbeat grace for throttled background browser tabs.
-      if (open_browser && client_seen &&
-          std::chrono::duration_cast<std::chrono::seconds>(now - last_ping).count() >= 120) {
+      if (open_browser && st->client_seen &&
+          std::chrono::duration_cast<std::chrono::seconds>(now - st->last_ping).count() >= 120) {
         should_stop = true;
       }
     }
-    if (should_stop) running.store(false, std::memory_order_release);
+    if (should_stop) {
+      st->running.store(false, std::memory_order_release);
+      st->queue_cv.notify_all();
+    }
   }
 
+#if defined(__linux__)
+  if (epfd >= 0) close(epfd);
+#endif
   lai_close_sock(srv);
-  // Wait briefly for in-flight workers before unloading the resident model.
-  {
-    std::unique_lock<std::mutex> lk(threads_mu);
-    workers_cv.wait_for(lk, std::chrono::seconds(10), [&]() {
-      return active_workers.load(std::memory_order_acquire) == 0;
-    });
+  // Wake and join ALL worker pool threads cleanly before unloading model/metrics (no use-after-free).
+  st->running.store(false, std::memory_order_release);
+  st->queue_cv.notify_all();
+  for (auto& wt : worker_pool) {
+    if (wt.joinable()) wt.join();
   }
-  metrics.stop();
+  worker_pool.clear();
+  st->metrics.stop();
 #ifdef _WIN32
   WSACleanup();
 #endif
@@ -2363,63 +2510,82 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
 
 extern "C" {
 
+static LityxStrSlice lai_alloc_slice(const std::string& value) {
+  const size_t n = value.size();
+  uint8_t* buf = new (std::nothrow) uint8_t[n + 1];
+  if (!buf) return LityxStrSlice{nullptr, 0};
+  if (n > 0) std::memcpy(buf, value.data(), n);
+  buf[n] = '\0'; // NUL-terminated for convenient C callers; caller frees via lx_lai_free_slice
+  return LityxStrSlice{buf, n};
+}
+
+void lx_lai_free_slice(LityxStrSlice slice) {
+  delete[] const_cast<uint8_t*>(slice.ptr);
+}
+
+void lx_lai_free_cstr(char* ptr) {
+  delete[] ptr;
+}
+
 static const char* lai_stash_cstr(std::string value) {
-  static thread_local std::array<std::string, 8> ring;
+  // Legacy compatibility shim (deprecated); prefer lx_lai_*_slice + lx_lai_free_slice.
+  static constexpr size_t kRingSize = 64u;
+  static thread_local std::array<std::string, kRingSize> ring;
   static thread_local size_t idx = 0;
   std::string& slot = ring[idx];
-  idx = (idx + 1) & 7u;
+  idx = (idx + 1u) & (kRingSize - 1u);
   slot = std::move(value);
   return slot.c_str();
 }
 
-const char* lx_lai_devices_cstr(void) {
+LityxStrSlice lx_lai_devices_slice(void) {
   try {
-    return lai_stash_cstr(lityx_lai::devices_report_json());
+    return lai_alloc_slice(lityx_lai::devices_report_json());
   } catch (...) {
-    return lai_stash_cstr("[]");
+    return lai_alloc_slice("[]");
   }
 }
 
-const char* lx_lai_hw_cstr(void) {
+LityxStrSlice lx_lai_hw_slice(void) {
   try {
-    return lai_stash_cstr(lityx_lai::hardware_report_json());
+    return lai_alloc_slice(lityx_lai::hardware_report_json());
   } catch (...) {
-    return lai_stash_cstr("{}");
+    return lai_alloc_slice("{}");
   }
 }
 
-const char* lx_lai_packs_cstr(void) {
+LityxStrSlice lx_lai_packs_slice(void) {
   try {
-    return lai_stash_cstr(lityx_lai::list_packs_json());
+    return lai_alloc_slice(lityx_lai::list_packs_json());
   } catch (...) {
-    return lai_stash_cstr("[]");
+    return lai_alloc_slice("[]");
   }
 }
 
-const char* lx_lai_train_cstr(const char* data_path, const char* out_path) {
+LityxStrSlice lx_lai_train_slice(const char* data_path, const char* out_path) {
   try {
     std::string dp = data_path ? data_path : "";
     std::string op = (out_path && out_path[0]) ? out_path : "model.lai";
     auto r = lityx_lai::train_and_save(dp, op, true);
-    return lai_stash_cstr(lityx_lai::train_result_json(r));
+    return lai_alloc_slice(lityx_lai::train_result_json(r));
   } catch (const std::exception& ex) {
     lityx_lai::TrainResult r;
     r.ok = false;
     r.error = ex.what();
-    return lai_stash_cstr(lityx_lai::train_result_json(r));
+    return lai_alloc_slice(lityx_lai::train_result_json(r));
   } catch (...) {
-    return lai_stash_cstr("{\"ok\":false,\"error\":\"unexpected_error\"}");
+    return lai_alloc_slice("{\"ok\":false,\"error\":\"unexpected_error\"}");
   }
 }
 
-const char* lx_lai_train_pro_cstr(const char* data_path,
-                                  const char* out_path,
-                                  const char* preset,
-                                  const char* precision,
-                                  const char* std_packs_csv,
-                                  const char* deep_packs_csv,
-                                  int32_t epochs,
-                                  const char* system_prompt) {
+LityxStrSlice lx_lai_train_pro_slice(const char* data_path,
+                                     const char* out_path,
+                                     const char* preset,
+                                     const char* precision,
+                                     const char* std_packs_csv,
+                                     const char* deep_packs_csv,
+                                     int32_t epochs,
+                                     const char* system_prompt) {
   try {
     lityx_lai::TrainOptions opts;
     opts.preset = (preset && preset[0]) ? preset : "auto";
@@ -2432,42 +2598,84 @@ const char* lx_lai_train_pro_cstr(const char* data_path,
     std::string dp = data_path ? data_path : "";
     std::string op = (out_path && out_path[0]) ? out_path : "model.lai";
     auto r = lityx_lai::train_with_options(dp, op, opts);
-    return lai_stash_cstr(lityx_lai::train_result_json(r));
+    return lai_alloc_slice(lityx_lai::train_result_json(r));
   } catch (const std::exception& ex) {
     lityx_lai::TrainResult r;
     r.ok = false;
     r.error = ex.what();
-    return lai_stash_cstr(lityx_lai::train_result_json(r));
+    return lai_alloc_slice(lityx_lai::train_result_json(r));
   } catch (...) {
-    return lai_stash_cstr("{\"ok\":false,\"error\":\"unexpected_error\"}");
+    return lai_alloc_slice("{\"ok\":false,\"error\":\"unexpected_error\"}");
   }
 }
 
-const char* lx_lai_inspect_cstr(const char* lai_path) {
+LityxStrSlice lx_lai_inspect_slice(const char* lai_path) {
   try {
-    return lai_stash_cstr(lityx_lai::inspect_model_json(lai_path ? lai_path : ""));
+    return lai_alloc_slice(lityx_lai::inspect_model_json(lai_path ? lai_path : ""));
   } catch (const std::exception& ex) {
-    return lai_stash_cstr("{\"ok\":false,\"error\":\"" + lityx_lai::json_escape(ex.what()) + "\"}");
+    return lai_alloc_slice("{\"ok\":false,\"error\":\"" + lityx_lai::json_escape(ex.what()) + "\"}");
   } catch (...) {
-    return lai_stash_cstr("{\"ok\":false,\"error\":\"unexpected_error\"}");
+    return lai_alloc_slice("{\"ok\":false,\"error\":\"unexpected_error\"}");
   }
 }
 
-const char* lx_lai_ask_cstr(const char* lai_path, const char* prompt, int32_t think_steps) {
+LityxStrSlice lx_lai_ask_slice(const char* lai_path, const char* prompt, int32_t think_steps) {
   try {
     auto r = lityx_lai::ask_model(lai_path ? lai_path : "", prompt ? prompt : "", think_steps);
     if (!r.ok) {
-      return lai_stash_cstr(r.error.empty() ? "Error: unable to generate response." : ("Error: " + r.error));
+      return lai_alloc_slice(r.error.empty() ? "Error: unable to generate response." : ("Error: " + r.error));
     }
     if (!r.thinking_summary.empty()) {
-      return lai_stash_cstr("[Thinking]\n" + r.thinking_summary + "\n\n[Response]\n" + r.answer);
+      return lai_alloc_slice("[Thinking]\n" + r.thinking_summary + "\n\n[Response]\n" + r.answer);
     }
-    return lai_stash_cstr(r.answer);
+    return lai_alloc_slice(r.answer);
   } catch (const std::exception& ex) {
-    return lai_stash_cstr(std::string("Error: ") + ex.what());
+    return lai_alloc_slice(std::string("Error: ") + ex.what());
   } catch (...) {
-    return lai_stash_cstr("Error: unexpected exception.");
+    return lai_alloc_slice("Error: unexpected exception.");
   }
+}
+
+static const char* lai_slice_to_legacy_cstr(LityxStrSlice s) {
+  std::string out(s.ptr ? reinterpret_cast<const char*>(s.ptr) : "", s.len);
+  lx_lai_free_slice(s);
+  return lai_stash_cstr(std::move(out));
+}
+
+const char* lx_lai_devices_cstr(void) {
+  return lai_slice_to_legacy_cstr(lx_lai_devices_slice());
+}
+
+const char* lx_lai_hw_cstr(void) {
+  return lai_slice_to_legacy_cstr(lx_lai_hw_slice());
+}
+
+const char* lx_lai_packs_cstr(void) {
+  return lai_slice_to_legacy_cstr(lx_lai_packs_slice());
+}
+
+const char* lx_lai_train_cstr(const char* data_path, const char* out_path) {
+  return lai_slice_to_legacy_cstr(lx_lai_train_slice(data_path, out_path));
+}
+
+const char* lx_lai_train_pro_cstr(const char* data_path,
+                                  const char* out_path,
+                                  const char* preset,
+                                  const char* precision,
+                                  const char* std_packs_csv,
+                                  const char* deep_packs_csv,
+                                  int32_t epochs,
+                                  const char* system_prompt) {
+  return lai_slice_to_legacy_cstr(lx_lai_train_pro_slice(
+      data_path, out_path, preset, precision, std_packs_csv, deep_packs_csv, epochs, system_prompt));
+}
+
+const char* lx_lai_inspect_cstr(const char* lai_path) {
+  return lai_slice_to_legacy_cstr(lx_lai_inspect_slice(lai_path));
+}
+
+const char* lx_lai_ask_cstr(const char* lai_path, const char* prompt, int32_t think_steps) {
+  return lai_slice_to_legacy_cstr(lx_lai_ask_slice(lai_path, prompt, think_steps));
 }
 
 int32_t lx_lai_test_ui(const char* lai_path) {
@@ -2481,6 +2689,14 @@ int32_t lx_lai_test_ui(const char* lai_path) {
 int32_t lx_lai_runai(const char* lai_path) {
   try {
     return lityx_lai::run_interactive_chat(lai_path ? lai_path : "model.lai");
+  } catch (...) {
+    return 1;
+  }
+}
+
+int32_t lx_lai_runai_once(const char* lai_path, const char* prompt) {
+  try {
+    return lityx_lai::run_interactive_chat(lai_path ? lai_path : "model.lai", prompt ? prompt : "");
   } catch (...) {
     return 1;
   }

@@ -11,7 +11,7 @@ if [[ ! -d "$COMPILER_DIR" && -d "$EXT_ROOT/../compiler" ]]; then
 fi
 
 LX_HOME="${HOME}/.lityx"
-LX_REV="20.2.14-lai1"
+LX_REV="20.2.19-lai1"
 
 build_fast_quiet() {
   local cxx=""
@@ -84,7 +84,7 @@ build_toolchain() {
     "$COMPILER_DIR/cpp-runtime/src/lityx_c_api.cpp" -o "$LX_HOME/lib/lityx_c_api.o" >>"$log_file" 2>&1
   "$cxx" -std=c++17 -O3 -funroll-loops -fPIC -DLITYX_BUILD_SHARED -DLITYX_SEPARATE_GL_BACKEND -c -I"$COMPILER_DIR/cpp-runtime/include" \
     "$COMPILER_DIR/cpp-runtime/src/lityx_lai.cpp" -o "$LX_HOME/lib/lityx_lai.o" >>"$log_file" 2>&1
-  echo "20.2.14-lai1" >"$LX_HOME/lib/.runtime_rev"
+  echo "20.2.19-lai1" >"$LX_HOME/lib/.runtime_rev"
 
   if ! cargo build --release --quiet \
     --manifest-path "$COMPILER_DIR/rust-frontend/Cargo.toml" \
@@ -98,7 +98,7 @@ build_toolchain() {
 }
 
 case "${1:-}" in
-  run|runai|check|version|--version|-v)
+  run|runai|chat|check|version|--version|-v)
     run_fast_or_vm "$@"
     ;;
   setup)
@@ -119,7 +119,7 @@ case "${1:-}" in
     echo "Lityx CLI v20.0.0 (UTF-8 TR + LAI1 Transformer + LiGame 3D OpenGL 3.3 + C ABI)" >&2
     echo "  lx run <file.lx>                     Run Lityx file immediately" >&2
     echo "  lx run test <model.lai>              Open lightweight HTML/CSS LAI1 test UI" >&2
-    echo "  lx runai <model.lai>                 Start interactive terminal chat with a .lai model" >&2
+    echo "  lx runai|chat <model.lai> [--ask q]  Single-load terminal chat (Kaggle/SSH ready)" >&2
     echo "  lx build <file.lx> [-o out]          Compile via Rust + C++ + LLVM to native binary" >&2
     echo "  lx build <file.lx> --shared [-o lib] Compile C-ABI shared library (.so/.dylib) + .h" >&2
     echo "  lx build <file.lx> --emit-llvm       Emit SSA LLVM IR" >&2

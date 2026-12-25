@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  linux-build-and-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ python3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check JS VM syntax
+        run: node --check vscode-lityx/bin/lx-vm.js
+
+      - name: Configure and build (separate TU via CMake)
+        run: |
+          cmake -S compiler/cpp-runtime -B build -DLITYX_EXTERNAL_AI_TU=ON -DLITYX_BUILD_FAST_VM=ON -DLITYX_BUILD_TESTS=ON
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+      - name: Smoke test unity lx-fast build
+        run: |
+          g++ -std=c++17 -O2 -Icompiler/cpp-runtime/include compiler/cpp-vm/lityx_fast_vm.cpp -o /tmp/lx-fast-ci -lpthread -ldl
+          /tmp/lx-fast-ci version
+          rm -f /tmp/lx-fast-ci

@@ -582,7 +582,7 @@ int64_t lx_str_to_int(const LxString* s) {
 
 double lx_str_to_float(const LxString* s) {
   if (!s) return 0.0;
-  return std::strtod(s->data, nullptr);
+  return lx_locale::parse_double_c(s->data, nullptr);
 }
 
 LxString* lx_int_to_str(int64_t v) {

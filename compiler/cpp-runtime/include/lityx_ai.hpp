@@ -147,11 +147,11 @@ struct KnowledgePackSpec {
 };
 
 struct DecodeConfig {
-    float temperature = 0.10f;
-    uint32_t top_k = 10;
-    float top_p = 0.82f;
+    float temperature = 0.05f;
+    uint32_t top_k = 8;
+    float top_p = 0.80f;
     float repeat_penalty = 1.04f;
-    float min_p = 0.12f;
+    float min_p = 0.15f;
 };
 
 struct TransformerConfig {
@@ -227,6 +227,26 @@ public:
     void parallel_for(size_t total, const std::function<void(size_t, size_t)>& fn);
     void parallel_for_indexed(size_t total, const std::function<void(size_t, size_t, size_t)>& fn);
     void run_per_thread(const std::function<void(size_t, size_t)>& fn);
+
+    // Zero-type-erasure fast paths for small/hot parallel dispatch
+    template <typename Fn>
+    void parallel_for_t(size_t total, Fn&& fn) {
+        if (total == 0) return;
+        if (workers_.empty() || total <= 1) {
+            fn(0, total);
+            return;
+        }
+        parallel_for(total, std::function<void(size_t, size_t)>(std::forward<Fn>(fn)));
+    }
+    template <typename Fn>
+    void parallel_for_indexed_t(size_t total, Fn&& fn) {
+        if (total == 0) return;
+        if (workers_.empty() || total <= 1) {
+            fn(0, 0, total);
+            return;
+        }
+        parallel_for_indexed(total, std::function<void(size_t, size_t, size_t)>(std::forward<Fn>(fn)));
+    }
 
 private:
     std::vector<std::thread> workers_;
@@ -542,7 +562,8 @@ private:
         const std::string& ssd_cache_dir,
         size_t& out_candidates_evaluated,
         size_t& out_round1_probed,
-        size_t& out_finalists_probed
+        size_t& out_finalists_probed,
+        BpeTokenizer* out_reused_tok = nullptr
     );
 
     void matmul_nn(const float* A, const float* B, float* C, size_t M, size_t N, size_t K, bool accumulate = false, bool use_pool = true, bool use_blas = true, bool cache_b = false);
@@ -628,7 +649,7 @@ private:
     );
 };
 
-int run_interactive_chat(const std::string& lai_path);
+int run_interactive_chat(const std::string& lai_path, const std::string& single_prompt = "");
 int run_worker_loop(const std::string& lai_path);
 
 } // namespace lityx::ai

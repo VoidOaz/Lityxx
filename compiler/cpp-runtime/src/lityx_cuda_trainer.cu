@@ -3,12 +3,14 @@
 // Loaded dynamically at runtime via dlopen so lx-fast remains 100% zero-SDK & portable on CPU/Windows machines.
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cublas_v2.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -111,42 +113,67 @@ __global__ void rmsnorm_fwd_kernel(
     }
 }
 
+// Zero-atomic RMSNorm backward: Phase 1 accumulates dw partials per block (<=32 rows, ~32 KB scratch)
 __global__ void rmsnorm_bwd_kernel(
     const float* __restrict__ x,
     const float* __restrict__ dy,
     const float* __restrict__ w,
     const float* __restrict__ inv_rms,
-    float* __restrict__ dw,
+    float* __restrict__ dw_partials,
     float* __restrict__ dx,
     int BT, int D, int accum_dx
 ) {
     extern __shared__ float smem[];
-    int bt = blockIdx.x;
-    if (bt >= BT) return;
-    const float* xr = x + static_cast<size_t>(bt) * D;
-    const float* dyr = dy + static_cast<size_t>(bt) * D;
-    float* dxr = dx + static_cast<size_t>(bt) * D;
-    float inv = inv_rms[bt];
-
-    float dot = 0.0f;
+    int pid = blockIdx.x;
+    int pstride = gridDim.x;
+    float* dw_row = dw_partials + static_cast<size_t>(pid) * D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        float dyv = dyr[d];
-        float xv = xr[d];
-        atomicAdd(&dw[d], dyv * xv * inv);
-        dot += (dyv * w[d]) * xv;
+        dw_row[d] = 0.0f;
     }
-    smem[threadIdx.x] = dot;
     __syncthreads();
-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+
+    for (int bt = pid; bt < BT; bt += pstride) {
+        const float* xr = x + static_cast<size_t>(bt) * D;
+        const float* dyr = dy + static_cast<size_t>(bt) * D;
+        float* dxr = dx + static_cast<size_t>(bt) * D;
+        float inv = inv_rms[bt];
+
+        float dot = 0.0f;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float dyv = dyr[d];
+            float xv = xr[d];
+            dw_row[d] += dyv * xv * inv;
+            dot += (dyv * w[d]) * xv;
+        }
+        smem[threadIdx.x] = dot;
+        __syncthreads();
+        for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+            if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+            __syncthreads();
+        }
+        float coeff = smem[0] * inv * inv / static_cast<float>(D);
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float val = inv * (dyr[d] * w[d] - xr[d] * coeff);
+            if (accum_dx) dxr[d] += val;
+            else dxr[d] = val;
+        }
         __syncthreads();
     }
-    float coeff = smem[0] * inv * inv / static_cast<float>(D);
-    for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        float val = inv * (dyr[d] * w[d] - xr[d] * coeff);
-        if (accum_dx) dxr[d] += val;
-        else dxr[d] = val;
+}
+
+// Phase 2: Sum <=32 partial rows into dw[d] with ZERO atomicAdd.
+__global__ void rmsnorm_dw_reduce_kernel(
+    const float* __restrict__ dw_partials,
+    float* __restrict__ dw,
+    int n_rows, int D
+) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    float acc = 0.0f;
+    for (int r = 0; r < n_rows; ++r) {
+        acc += dw_partials[static_cast<size_t>(r) * D + d];
     }
+    dw[d] += acc;
 }
 
 __global__ void rope_fwd_kernel(
@@ -296,15 +323,19 @@ __global__ void attn_fwd_kernel(
     }
 }
 
-// One block per (b, h, t). Dynamic shared memory: 2 * T * sizeof(float)
-__global__ void attn_bwd_kernel(
+// Two-phase exact attention backward with ZERO atomicAdd contention:
+//   Phase 1 (attn_bwd_dq_kernel): one block per (b, h, t). Writes dq[b,h,t,:] plus scalar lse & row_dot.
+//   Phase 2 (attn_bwd_dkv_kernel): one block per (b, h, s). Recomputes causal softmax weights from lse & row_dot,
+//                                  accumulates dk/dv in registers, writes dk[b,h,s,:] & dv[b,h,s,:] ONCE.
+// Dynamic shared memory for Phase 1: 2 * T * sizeof(float)
+__global__ void attn_bwd_dq_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k,
     const float* __restrict__ v,
     const float* __restrict__ d_out,
     float* __restrict__ dq,
-    float* __restrict__ dk,
-    float* __restrict__ dv,
+    float* __restrict__ lse_out,
+    float* __restrict__ rdot_out,
     int B, int T, int H, int HD, float scale
 ) {
     extern __shared__ float smem[];
@@ -365,7 +396,8 @@ __global__ void attn_bwd_kernel(
         if (threadIdx.x < stride) red[threadIdx.x] += red[threadIdx.x + stride];
         __syncthreads();
     }
-    float inv_sum = 1.0f / (red[0] + 1.0e-12f);
+    float sum_e = red[0] + 1.0e-12f;
+    float inv_sum = 1.0f / sum_e;
     __syncthreads(); // Ensure all warps read inv_sum before red[] is reused for local_rdot
 
     float local_rdot = 0.0f;
@@ -381,6 +413,11 @@ __global__ void attn_bwd_kernel(
         __syncthreads();
     }
     float row_dot = red[0];
+    if (threadIdx.x == 0) {
+        size_t stat_idx = (static_cast<size_t>(b * H + h) * T) + t;
+        lse_out[stat_idx] = max_sc + logf(sum_e);
+        rdot_out[stat_idx] = row_dot;
+    }
 
     for (int s = threadIdx.x; s < nkeys; s += blockDim.x) {
         dp[s] = pr[s] * (dp[s] - row_dot) * scale; // dscore
@@ -388,17 +425,75 @@ __global__ void attn_bwd_kernel(
     __syncthreads();
 
     for (int d = threadIdx.x; d < HD; d += blockDim.x) {
-        float q_d = qh[d];
-        float do_d = douth[d];
         float dq_acc = 0.0f;
         for (int s = 0; s < nkeys; ++s) {
             size_t soff = b_base + static_cast<size_t>(s) * D + d;
-            float ds = dp[s];
-            dq_acc += ds * k[soff];
-            atomicAdd(&dk[soff], ds * q_d);
-            atomicAdd(&dv[soff], pr[s] * do_d);
+            dq_acc += dp[s] * k[soff];
         }
         dqh[d] = dq_acc;
+    }
+}
+
+// Phase 2: One block per (b, h, s). ZERO atomicAdd. Dynamic shared memory: (2 * T + 2 * HD) * sizeof(float)
+__global__ void attn_bwd_dkv_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ d_out,
+    const float* __restrict__ lse_in,
+    const float* __restrict__ rdot_in,
+    float* __restrict__ dk,
+    float* __restrict__ dv,
+    int B, int T, int H, int HD, float scale
+) {
+    extern __shared__ float smem[];
+    float* pr = smem;               // length T
+    float* ds = smem + T;           // length T
+    float* k_s = smem + 2 * T;      // length HD
+    float* v_s = smem + 2 * T + HD; // length HD
+
+    int blk = blockIdx.x;
+    int s = blk % T;
+    int tmp = blk / T;
+    int h = tmp % H;
+    int b = tmp / H;
+    if (b >= B) return;
+
+    int D = H * HD;
+    size_t b_base = static_cast<size_t>(b * T) * D + h * HD;
+    size_t s_off = b_base + static_cast<size_t>(s) * D;
+    size_t stat_base = static_cast<size_t>(b * H + h) * T;
+
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+        k_s[d] = k[s_off + d];
+        v_s[d] = v[s_off + d];
+    }
+    __syncthreads();
+
+    for (int t = s + threadIdx.x; t < T; t += blockDim.x) {
+        size_t t_off = b_base + static_cast<size_t>(t) * D;
+        float dot_qk = 0.0f;
+        float dot_dv = 0.0f;
+        for (int d = 0; d < HD; ++d) {
+            dot_qk += q[t_off + d] * k_s[d];
+            dot_dv += d_out[t_off + d] * v_s[d];
+        }
+        float p = expf(dot_qk * scale - lse_in[stat_base + t]);
+        pr[t] = p;
+        ds[t] = p * (dot_dv - rdot_in[stat_base + t]) * scale;
+    }
+    __syncthreads();
+
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+        float dk_acc = 0.0f;
+        float dv_acc = 0.0f;
+        for (int t = s; t < T; ++t) {
+            size_t t_off = b_base + static_cast<size_t>(t) * D + d;
+            dk_acc += ds[t] * q[t_off];
+            dv_acc += pr[t] * d_out[t_off];
+        }
+        dk[s_off + d] = dk_acc;
+        dv[s_off + d] = dv_acc;
     }
 }
 
@@ -659,8 +754,33 @@ __global__ void adamw_ema_kernel(
     }
 }
 
+__global__ void f32_to_f16_kernel(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    size_t n,
+    float scale,
+    int* __restrict__ overflow_flag
+) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = src[i];
+    if (!isfinite(v)) {
+        if (overflow_flag) *overflow_flag = 1;
+        dst[i] = __float2half_rn(0.0f);
+        return;
+    }
+    float sv = v * scale;
+    if (sv > 65504.0f || sv < -65504.0f || !isfinite(sv)) {
+        if (overflow_flag) *overflow_flag = 1;
+        sv = (sv > 0.0f) ? 65504.0f : -65504.0f;
+    }
+    dst[i] = __float2half_rn(sv);
+}
+
 // ============================================================================
 // cuBLAS Row-Major Wrappers (matches LityxNeuralEngine::matmul_nn/nt/tn 1:1)
+// Supports FP16 Tensor Core AMP (FP32 accum & master weights) on sm_70+ GPUs
+// with automatic fallback to exact FP32 cublasSgemm.
 // ============================================================================
 
 inline bool sgemm_rm(
@@ -743,7 +863,20 @@ struct GpuState {
     float* d_dq = nullptr;
     float* d_dk = nullptr;
     float* d_dv = nullptr;
+    float* d_attn_lse = nullptr;
+    float* d_attn_rdot = nullptr;
+    float* d_rms_dw_partials = nullptr;
     float* d_d_x_norm1 = nullptr;
+
+    // FP16 Tensor Core AMP buffers (populated only when ctx.use_amp == 1)
+    __half* d_half_A = nullptr;
+    __half* d_half_B = nullptr;
+    __half* d_W_half = nullptr;
+    int* d_amp_overflow = nullptr;
+    int w_half_valid = 0;
+    int p2p_to_0 = 0;
+    size_t half_cap_A = 0;
+    size_t half_cap_B = 0;
 
     std::vector<GpuLayerActs> acts;
 };
@@ -754,6 +887,11 @@ struct CudaTrainerCtx {
     int max_T = 0, max_micro_bs = 0;
     float norm_eps = 1e-5f;
     int use_ema_alloc = 0;
+    int use_amp = 0;
+    float amp_scale_mult = 1.0f;
+    int amp_clean_steps = 0;
+    int min_cc_major = 0;
+    int min_cc_minor = 0;
 
     size_t total_params = 0;
     std::vector<size_t> t_offsets;
@@ -765,6 +903,76 @@ struct CudaTrainerCtx {
 };
 
 inline bool cuda_ok(cudaError_t err) { return err == cudaSuccess; }
+
+inline bool cuda_check_launch(const char* name) {
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "[CUDA Error] Kernel '%s' launch failed: %s\n", name, cudaGetErrorString(err));
+        std::fflush(stderr);
+        return false;
+    }
+    return true;
+}
+
+inline bool ensure_w_half_cache(const CudaTrainerCtx& ctx, GpuState& gs) {
+    if (!ctx.use_amp || !gs.d_W_half || ctx.total_params == 0) return false;
+    if (gs.w_half_valid) return true;
+    f32_to_f16_kernel<<<static_cast<unsigned>((ctx.total_params + 255) / 256), 256>>>(
+        gs.d_W, gs.d_W_half, ctx.total_params, 1.0f, gs.d_amp_overflow);
+    if (!cuda_check_launch("f32_to_f16_kernel(W_cache)")) return false;
+    gs.w_half_valid = 1;
+    return true;
+}
+
+inline bool sgemm_rm_amp(
+    const CudaTrainerCtx& ctx, GpuState& gs, int op,
+    const float* A, const float* B, float* C,
+    int M, int N, int K, bool accumulate, float base_scale_a = 1.0f
+) {
+    if (ctx.use_amp && gs.d_half_A && gs.d_half_B) {
+        const float scale_a = (base_scale_a > 1.0f) ? std::max(1.0f, base_scale_a * ctx.amp_scale_mult) : 1.0f;
+        const size_t nA = static_cast<size_t>(M) * static_cast<size_t>(K);
+        const size_t nB = static_cast<size_t>(N) * static_cast<size_t>(K);
+        const bool b_in_w = (gs.d_W_half != nullptr && gs.w_half_valid != 0 &&
+                             B >= gs.d_W && (static_cast<size_t>(B - gs.d_W) + nB) <= ctx.total_params);
+        if (nA <= gs.half_cap_A && (b_in_w || nB <= gs.half_cap_B)) {
+            if (nA > 0) {
+                f32_to_f16_kernel<<<static_cast<unsigned>((nA + 255) / 256), 256>>>(
+                    A, gs.d_half_A, nA, scale_a, gs.d_amp_overflow);
+                if (!cuda_check_launch("f32_to_f16_kernel(A)")) return false;
+            }
+            const __half* B_half_ptr = nullptr;
+            if (b_in_w) {
+                B_half_ptr = gs.d_W_half + (B - gs.d_W);
+            } else {
+                if (nB > 0) {
+                    f32_to_f16_kernel<<<static_cast<unsigned>((nB + 255) / 256), 256>>>(
+                        B, gs.d_half_B, nB, 1.0f, gs.d_amp_overflow);
+                    if (!cuda_check_launch("f32_to_f16_kernel(B)")) return false;
+                }
+                B_half_ptr = gs.d_half_B;
+            }
+            const float alpha = 1.0f / scale_a;
+            const float beta = accumulate ? 1.0f : 0.0f;
+            cublasOperation_t transa = (op == 1) ? CUBLAS_OP_T : CUBLAS_OP_N;
+            cublasOperation_t transb = (op == 2) ? CUBLAS_OP_T : CUBLAS_OP_N;
+            int lda = (op == 1) ? K : N;
+            int ldb = (op == 2) ? M : K;
+            cublasStatus_t st = cublasGemmEx(
+                gs.handle, transa, transb,
+                N, M, K,
+                &alpha,
+                B_half_ptr, CUDA_R_16F, lda,
+                gs.d_half_A, CUDA_R_16F, ldb,
+                &beta,
+                C, CUDA_R_32F, N,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (st == CUBLAS_STATUS_SUCCESS) return true;
+        }
+    }
+    return sgemm_rm(gs.handle, op, A, B, C, M, N, K, accumulate);
+}
 
 template <typename T>
 inline bool alloc_dev(T** ptr, size_t count) {
@@ -815,7 +1023,17 @@ void destroy_gpu_state(GpuState& gs) {
     free_dev(gs.d_dq);
     free_dev(gs.d_dk);
     free_dev(gs.d_dv);
+    free_dev(gs.d_attn_lse);
+    free_dev(gs.d_attn_rdot);
+    free_dev(gs.d_rms_dw_partials);
     free_dev(gs.d_d_x_norm1);
+    free_dev(gs.d_half_A);
+    free_dev(gs.d_half_B);
+    free_dev(gs.d_W_half);
+    free_dev(gs.d_amp_overflow);
+    gs.w_half_valid = 0;
+    gs.half_cap_A = 0;
+    gs.half_cap_B = 0;
     for (auto& ac : gs.acts) {
         free_dev(ac.x_in);
         free_dev(ac.x_norm1);
@@ -872,6 +1090,9 @@ bool run_micro_batch(
         if (!cuda_ok(cudaMemcpy(gs.d_loss_mask, h_mask, static_cast<size_t>(BT) * sizeof(uint8_t), cudaMemcpyHostToDevice))) return false;
     }
     if (!cuda_ok(cudaMemset(gs.d_loss, 0, sizeof(double)))) return false;
+    if (ctx.use_amp && gs.d_amp_overflow && !use_ema_weights) {
+        (void)ensure_w_half_cache(ctx, gs);
+    }
 
     const float* tok_emb = W_base + ctx.t_offsets[0];
     const float* rms_final = W_base + ctx.t_offsets[1];
@@ -885,14 +1106,18 @@ bool run_micro_batch(
         emb_fwd_kernel<<<(n + blk - 1) / blk, blk>>>(
             tok_emb, gs.d_tokens, gs.d_x, gs.d_emb_drop, BT, D, V,
             use_drop ? 1 : 0, drop_seed ^ 0x1111ULL, drop_thresh, inv_keep);
+        if (!cuda_check_launch("emb_fwd_kernel")) return false;
     }
 
     const int half = HD >> 1;
     const int rope_total = B * T * H * half;
     const int attn_blocks = B * H * T;
     const size_t fwd_smem = static_cast<size_t>(T) * sizeof(float);
-    const size_t bwd_smem = static_cast<size_t>(2 * T) * sizeof(float);
+    const size_t bwd_dq_smem = static_cast<size_t>(2 * T) * sizeof(float);
+    const size_t bwd_dkv_smem = static_cast<size_t>(2 * T + 2 * HD) * sizeof(float);
     const size_t rms_smem = 256 * sizeof(float);
+    const int rms_blocks = std::min(BT, 32);
+    const int rms_red_blocks = (D + 255) / 256;
 
     // 2. Transformer layers forward
     for (int l = 0; l < L; ++l) {
@@ -910,42 +1135,52 @@ bool run_micro_batch(
 
         if (!cuda_ok(cudaMemcpy(ac.x_in, gs.d_x, static_cast<size_t>(BT) * D * sizeof(float), cudaMemcpyDeviceToDevice))) return false;
         rmsnorm_fwd_kernel<<<BT, 256, rms_smem>>>(ac.x_in, rms_att, ac.x_norm1, ac.inv_rms1, BT, D, ctx.norm_eps);
+        if (!cuda_check_launch("rmsnorm_fwd_kernel(att)")) return false;
 
-        if (!sgemm_rm(gs.handle, 1, ac.x_norm1, wq, ac.q, BT, D, D, false)) return false;
-        if (!sgemm_rm(gs.handle, 1, ac.x_norm1, wk, ac.k, BT, D, D, false)) return false;
-        if (!sgemm_rm(gs.handle, 1, ac.x_norm1, wv, ac.v, BT, D, D, false)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 1, ac.x_norm1, wq, ac.q, BT, D, D, false)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 1, ac.x_norm1, wk, ac.k, BT, D, D, false)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 1, ac.x_norm1, wv, ac.v, BT, D, D, false)) return false;
 
         rope_fwd_kernel<<<(rope_total + 255) / 256, 256>>>(ac.q, ac.k, gs.d_rope_cos, gs.d_rope_sin, B, T, H, HD);
+        if (!cuda_check_launch("rope_fwd_kernel")) return false;
         attn_fwd_kernel<<<attn_blocks, 128, fwd_smem>>>(ac.q, ac.k, ac.v, ac.attn_ctx, B, T, H, HD, scale);
+        if (!cuda_check_launch("attn_fwd_kernel")) return false;
 
-        if (!sgemm_rm(gs.handle, 1, ac.attn_ctx, wo, gs.d_attn_proj, BT, D, D, false)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 1, ac.attn_ctx, wo, gs.d_attn_proj, BT, D, D, false)) return false;
         int td = BT * D;
         residual_add_drop_kernel<<<(td + 255) / 256, 256>>>(
             ac.x_in, gs.d_attn_proj, ac.x_mid, ac.drop_att, td,
             use_drop ? 1 : 0, drop_seed ^ (static_cast<uint64_t>(l + 1) * 0x22223333ULL), drop_thresh, inv_keep);
+        if (!cuda_check_launch("residual_add_drop_kernel(att)")) return false;
 
         rmsnorm_fwd_kernel<<<BT, 256, rms_smem>>>(ac.x_mid, rms_ffn, ac.x_norm2, ac.inv_rms2, BT, D, ctx.norm_eps);
-        if (!sgemm_rm(gs.handle, 1, ac.x_norm2, w_gate, ac.gate, BT, F, D, false)) return false;
-        if (!sgemm_rm(gs.handle, 1, ac.x_norm2, w_up, ac.up, BT, F, D, false)) return false;
+        if (!cuda_check_launch("rmsnorm_fwd_kernel(ffn)")) return false;
+        if (!sgemm_rm_amp(ctx, gs, 1, ac.x_norm2, w_gate, ac.gate, BT, F, D, false)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 1, ac.x_norm2, w_up, ac.up, BT, F, D, false)) return false;
         int tf = BT * F;
         swiglu_fwd_kernel<<<(tf + 255) / 256, 256>>>(ac.gate, ac.up, ac.silu_gate, ac.ffn_act, tf);
-        if (!sgemm_rm(gs.handle, 1, ac.ffn_act, w_down, gs.d_ffn_out, BT, D, F, false)) return false;
+        if (!cuda_check_launch("swiglu_fwd_kernel")) return false;
+        if (!sgemm_rm_amp(ctx, gs, 1, ac.ffn_act, w_down, gs.d_ffn_out, BT, D, F, false)) return false;
 
         residual_add_drop_kernel<<<(td + 255) / 256, 256>>>(
             ac.x_mid, gs.d_ffn_out, gs.d_x, ac.drop_ffn, td,
             use_drop ? 1 : 0, drop_seed ^ (static_cast<uint64_t>(l + 1) * 0x44445555ULL), drop_thresh, inv_keep);
+        if (!cuda_check_launch("residual_add_drop_kernel(ffn)")) return false;
     }
 
     // 3. Final RMSNorm & LM Head
     if (!cuda_ok(cudaMemcpy(gs.d_x_before_final, gs.d_x, static_cast<size_t>(BT) * D * sizeof(float), cudaMemcpyDeviceToDevice))) return false;
     rmsnorm_fwd_kernel<<<BT, 256, rms_smem>>>(gs.d_x_before_final, rms_final, gs.d_x_final, gs.d_inv_rms_final, BT, D, ctx.norm_eps);
-    if (!sgemm_rm(gs.handle, 1, gs.d_x_final, tok_emb, gs.d_logits, BT, V, D, false)) return false;
+    if (!cuda_check_launch("rmsnorm_fwd_kernel(final)")) return false;
+    if (!sgemm_rm_amp(ctx, gs, 1, gs.d_x_final, tok_emb, gs.d_logits, BT, V, D, false)) return false;
 
     // 4. Loss + Softmax + Z-Loss
     compute_pos_weights_kernel<<<B, 1>>>(gs.d_tokens, gs.d_lens, gs.d_plens, gs.d_loss_mask, has_mask, gs.d_pos_w, gs.d_seq_total_w, B, T);
+    if (!cuda_check_launch("compute_pos_weights_kernel")) return false;
     cross_entropy_zloss_kernel<<<BT, 256>>>(
         gs.d_logits, gs.d_d_logits, gs.d_tokens, gs.d_pos_w, gs.d_seq_total_w,
         gs.d_loss, B, T, V, label_smoothing, do_backward ? 1 : 0);
+    if (!cuda_check_launch("cross_entropy_zloss_kernel")) return false;
 
     double mb_loss = 0.0;
     if (!cuda_ok(cudaMemcpy(&mb_loss, gs.d_loss, sizeof(double), cudaMemcpyDeviceToHost))) return false;
@@ -953,13 +1188,16 @@ bool run_micro_batch(
 
     if (!do_backward) return true;
 
-    // 5. LM Head Backward
-    if (!sgemm_rm(gs.handle, 0, gs.d_d_logits, tok_emb, gs.d_dx_final, BT, D, V, false)) return false;
-    if (!sgemm_rm(gs.handle, 2, gs.d_d_logits, gs.d_x_final, d_tok_emb, V, D, BT, true)) return false;
+    // 5. LM Head Backward (scale d_logits by 1024x on FP16 cast to prevent subnormal underflow)
+    if (!sgemm_rm_amp(ctx, gs, 0, gs.d_d_logits, tok_emb, gs.d_dx_final, BT, D, V, false, 1024.0f)) return false;
+    if (!sgemm_rm_amp(ctx, gs, 2, gs.d_d_logits, gs.d_x_final, d_tok_emb, V, D, BT, true, 1024.0f)) return false;
 
-    // 6. Final RMSNorm Backward
-    rmsnorm_bwd_kernel<<<BT, 256, rms_smem>>>(
-        gs.d_x_before_final, gs.d_dx_final, rms_final, gs.d_inv_rms_final, d_rms_final, gs.d_dx, BT, D, 0);
+    // 6. Final RMSNorm Backward (zero-atomic partial reduction)
+    rmsnorm_bwd_kernel<<<rms_blocks, 256, rms_smem>>>(
+        gs.d_x_before_final, gs.d_dx_final, rms_final, gs.d_inv_rms_final, gs.d_rms_dw_partials, gs.d_dx, BT, D, 0);
+    if (!cuda_check_launch("rmsnorm_bwd_kernel(final)")) return false;
+    rmsnorm_dw_reduce_kernel<<<rms_red_blocks, 256>>>(gs.d_rms_dw_partials, d_rms_final, rms_blocks, D);
+    if (!cuda_check_launch("rmsnorm_dw_reduce_kernel(final)")) return false;
 
     // 7. Reverse Transformer Layers Backward
     for (int l = L - 1; l >= 0; --l) {
@@ -988,46 +1226,60 @@ bool run_micro_batch(
         int td = BT * D;
         int tf = BT * F;
         mul_mask_copy_kernel<<<(td + 255) / 256, 256>>>(gs.d_dx, ac.drop_ffn, gs.d_d_x_mid, gs.d_dx, td, use_drop ? 1 : 0);
+        if (!cuda_check_launch("mul_mask_copy_kernel(ffn)")) return false;
 
-        if (!sgemm_rm(gs.handle, 0, gs.d_dx, w_down, gs.d_d_ffn_act, BT, F, D, false)) return false;
-        if (!sgemm_rm(gs.handle, 2, gs.d_dx, ac.ffn_act, d_w_down, D, F, BT, true)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 0, gs.d_dx, w_down, gs.d_d_ffn_act, BT, F, D, false, 128.0f)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 2, gs.d_dx, ac.ffn_act, d_w_down, D, F, BT, true, 128.0f)) return false;
 
         swiglu_bwd_kernel<<<(tf + 255) / 256, 256>>>(ac.gate, ac.up, ac.silu_gate, gs.d_d_ffn_act, gs.d_d_gate, gs.d_d_up, tf);
+        if (!cuda_check_launch("swiglu_bwd_kernel")) return false;
 
-        if (!sgemm_rm(gs.handle, 2, gs.d_d_gate, ac.x_norm2, d_w_gate, F, D, BT, true)) return false;
-        if (!sgemm_rm(gs.handle, 2, gs.d_d_up, ac.x_norm2, d_w_up, F, D, BT, true)) return false;
-        if (!sgemm_rm(gs.handle, 0, gs.d_d_gate, w_gate, gs.d_d_x_norm2, BT, D, F, false)) return false;
-        if (!sgemm_rm(gs.handle, 0, gs.d_d_up, w_up, gs.d_d_x_norm2, BT, D, F, true)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 2, gs.d_d_gate, ac.x_norm2, d_w_gate, F, D, BT, true, 128.0f)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 2, gs.d_d_up, ac.x_norm2, d_w_up, F, D, BT, true, 128.0f)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 0, gs.d_d_gate, w_gate, gs.d_d_x_norm2, BT, D, F, false, 128.0f)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 0, gs.d_d_up, w_up, gs.d_d_x_norm2, BT, D, F, true, 128.0f)) return false;
 
-        rmsnorm_bwd_kernel<<<BT, 256, rms_smem>>>(
-            ac.x_mid, gs.d_d_x_norm2, rms_ffn, ac.inv_rms2, d_rms_ffn, gs.d_d_x_mid, BT, D, 1);
+        rmsnorm_bwd_kernel<<<rms_blocks, 256, rms_smem>>>(
+            ac.x_mid, gs.d_d_x_norm2, rms_ffn, ac.inv_rms2, gs.d_rms_dw_partials, gs.d_d_x_mid, BT, D, 1);
+        if (!cuda_check_launch("rmsnorm_bwd_kernel(ffn)")) return false;
+        rmsnorm_dw_reduce_kernel<<<rms_red_blocks, 256>>>(gs.d_rms_dw_partials, d_rms_ffn, rms_blocks, D);
+        if (!cuda_check_launch("rmsnorm_dw_reduce_kernel(ffn)")) return false;
 
         mul_mask_copy_kernel<<<(td + 255) / 256, 256>>>(gs.d_d_x_mid, ac.drop_att, gs.d_dx, gs.d_d_x_mid, td, use_drop ? 1 : 0);
+        if (!cuda_check_launch("mul_mask_copy_kernel(att)")) return false;
 
-        if (!sgemm_rm(gs.handle, 0, gs.d_d_x_mid, wo, gs.d_d_ctx, BT, D, D, false)) return false;
-        if (!sgemm_rm(gs.handle, 2, gs.d_d_x_mid, ac.attn_ctx, d_wo, D, D, BT, true)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 0, gs.d_d_x_mid, wo, gs.d_d_ctx, BT, D, D, false, 128.0f)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 2, gs.d_d_x_mid, ac.attn_ctx, d_wo, D, D, BT, true, 128.0f)) return false;
 
-        if (!cuda_ok(cudaMemset(gs.d_dk, 0, static_cast<size_t>(td) * sizeof(float)))) return false;
-        if (!cuda_ok(cudaMemset(gs.d_dv, 0, static_cast<size_t>(td) * sizeof(float)))) return false;
-        attn_bwd_kernel<<<attn_blocks, 128, bwd_smem>>>(ac.q, ac.k, ac.v, gs.d_d_ctx, gs.d_dq, gs.d_dk, gs.d_dv, B, T, H, HD, scale);
+        attn_bwd_dq_kernel<<<attn_blocks, 128, bwd_dq_smem>>>(
+            ac.q, ac.k, ac.v, gs.d_d_ctx, gs.d_dq, gs.d_attn_lse, gs.d_attn_rdot, B, T, H, HD, scale);
+        if (!cuda_check_launch("attn_bwd_dq_kernel")) return false;
+        attn_bwd_dkv_kernel<<<attn_blocks, 128, bwd_dkv_smem>>>(
+            ac.q, ac.k, ac.v, gs.d_d_ctx, gs.d_attn_lse, gs.d_attn_rdot, gs.d_dk, gs.d_dv, B, T, H, HD, scale);
+        if (!cuda_check_launch("attn_bwd_dkv_kernel")) return false;
         rope_bwd_kernel<<<(rope_total + 255) / 256, 256>>>(gs.d_dq, gs.d_dk, gs.d_rope_cos, gs.d_rope_sin, B, T, H, HD);
+        if (!cuda_check_launch("rope_bwd_kernel")) return false;
 
-        if (!sgemm_rm(gs.handle, 2, gs.d_dq, ac.x_norm1, d_wq, D, D, BT, true)) return false;
-        if (!sgemm_rm(gs.handle, 2, gs.d_dk, ac.x_norm1, d_wk, D, D, BT, true)) return false;
-        if (!sgemm_rm(gs.handle, 2, gs.d_dv, ac.x_norm1, d_wv, D, D, BT, true)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 2, gs.d_dq, ac.x_norm1, d_wq, D, D, BT, true, 128.0f)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 2, gs.d_dk, ac.x_norm1, d_wk, D, D, BT, true, 128.0f)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 2, gs.d_dv, ac.x_norm1, d_wv, D, D, BT, true, 128.0f)) return false;
 
-        if (!sgemm_rm(gs.handle, 0, gs.d_dq, wq, gs.d_d_x_norm1, BT, D, D, false)) return false;
-        if (!sgemm_rm(gs.handle, 0, gs.d_dk, wk, gs.d_d_x_norm1, BT, D, D, true)) return false;
-        if (!sgemm_rm(gs.handle, 0, gs.d_dv, wv, gs.d_d_x_norm1, BT, D, D, true)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 0, gs.d_dq, wq, gs.d_d_x_norm1, BT, D, D, false, 128.0f)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 0, gs.d_dk, wk, gs.d_d_x_norm1, BT, D, D, true, 128.0f)) return false;
+        if (!sgemm_rm_amp(ctx, gs, 0, gs.d_dv, wv, gs.d_d_x_norm1, BT, D, D, true, 128.0f)) return false;
 
-        rmsnorm_bwd_kernel<<<BT, 256, rms_smem>>>(
-            ac.x_in, gs.d_d_x_norm1, rms_att, ac.inv_rms1, d_rms_att, gs.d_dx, BT, D, 1);
+        rmsnorm_bwd_kernel<<<rms_blocks, 256, rms_smem>>>(
+            ac.x_in, gs.d_d_x_norm1, rms_att, ac.inv_rms1, gs.d_rms_dw_partials, gs.d_dx, BT, D, 1);
+        if (!cuda_check_launch("rmsnorm_bwd_kernel(att)")) return false;
+        rmsnorm_dw_reduce_kernel<<<rms_red_blocks, 256>>>(gs.d_rms_dw_partials, d_rms_att, rms_blocks, D);
+        if (!cuda_check_launch("rmsnorm_dw_reduce_kernel(att)")) return false;
     }
 
     // 8. Embedding backward
     {
         int n = BT * D;
         emb_bwd_kernel<<<(n + 255) / 256, 256>>>(gs.d_dx, gs.d_emb_drop, gs.d_tokens, d_tok_emb, BT, D, V, use_drop ? 1 : 0);
+        if (!cuda_check_launch("emb_bwd_kernel")) return false;
     }
     return cuda_ok(cudaDeviceSynchronize());
 }
@@ -1064,6 +1316,26 @@ void* lx_cuda_create(
     ctx->norm_eps = norm_eps;
     ctx->use_ema_alloc = use_ema ? 1 : 0;
 
+    // Auto-enable AMP FP16 Tensor Core GEMMs on Volta/Turing/Ampere+ (sm_70+) unless LITYX_CUDA_FP32=1
+    const char* fp32_env = std::getenv("LITYX_CUDA_FP32");
+    const bool force_fp32 = (fp32_env && fp32_env[0] == '1');
+    int min_major = 99, min_minor = 0;
+    for (int g = 0; g < n_gpus; ++g) {
+        cudaDeviceProp prop{};
+        if (cuda_ok(cudaGetDeviceProperties(&prop, g))) {
+            if (prop.major < min_major || (prop.major == min_major && prop.minor < min_minor)) {
+                min_major = prop.major;
+                min_minor = prop.minor;
+            }
+        } else {
+            min_major = 0;
+            min_minor = 0;
+        }
+    }
+    ctx->min_cc_major = (min_major == 99) ? 0 : min_major;
+    ctx->min_cc_minor = min_minor;
+    ctx->use_amp = (!force_fp32 && ctx->min_cc_major >= 7) ? 1 : 0;
+
     auto add_t = [&](size_t sz, float wd_flag) {
         ctx->t_offsets.push_back(ctx->total_params);
         ctx->t_sizes.push_back(sz);
@@ -1087,6 +1359,9 @@ void* lx_cuda_create(
     const size_t BT = static_cast<size_t>(max_micro_bs) * max_T;
     const size_t half = static_cast<size_t>(ctx->HD >> 1);
     const size_t rope_sz = static_cast<size_t>(max_T) * half;
+    const size_t max_dim = static_cast<size_t>(std::max(D, std::max(F, V)));
+    const size_t half_cap_a = BT * max_dim;
+    const size_t half_cap_b = std::max(BT * static_cast<size_t>(std::max(D, F)), max_dim * static_cast<size_t>(D));
     ctx->gpus.resize(n_gpus);
     ctx->h_sync_buf.resize(ctx->total_params);
 
@@ -1095,8 +1370,34 @@ void* lx_cuda_create(
         gs.dev_id = g;
         if (!cuda_ok(cudaSetDevice(g))) { goto fail; }
         if (cublasCreate(&gs.handle) != CUBLAS_STATUS_SUCCESS) { goto fail; }
-        // Keep exact FP32 math on T4 (sm_75) and Ampere+ for reproducible loss curves
-        cublasSetMathMode(gs.handle, CUBLAS_DEFAULT_MATH);
+        cublasSetMathMode(gs.handle, ctx->use_amp ? CUBLAS_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH);
+        if (ctx->use_amp) {
+            gs.half_cap_A = half_cap_a;
+            gs.half_cap_B = half_cap_b;
+            if (!alloc_dev(&gs.d_half_A, gs.half_cap_A) || !alloc_dev(&gs.d_half_B, gs.half_cap_B) ||
+                !alloc_dev(&gs.d_W_half, ctx->total_params) || !alloc_dev(&gs.d_amp_overflow, 1)) {
+                free_dev(gs.d_half_A);
+                free_dev(gs.d_half_B);
+                free_dev(gs.d_W_half);
+                free_dev(gs.d_amp_overflow);
+                gs.half_cap_A = 0;
+                gs.half_cap_B = 0;
+                ctx->use_amp = 0;
+                cublasSetMathMode(gs.handle, CUBLAS_DEFAULT_MATH);
+            }
+        }
+        if (g > 0) {
+            int can_peer = 0;
+            if (cuda_ok(cudaDeviceCanAccessPeer(&can_peer, g, 0)) && can_peer) {
+                cudaError_t pe = cudaDeviceEnablePeerAccess(0, 0);
+                if (pe == cudaSuccess || pe == cudaErrorPeerAccessAlreadyEnabled) {
+                    if (pe == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+                    gs.p2p_to_0 = 1;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
 
         if (!alloc_dev(&gs.d_W, ctx->total_params)) goto fail;
         if (!alloc_dev(&gs.d_G, ctx->total_params)) goto fail;
@@ -1148,6 +1449,9 @@ void* lx_cuda_create(
         if (!alloc_dev(&gs.d_dq, BT * D)) goto fail;
         if (!alloc_dev(&gs.d_dk, BT * D)) goto fail;
         if (!alloc_dev(&gs.d_dv, BT * D)) goto fail;
+        if (!alloc_dev(&gs.d_attn_lse, BT * H)) goto fail;
+        if (!alloc_dev(&gs.d_attn_rdot, BT * H)) goto fail;
+        if (!alloc_dev(&gs.d_rms_dw_partials, static_cast<size_t>(32) * D)) goto fail;
         if (!alloc_dev(&gs.d_d_x_norm1, BT * D)) goto fail;
 
         gs.acts.resize(L);
@@ -1171,12 +1475,26 @@ void* lx_cuda_create(
             if (!alloc_dev(&ac.drop_ffn, BT * F)) goto fail;
         }
     }
+    if (ctx->use_amp) {
+        std::printf("[CUDA] AMP FP16 Tensor Core enabled on %d GPU(s) (sm_%d%d) [FP32 master weights/norms/softmax/AdamW]\n",
+                    ctx->n_gpus, ctx->min_cc_major, ctx->min_cc_minor);
+    } else {
+        std::printf("[CUDA] FP32 Exact GEMM mode on %d GPU(s) (sm_%d%d)%s\n",
+                    ctx->n_gpus, ctx->min_cc_major, ctx->min_cc_minor,
+                    force_fp32 ? " [LITYX_CUDA_FP32=1]" : "");
+    }
+    std::fflush(stdout);
     return ctx;
 
 fail:
     for (auto& gs : ctx->gpus) destroy_gpu_state(gs);
     delete ctx;
     return nullptr;
+}
+
+int lx_cuda_is_amp(void* handle) {
+    auto* ctx = static_cast<CudaTrainerCtx*>(handle);
+    return ctx ? ctx->use_amp : 0;
 }
 
 void lx_cuda_destroy(void* handle) {
@@ -1193,6 +1511,7 @@ int lx_cuda_upload_tensor(void* handle, int idx, const float* src, size_t n) {
     for (int g = 0; g < ctx->n_gpus; ++g) {
         if (!cuda_ok(cudaSetDevice(g))) return 0;
         if (!cuda_ok(cudaMemcpy(ctx->gpus[g].d_W + off, src, n * sizeof(float), cudaMemcpyHostToDevice))) return 0;
+        ctx->gpus[g].w_half_valid = 0;
         if (g == 0 && ctx->use_ema_alloc && ctx->gpus[0].d_EMA) {
             if (!cuda_ok(cudaMemcpy(ctx->gpus[0].d_EMA + off, src, n * sizeof(float), cudaMemcpyHostToDevice))) return 0;
         }
@@ -1230,6 +1549,9 @@ int lx_cuda_train_step(
         auto& gs = ctx->gpus[g];
         if (!cuda_ok(cudaSetDevice(g))) { gpu_ok[g] = 0; return; }
         if (!cuda_ok(cudaMemset(gs.d_G, 0, ctx->total_params * sizeof(float)))) { gpu_ok[g] = 0; return; }
+        if (ctx->use_amp && gs.d_amp_overflow) {
+            if (!cuda_ok(cudaMemset(gs.d_amp_overflow, 0, sizeof(int)))) { gpu_ok[g] = 0; return; }
+        }
 
         int beg = (cur_bs * g) / active_g;
         int end = (cur_bs * (g + 1)) / active_g;
@@ -1285,25 +1607,51 @@ int lx_cuda_train_step(
     }
 
     double total_loss = 0.0;
+    int amp_overflow = 0;
     for (int g = 0; g < active_g; ++g) {
         if (!gpu_ok[g]) return 0;
         total_loss += gpu_losses[g];
+        if (ctx->use_amp && ctx->gpus[g].d_amp_overflow) {
+            int ov = 0;
+            if (cuda_ok(cudaSetDevice(g)) &&
+                cuda_ok(cudaMemcpy(&ov, ctx->gpus[g].d_amp_overflow, sizeof(int), cudaMemcpyDeviceToHost)) &&
+                ov != 0) {
+                amp_overflow = 1;
+            }
+        }
+    }
+    if (amp_overflow) {
+        const float next_mult = std::max(1.0f / 1024.0f, ctx->amp_scale_mult * 0.5f);
+        std::fprintf(stderr, "[CUDA AMP] FP16 cast overflow detected; backing off grad scale mult %.4g -> %.4g and skipping step.\n",
+                     static_cast<double>(ctx->amp_scale_mult), static_cast<double>(next_mult));
+        std::fflush(stderr);
+        ctx->amp_scale_mult = next_mult;
+        ctx->amp_clean_steps = 0;
+        if (out_loss) *out_loss = total_loss;
+        if (out_grad_norm) *out_grad_norm = 0.0f;
+        return 2;
     }
 
-    // Reduce gradients onto GPU 0
+    // Reduce gradients onto GPU 0 (uses P2P device-to-device copy when supported)
     if (!cuda_ok(cudaSetDevice(0))) return 0;
     auto& g0 = ctx->gpus[0];
     const size_t N = ctx->total_params;
     const size_t blocks = (N + 255) / 256;
     for (int g = 1; g < active_g; ++g) {
-        if (!cuda_ok(cudaSetDevice(g))) return 0;
-        if (!cuda_ok(cudaMemcpy(ctx->h_sync_buf.data(), ctx->gpus[g].d_G, N * sizeof(float), cudaMemcpyDeviceToHost))) return 0;
-        if (!cuda_ok(cudaSetDevice(0))) return 0;
-        if (!cuda_ok(cudaMemcpy(g0.d_G_peer, ctx->h_sync_buf.data(), N * sizeof(float), cudaMemcpyHostToDevice))) return 0;
+        if (ctx->gpus[g].p2p_to_0) {
+            if (!cuda_ok(cudaMemcpyPeer(g0.d_G_peer, 0, ctx->gpus[g].d_G, g, N * sizeof(float)))) return 0;
+        } else {
+            if (!cuda_ok(cudaSetDevice(g))) return 0;
+            if (!cuda_ok(cudaMemcpy(ctx->h_sync_buf.data(), ctx->gpus[g].d_G, N * sizeof(float), cudaMemcpyDeviceToHost))) return 0;
+            if (!cuda_ok(cudaSetDevice(0))) return 0;
+            if (!cuda_ok(cudaMemcpy(g0.d_G_peer, ctx->h_sync_buf.data(), N * sizeof(float), cudaMemcpyHostToDevice))) return 0;
+        }
         vec_add_inplace_kernel<<<blocks, 256>>>(g0.d_G, g0.d_G_peer, N);
+        if (!cuda_check_launch("vec_add_inplace_kernel")) return 0;
     }
 
     vec_scale_inplace_kernel<<<blocks, 256>>>(g0.d_G, 1.0f / static_cast<float>(cur_bs), N);
+    if (!cuda_check_launch("vec_scale_inplace_kernel")) return 0;
 
     float grad_norm = 0.0f;
     if (cublasSnrm2(g0.handle, static_cast<int>(N), g0.d_G, 1, &grad_norm) != CUBLAS_STATUS_SUCCESS) return 0;
@@ -1321,16 +1669,38 @@ int lx_cuda_train_step(
         g0.d_W, g0.d_G, g0.d_M, g0.d_V, g0.d_EMA, g0.d_WD_mask, N,
         clip_scale, beta1, beta2, inv_bc1, inv_bc2,
         lr, wd, eps, (use_ema && g0.d_EMA) ? 1 : 0, ema_decay);
+    if (!cuda_check_launch("adamw_ema_kernel")) return 0;
     if (!cuda_ok(cudaDeviceSynchronize())) return 0;
-
-    // Broadcast updated weights from GPU 0 to GPUs 1..G-1
-    if (G > 1) {
-        if (!cuda_ok(cudaMemcpy(ctx->h_sync_buf.data(), g0.d_W, N * sizeof(float), cudaMemcpyDeviceToHost))) return 0;
-        for (int g = 1; g < G; ++g) {
-            if (!cuda_ok(cudaSetDevice(g))) return 0;
-            if (!cuda_ok(cudaMemcpy(ctx->gpus[g].d_W, ctx->h_sync_buf.data(), N * sizeof(float), cudaMemcpyHostToDevice))) return 0;
+    g0.w_half_valid = 0;
+    if (ctx->use_amp && ctx->amp_scale_mult < 1.0f) {
+        if (++ctx->amp_clean_steps >= 64) {
+            ctx->amp_scale_mult = std::min(1.0f, ctx->amp_scale_mult * 1.25f);
+            ctx->amp_clean_steps = 0;
         }
-        cudaSetDevice(0);
+    }
+
+    // Broadcast updated weights from GPU 0 to GPUs 1..G-1 (P2P when supported)
+    if (G > 1) {
+        bool all_p2p = true;
+        for (int g = 1; g < G; ++g) if (!ctx->gpus[g].p2p_to_0) { all_p2p = false; break; }
+        if (all_p2p) {
+            for (int g = 1; g < G; ++g) {
+                if (!cuda_ok(cudaMemcpyPeer(ctx->gpus[g].d_W, g, g0.d_W, 0, N * sizeof(float)))) return 0;
+                ctx->gpus[g].w_half_valid = 0;
+            }
+        } else {
+            if (!cuda_ok(cudaMemcpy(ctx->h_sync_buf.data(), g0.d_W, N * sizeof(float), cudaMemcpyDeviceToHost))) return 0;
+            for (int g = 1; g < G; ++g) {
+                if (ctx->gpus[g].p2p_to_0) {
+                    if (!cuda_ok(cudaMemcpyPeer(ctx->gpus[g].d_W, g, g0.d_W, 0, N * sizeof(float)))) return 0;
+                } else {
+                    if (!cuda_ok(cudaSetDevice(g))) return 0;
+                    if (!cuda_ok(cudaMemcpy(ctx->gpus[g].d_W, ctx->h_sync_buf.data(), N * sizeof(float), cudaMemcpyHostToDevice))) return 0;
+                }
+                ctx->gpus[g].w_half_valid = 0;
+            }
+            cudaSetDevice(0);
+        }
     }
 
     if (out_loss) *out_loss = total_loss;

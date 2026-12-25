@@ -249,7 +249,7 @@ struct JsonParser {
       }
       std::string num_str = src.substr(start, pos - start);
       if (is_float) {
-        return lx_dyn_float(std::strtod(num_str.c_str(), nullptr));
+        return lx_dyn_float(lx_locale::parse_double_c(num_str.c_str(), nullptr));
       }
       return lx_dyn_int(std::strtoll(num_str.c_str(), nullptr, 10));
     }

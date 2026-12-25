@@ -153,7 +153,7 @@ function renderAI(el, data) {
     const det = document.createElement('details');
     det.className = 'think';
     const sum = document.createElement('summary');
-    sum.textContent = `Thinking Process (${data.steps_count || 0} steps)`;
+    sum.textContent = `Decoding Notes (template-based, ${data.steps_count || 0} steps)`;
     const body = document.createElement('div');
     body.className = 'think-body';
     body.textContent = data.thinking;

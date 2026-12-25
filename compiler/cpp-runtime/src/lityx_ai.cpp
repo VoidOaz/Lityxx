@@ -3,6 +3,7 @@
 
 #include "lityx_ai.hpp"
 #include "lityx_knowledge_packs.hpp"
+#include "lityx_utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,11 +19,13 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <queue>
 #include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
@@ -61,6 +64,7 @@
 #endif
 #elif defined(__APPLE__)
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -309,12 +313,23 @@ std::string to_lower_ascii(std::string s) {
 }
 
 std::string to_lower_utf8(const std::string& s) {
+    bool is_turkish = false;
+    for (size_t i = 0; i + 1 < s.size(); ++i) {
+        unsigned char b0 = static_cast<unsigned char>(s[i]);
+        unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+        if ((b0 == 0xC4U && (b1 == 0xB0U || b1 == 0xB1U || b1 == 0x9EU || b1 == 0x9FU)) ||
+            (b0 == 0xC5U && (b1 == 0x9EU || b1 == 0x9FU)) ||
+            (b0 == 0xC3U && (b1 == 0x9CU || b1 == 0xBCU || b1 == 0x96U || b1 == 0xB6U || b1 == 0x87U || b1 == 0xA7U))) {
+            is_turkish = true;
+            break;
+        }
+    }
     std::string out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size();) {
         unsigned char c0 = static_cast<unsigned char>(s[i]);
         if (c0 < 0x80U) {
-            if (c0 == 'I') {
+            if (c0 == 'I' && is_turkish) {
                 // Turkish dotless lowercase I -> ı (UTF-8 0xC4 0xB1)
                 out.push_back(static_cast<char>(0xC4U));
                 out.push_back(static_cast<char>(0xB1U));
@@ -339,6 +354,13 @@ std::string to_lower_utf8(const std::string& s) {
         out.push_back(s[i++]);
     }
     return out;
+}
+
+static std::string truncate_utf8(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0U) == 0x80U) --n;
+    return s.substr(0, n) + "...";
 }
 
 std::string fold_turkish_ascii(const std::string& s) {
@@ -885,9 +907,9 @@ private:
         }
         if (c == '-' || (c >= '0' && c <= '9')) {
             const char* start = src_.c_str() + pos_;
-            char* end = nullptr;
-            double num = std::strtod(start, &end);
-            if (end == start) {
+            const char* end = nullptr;
+            double num = lx_locale::parse_double_c(start, &end);
+            if (!end || end == start) {
                 err = "Invalid number in JSON";
                 return false;
             }
@@ -2073,9 +2095,16 @@ private:
         if (cuda_path && *cuda_path) push_cuda_dir(cuda_path);
         if (cuda_home && *cuda_home) push_cuda_dir(cuda_home);
         push_cuda_dir("/usr/local/cuda");
-        // Scan versioned /usr/local/cuda-* toolkits (e.g. Kaggle/Colab CUDA 12.x) newest first
+        // Scan versioned /usr/local/cuda-* toolkits numerically newest first (cuda-12.4 > cuda-9.2)
         {
             std::error_code ec;
+            auto parse_cuda_ver = [](const std::string& path_str) -> std::pair<int, int> {
+                std::string fn = std::filesystem::path(path_str).filename().string();
+                if (fn.rfind("cuda-", 0) != 0) return {0, 0};
+                int maj = 0, min = 0;
+                std::sscanf(fn.c_str() + 5, "%d.%d", &maj, &min);
+                return {maj, min};
+            };
             std::vector<std::string> cuda_dirs;
             for (const auto& entry : std::filesystem::directory_iterator("/usr/local", ec)) {
                 std::string fn = entry.path().filename().string();
@@ -2083,7 +2112,12 @@ private:
                     cuda_dirs.push_back(entry.path().string());
                 }
             }
-            std::sort(cuda_dirs.rbegin(), cuda_dirs.rend());
+            std::sort(cuda_dirs.begin(), cuda_dirs.end(), [&](const std::string& a, const std::string& b) {
+                auto va = parse_cuda_ver(a);
+                auto vb = parse_cuda_ver(b);
+                if (va != vb) return va > vb;
+                return a > b;
+            });
             for (const auto& d : cuda_dirs) push_cuda_dir(d);
         }
         libs.push_back("libcublas.so.12");
@@ -2616,6 +2650,7 @@ struct CudaResidentApi {
     int (*eval_loss)(void* handle, int n_seqs, int T_stride,
                      const int* tokens_flat, const int* lens, const int* plens, const uint8_t* loss_mask_flat,
                      float label_smoothing, int use_ema_weights, double* out_loss) = nullptr;
+    int (*is_amp)(void* handle) = nullptr;
     void* lib = nullptr;
     bool ok = false;
 };
@@ -2627,16 +2662,25 @@ static const CudaResidentApi* load_cuda_resident_api() {
     static CudaResidentApi api;
     static std::once_flag once;
     std::call_once(once, []() {
+        auto is_safe_abs_path = [](const std::string& p) -> bool {
+            if (p.empty() || p[0] != '/') return false;
+            if (p.find("..") != std::string::npos) return false;
+            return true;
+        };
         std::vector<std::string> candidates;
         if (const char* er = std::getenv("LITYX_EXT_ROOT")) {
-            if (*er) candidates.push_back(std::string(er) + "/liblityx_cuda.so");
+            if (*er) {
+                std::string p = std::string(er) + "/liblityx_cuda.so";
+                if (is_safe_abs_path(p)) candidates.push_back(std::move(p));
+            }
         }
         candidates.push_back("/opt/lityx/liblityx_cuda.so");
         if (const char* hm = std::getenv("HOME")) {
-            if (*hm) candidates.push_back(std::string(hm) + "/.lityx/bin/liblityx_cuda.so");
+            if (*hm) {
+                std::string p = std::string(hm) + "/.lityx/bin/liblityx_cuda.so";
+                if (is_safe_abs_path(p)) candidates.push_back(std::move(p));
+            }
         }
-        candidates.push_back("./liblityx_cuda.so");
-        candidates.push_back("liblityx_cuda.so");
         for (const auto& path : candidates) {
             void* h = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
             if (!h) continue;
@@ -2646,6 +2690,7 @@ static const CudaResidentApi* load_cuda_resident_api() {
             api.download_tensor = reinterpret_cast<decltype(api.download_tensor)>(dlsym(h, "lx_cuda_download_tensor"));
             api.train_step = reinterpret_cast<decltype(api.train_step)>(dlsym(h, "lx_cuda_train_step"));
             api.eval_loss = reinterpret_cast<decltype(api.eval_loss)>(dlsym(h, "lx_cuda_eval_loss"));
+            api.is_amp = reinterpret_cast<decltype(api.is_amp)>(dlsym(h, "lx_cuda_is_amp"));
             if (api.create && api.destroy && api.upload_tensor && api.download_tensor && api.train_step && api.eval_loss) {
                 api.lib = h;
                 api.ok = true;
@@ -2658,7 +2703,7 @@ static const CudaResidentApi* load_cuda_resident_api() {
 #endif
 }
 
-static int choose_cuda_micro_bs(const HardwareProfile& hw, uint64_t params, uint32_t max_T, uint32_t V, uint32_t D, uint32_t F, uint32_t L) {
+static int choose_cuda_micro_bs(const HardwareProfile& hw, uint64_t params, uint32_t max_T, uint32_t V, uint32_t D, uint32_t F, uint32_t L, uint32_t H = 4) {
     uint64_t min_free_mb = 0;
     for (const auto& g : hw.gpus) {
         uint64_t f = g.vram_free_mb > 0 ? g.vram_free_mb : g.vram_total_mb;
@@ -2666,14 +2711,21 @@ static int choose_cuda_micro_bs(const HardwareProfile& hw, uint64_t params, uint
     }
     if (min_free_mb == 0) min_free_mb = 4096ULL;
     const uint64_t budget_bytes = (min_free_mb * 1024ULL * 1024ULL * 60ULL) / 100ULL;
-    const uint64_t model_bytes = params * 4ULL * 6ULL; // W + G + M + V + EMA + peer
+    const uint64_t max_dim = std::max<uint64_t>(D, std::max<uint64_t>(F, V));
+    // W+G+M+V+EMA+peer (f32) + cached d_W_half (f16) + AMP weight scratch + rms partials
+    const uint64_t model_bytes = params * (4ULL * 6ULL + 2ULL)
+                               + max_dim * static_cast<uint64_t>(D) * 2ULL
+                               + 32ULL * static_cast<uint64_t>(D) * 4ULL;
     if (budget_bytes <= model_bytes) return 1;
     const uint64_t rem = budget_bytes - model_bytes;
-    const uint64_t per_tok_bytes = (static_cast<uint64_t>(L) * (9ULL * D + 5ULL * F) + 2ULL * V + 8ULL * D + 3ULL * F) * 4ULL;
+    // Account for all per-token activations including 15*D scratch tensors + 2*H attention lse/rdot
+    const uint64_t per_tok_bytes = (static_cast<uint64_t>(L) * (9ULL * D + 5ULL * F) + 2ULL * V + 15ULL * D + 3ULL * F + 2ULL * H) * 4ULL
+                                 + (max_dim + std::max<uint64_t>(D, F)) * 2ULL; // AMP FP16 activation scratch
     const uint64_t per_seq_bytes = std::max<uint64_t>(1ULL, static_cast<uint64_t>(max_T) * per_tok_bytes);
     uint64_t fit = rem / per_seq_bytes;
     if (fit < 1) fit = 1;
-    if (fit > 8) fit = 8;
+    const uint64_t cap = (params <= 4000000ULL && min_free_mb >= 10000ULL) ? 128ULL : 64ULL;
+    if (fit > cap) fit = cap;
     return static_cast<int>(fit);
 }
 
@@ -3247,6 +3299,22 @@ void BpeTokenizer::train(const std::vector<std::string>& corpus, uint32_t max_vo
         }
     }
 
+    struct PairHeapItem {
+        uint64_t cnt;
+        uint64_t key;
+        bool operator<(const PairHeapItem& o) const {
+            if (cnt != o.cnt) return cnt < o.cnt;
+            return key > o.key; // lower key wins tie deterministically
+        }
+    };
+    std::priority_queue<PairHeapItem> heap;
+    auto push_heap = [&](uint64_t k, uint64_t c) {
+        if (c >= 2) heap.push({c, k});
+    };
+    for (const auto& kv : pair_counts) {
+        push_heap(kv.first, kv.second);
+    }
+
     // Track which word sequences contain each pair to avoid full-corpus rescans
     std::unordered_map<uint64_t, std::vector<uint32_t>> pair_to_seqs;
     pair_to_seqs.reserve(16384);
@@ -3258,23 +3326,27 @@ void BpeTokenizer::train(const std::vector<std::string>& corpus, uint32_t max_vo
         }
     }
 
+    std::unordered_set<uint64_t> invalid_pairs;
     while (id_to_bytes_.size() < max_vocab_size) {
-        if (pair_counts.empty()) break;
-
         uint64_t best_key = 0;
         uint64_t best_cnt = 0;
-        for (const auto& kv : pair_counts) {
-            if (kv.second < 2) continue;
-            // Strict deterministic tie-breaking across platforms/hash implementations
-            if (kv.second < best_cnt || (kv.second == best_cnt && kv.first >= best_key)) continue;
-            uint32_t l = static_cast<uint32_t>(kv.first >> 32);
-            uint32_t r = static_cast<uint32_t>(kv.first & 0xFFFFFFFFU);
+        while (!heap.empty()) {
+            PairHeapItem top = heap.top();
+            heap.pop();
+            if (top.cnt < 2) break;
+            if (invalid_pairs.count(top.key) > 0) continue;
+            auto cit = pair_counts.find(top.key);
+            if (cit == pair_counts.end() || cit->second != top.cnt) continue; // stale lazy entry
+            uint32_t l = static_cast<uint32_t>(top.key >> 32);
+            uint32_t r = static_cast<uint32_t>(top.key & 0xFFFFFFFFU);
             if (l < id_to_bytes_.size() && r < id_to_bytes_.size() &&
-                id_to_bytes_[l].size() + id_to_bytes_[r].size() <= 24) {
-                if (!is_valid_utf8_bytes(id_to_bytes_[l] + id_to_bytes_[r])) continue;
-                best_cnt = kv.second;
-                best_key = kv.first;
+                id_to_bytes_[l].size() + id_to_bytes_[r].size() <= 24 &&
+                is_valid_utf8_bytes(id_to_bytes_[l] + id_to_bytes_[r])) {
+                best_cnt = top.cnt;
+                best_key = top.key;
+                break;
             }
+            invalid_pairs.insert(top.key);
         }
         if (best_cnt < 2) break;
 
@@ -3294,6 +3366,7 @@ void BpeTokenizer::train(const std::vector<std::string>& corpus, uint32_t max_vo
         }
         pair_counts.erase(best_key);
 
+        std::vector<uint64_t> dirty_keys;
         for (uint32_t si : affected) {
             auto& ws = seqs[si];
             if (ws.ids.size() < 2) continue;
@@ -3308,7 +3381,9 @@ void BpeTokenizer::train(const std::vector<std::string>& corpus, uint32_t max_vo
 
             // Remove old pair counts contributed by this word sequence
             for (size_t i = 0; i + 1 < ws.ids.size(); ++i) {
+                uint64_t ok = make_pair_key(ws.ids[i], ws.ids[i + 1]);
                 add_pair_delta(ws.ids[i], ws.ids[i + 1], -static_cast<int64_t>(ws.freq));
+                dirty_keys.push_back(ok);
             }
             size_t w = 0;
             size_t i = 0;
@@ -3325,10 +3400,19 @@ void BpeTokenizer::train(const std::vector<std::string>& corpus, uint32_t max_vo
             for (size_t j = 0; j + 1 < ws.ids.size(); ++j) {
                 uint64_t nk = make_pair_key(ws.ids[j], ws.ids[j + 1]);
                 add_pair_delta(ws.ids[j], ws.ids[j + 1], static_cast<int64_t>(ws.freq));
+                dirty_keys.push_back(nk);
                 if (ws.ids[j] == new_id || ws.ids[j + 1] == new_id) {
                     auto& vec = pair_to_seqs[nk];
                     if (vec.empty() || vec.back() != si) vec.push_back(si);
                 }
+            }
+        }
+        std::sort(dirty_keys.begin(), dirty_keys.end());
+        dirty_keys.erase(std::unique(dirty_keys.begin(), dirty_keys.end()), dirty_keys.end());
+        for (uint64_t dk : dirty_keys) {
+            auto cit = pair_counts.find(dk);
+            if (cit != pair_counts.end() && cit->second >= 2 && invalid_pairs.count(dk) == 0) {
+                push_heap(dk, cit->second);
             }
         }
     }
@@ -3792,7 +3876,7 @@ HardwareProfile LityxNeuralEngine::probe_hardware(const std::string& storage_pro
             } else if (k == "core id") {
                 cur_core = std::atoi(v.c_str());
             } else if (k == "cpu MHz") {
-                double m = std::strtod(v.c_str(), nullptr);
+                double m = lx_locale::parse_double_c(v.c_str(), nullptr);
                 if (m > 0.0) { sum_mhz += m; ++mhz_cnt; }
             }
         }
@@ -3983,6 +4067,21 @@ HardwareProfile LityxNeuralEngine::probe_hardware(const std::string& storage_pro
         if (sysctlbyname("hw.cpufrequency_max", &freq, &fsz, nullptr, 0) == 0 && freq > 0) {
             hp.cpu_ghz = static_cast<double>(freq) / 1e9;
         }
+        uint64_t mem_bytes = 0;
+        size_t msz = sizeof(mem_bytes);
+        if (sysctlbyname("hw.memsize", &mem_bytes, &msz, nullptr, 0) == 0 && mem_bytes > 0) {
+            hp.ram_total_mb = mem_bytes / (1024ULL * 1024ULL);
+            hp.ram_free_mb = hp.ram_total_mb / 2ULL;
+            mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+            vm_statistics64_data_t vm{};
+            vm_size_t page_sz = 4096;
+            host_page_size(mach_host_self(), &page_sz);
+            if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS) {
+                uint64_t avail_pages = static_cast<uint64_t>(vm.free_count) + static_cast<uint64_t>(vm.inactive_count);
+                uint64_t free_mb = (avail_pages * static_cast<uint64_t>(page_sz)) / (1024ULL * 1024ULL);
+                if (free_mb > 0 && free_mb <= hp.ram_total_mb) hp.ram_free_mb = free_mb;
+            }
+        }
         hp.storage_type = "SSD";
     }
 #endif
@@ -4054,12 +4153,13 @@ std::vector<TrainingExample> LityxNeuralEngine::load_dataset(const std::string& 
     }
 
     std::vector<char> io_buf(4ULL << 20);
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs;
+    ifs.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
+    ifs.open(path, std::ios::binary);
     if (!ifs) {
         err_out = "Failed to open dataset file: " + path;
         return examples;
     }
-    ifs.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
 
     if (ext == ".jsonl") {
         uint64_t fsz = std::filesystem::file_size(path, ec);
@@ -4068,6 +4168,7 @@ std::vector<TrainingExample> LityxNeuralEngine::load_dataset(const std::string& 
         }
         std::string line;
         size_t line_no = 0;
+        size_t skipped_bad_lines = 0;
         while (std::getline(ifs, line)) {
             ++line_no;
             size_t b = 0;
@@ -4082,11 +4183,16 @@ std::vector<TrainingExample> LityxNeuralEngine::load_dataset(const std::string& 
             std::string jerr;
             JsonParser parser(line);
             if (!parser.parse(val, jerr)) {
-                err_out = "JSONL parse error at line " + std::to_string(line_no) + ": " + jerr;
-                examples.clear();
-                return examples;
+                ++skipped_bad_lines;
+                if (skipped_bad_lines <= 3) {
+                    std::cerr << "[Lityx AI] Warning: skipping malformed JSONL line " << line_no << ": " << jerr << "\n";
+                }
+                continue;
             }
             extract_examples_from_json(val, examples);
+        }
+        if (skipped_bad_lines > 0) {
+            std::cerr << "[Lityx AI] Warning: skipped " << skipped_bad_lines << " malformed JSONL line(s) in '" << path << "'.\n";
         }
     } else {
         uint64_t fsz = std::filesystem::file_size(path, ec);
@@ -4812,13 +4918,13 @@ static bool try_gpu_gemm_dispatch(
     GpuCluster::GpuDevice* dev = g_tls_gpu_ctx.device;
     bool via_tls = (dev != nullptr && g_tls_gpu_ctx.engine_uid == engine_uid);
     if (!via_tls) {
-        if (!use_pool || M < 8) return false;
+        if (!use_pool || M < 16) return false;
         dev = cluster.device_at(0);
     }
-    if (!dev || M < 4 || N < 8 || K < 8) return false;
+    if (!dev || M < 8 || N < 16 || K < 16) return false;
     static const uint64_t env_min_ops = parse_env_u64("LITYX_GPU_MIN_OPS", 0ULL);
-    const uint64_t default_min = (dev->kind == GpuCluster::BackendKind::OpenCL) ? 1048576ULL : 524288ULL;
-    const uint64_t min_ops = (env_min_ops > 0) ? env_min_ops : (via_tls ? default_min : default_min * 2ULL);
+    const uint64_t default_min = (dev->kind == GpuCluster::BackendKind::OpenCL) ? 2097152ULL : 1048576ULL;
+    const uint64_t min_ops = (env_min_ops > 0) ? env_min_ops : (via_tls ? default_min : default_min * 4ULL);
     const uint64_t ops = static_cast<uint64_t>(M) * static_cast<uint64_t>(N) * static_cast<uint64_t>(K);
     if (ops < min_ops) return false;
     return cluster.gemm(*dev, op, A, B, C, M, N, K, accumulate, engine_uid, weights_version, cache_b);
@@ -4911,6 +5017,23 @@ void LityxNeuralEngine::matmul_nt(const float* A, const float* B, float* C,
     };
     if (use_pool && pool_ && M * N * K >= 131072 && M >= 2) {
         pool_->parallel_for(M, worker);
+    } else if (use_pool && pool_ && M == 1 && N >= 256 && N * K >= 131072) {
+        pool_->parallel_for(N, [&](size_t n_begin, size_t n_end) {
+            const size_t n_cnt = n_end - n_begin;
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (LITYX_HAS_X86_TARGET_ATTR || defined(_MSC_VER) || (defined(__AVX2__) && defined(__FMA__)))
+            if (use_avx2) {
+                matmul_nt_worker_avx2(A, B + n_begin * K, C + n_begin, n_cnt, K, accumulate, 0, 1);
+                return;
+            }
+#endif
+            for (size_t n = n_begin; n < n_end; ++n) {
+                const float* b_row = B + n * K;
+                float acc = accumulate ? C[n] : 0.0f;
+                for (size_t k = 0; k < K; ++k) acc += A[k] * b_row[k];
+                C[n] = acc;
+            }
+        });
     } else {
         worker(0, M);
     }
@@ -5988,47 +6111,54 @@ std::vector<AutoHyperParams> LityxNeuralEngine::build_search_candidates(const Da
         else if (preset_ == "large")  a = {12, 768, 12, 8, 3, 768,  4096, "large"};
         else if (preset_ == "xl")     a = {16, 1024, 16, 11, 4, 1024, 6144, "xl"};
         archs.push_back(a);
-        // Add subtle FFN-ratio & depth-preserving variants for preset robustness (yields 144+ candidates)
-        ArchSpec wide = a;
-        wide.FF_mult_num = 3; wide.FF_mult_den = 1; wide.name = "wide";
-        archs.push_back(wide);
-        ArchSpec lean = a;
-        lean.FF_mult_num = 2; lean.FF_mult_den = 1; lean.name = "lean";
-        archs.push_back(lean);
+        // Add distinct FFN-ratio variants (2x, 2.5x, 2.67x, 3x) around the requested preset
+        ArchSpec f2 = a; f2.FF_mult_num = 2; f2.FF_mult_den = 1; f2.name = "ff2x";
+        ArchSpec f25 = a; f25.FF_mult_num = 5; f25.FF_mult_den = 2; f25.name = "ff2.5x";
+        ArchSpec f267 = a; f267.FF_mult_num = 8; f267.FF_mult_den = 3; f267.name = "ff2.7x";
+        ArchSpec f3 = a; f3.FF_mult_num = 3; f3.FF_mult_den = 1; f3.name = "ff3x";
+        archs.push_back(f2);
+        archs.push_back(f25);
+        archs.push_back(f267);
+        archs.push_back(f3);
     } else if (rows <= 1500) {
         archs = {
             {2, 96,  4, 8, 3, 192,  640,  "tiny-2L"},
             {2, 128, 4, 5, 2, 224,  768,  "fast-2L"},
             {3, 128, 4, 5, 2, 256,  896,  "bal-3L"},
             {3, 160, 4, 5, 2, 256,  1024, "mid-3L"},
+            {3, 192, 6, 8, 3, 288,  1280, "swift-3L"},
             {4, 160, 4, 13, 5, 288, 1152, "rich-4L"},
             {4, 192, 6, 8, 3, 320,  1280, "pro-4L"},
             {4, 256, 8, 5, 2, 384,  1792, "deep-4L"},
+            {5, 192, 6, 5, 2, 384,  1536, "tall-5L"},
             {6, 256, 8, 8, 3, 448,  2048, "narrow-6L"},
             {6, 320, 8, 14, 5, 512, 2560, "large-6L"},
             {8, 384, 8, 8, 3, 576,  3072, "ultra-8L"},
         };
     } else if (rows <= 4000) {
-        // Balanced, diverse medium tier spanning compact generalizers (1M) to larger GPU models (9M)
         archs = {
             {3, 128, 4, 5, 2, 256,  1536, "nano-3L"},
             {3, 160, 4, 5, 2, 288,  2048, "eco-3L"},
             {4, 160, 4, 5, 2, 320,  2048, "compact-4L"},
             {3, 192, 6, 8, 3, 320,  2560, "swift-3L"},
             {4, 192, 6, 8, 3, 352,  2560, "lean-4L"},
+            {3, 256, 8, 5, 2, 352,  2560, "compact-3L"},
             {4, 256, 8, 5, 2, 384,  3072, "fast-4L"},
+            {4, 256, 8, 3, 1, 384,  3072, "ff3-4L"},
             {5, 256, 8, 5, 2, 416,  3584, "mid-5L"},
             {4, 320, 8, 5, 2, 416,  3584, "wide-4L"},
             {6, 256, 8, 5, 2, 448,  3584, "pro-6L"},
         };
         if (hw_.gpu_count > 0) {
             archs.push_back({6, 320, 8, 5, 2, 448, 3584, "gpu-6L"});
+            archs.push_back({8, 320, 8, 8, 3, 512, 4096, "gpu-8L"});
         }
     } else {
         archs = {
             {3, 192, 6, 8, 3, 320, 2048, "eco-3L"},
             {4, 256, 8, 5, 2, 384, 2560, "fast-4L"},
             {4, 320, 8, 8, 3, 448, 3072, "wide-4L"},
+            {5, 320, 8, 5, 2, 480, 3584, "tall-5L"},
             {6, 320, 8, 14, 5, 512, 3584, "pro-6L"},
             {6, 384, 8, 8, 3, 512, 4096, "rich-6L"},
             {8, 384, 8, 8, 3, 640, 4096, "deep-8L"},
@@ -6042,20 +6172,19 @@ std::vector<AutoHyperParams> LityxNeuralEngine::build_search_candidates(const Da
     }
 
     struct RegSpec {
-        float drop, pdrop, wd, ls, lr_mul, ep_mul, clip, init_s;
+        float drop, pdrop, wd, ls, lr_mul, ep_mul, clip, init_s, warmup;
         const char* rname;
     };
-    // Diverse regularization ladder from crisp (tiny factual sets) to strict generalization (anti-overfit)
     const std::vector<RegSpec> regs = {
-        {0.05f, 0.01f, 0.020f, 0.010f, 1.08f, 0.90f, 1.10f, 1.00f, "crisp"},
-        {0.09f, 0.02f, 0.035f, 0.025f, 1.02f, 0.96f, 1.00f, 1.00f, "sharp"},
-        {0.14f, 0.03f, 0.055f, 0.045f, 0.96f, 1.00f, 1.00f, 0.98f, "balanced"},
-        {0.19f, 0.04f, 0.080f, 0.065f, 0.88f, 1.04f, 0.95f, 0.96f, "anti-mem"},
-        {0.24f, 0.05f, 0.110f, 0.085f, 0.80f, 1.08f, 0.90f, 0.94f, "strict-gen"},
-        {0.28f, 0.06f, 0.140f, 0.100f, 0.72f, 1.12f, 0.85f, 0.92f, "ultra-reg"},
+        {0.05f, 0.01f, 0.020f, 0.010f, 1.08f, 0.88f, 1.10f, 1.02f, 0.08f, "light"},
+        {0.09f, 0.02f, 0.035f, 0.025f, 1.03f, 0.92f, 1.05f, 1.00f, 0.10f, "crisp"},
+        {0.14f, 0.03f, 0.055f, 0.045f, 0.98f, 0.96f, 1.00f, 0.98f, 0.11f, "balanced"},
+        {0.20f, 0.04f, 0.080f, 0.070f, 0.92f, 1.00f, 0.95f, 0.96f, 0.12f, "anti-mem"},
+        {0.25f, 0.05f, 0.100f, 0.090f, 0.85f, 1.04f, 0.90f, 0.94f, 0.13f, "strong-reg"},
+        {0.29f, 0.06f, 0.125f, 0.105f, 0.78f, 1.08f, 0.86f, 0.92f, 0.14f, "strict-gen"},
+        {0.34f, 0.07f, 0.155f, 0.120f, 0.72f, 1.12f, 0.82f, 0.90f, 0.15f, "ultra-reg"},
     };
 
-    // Smooth epoch schedule eliminating abrupt cliffs and capping memorization on medium sets
     uint32_t base_epochs = 60;
     if (rows <= 25) base_epochs = 96;
     else if (rows <= 80) base_epochs = 80;
@@ -6088,50 +6217,70 @@ std::vector<AutoHyperParams> LityxNeuralEngine::build_search_candidates(const Da
     }
     const double speed_factor = std::max(1.0, cpu_speed + gpu_speed);
 
-    // Keep effective batch size compact on small/medium datasets so AdamW takes enough gradient steps
     const uint32_t gpu_floor_bs = hw_.gpu_count >= 2 ? (hw_.gpu_count * 4U) : (hw_.gpu_count == 1 ? 4U : 2U);
     uint32_t default_bs = 4;
     if (rows <= 300) {
         default_bs = static_cast<uint32_t>(std::min<size_t>(
             std::max<size_t>(2, rows),
             std::max<uint32_t>(gpu_floor_bs, 4U)));
-    } else if (rows <= 1000) {
+    } else if (rows <= 1500) {
         default_bs = static_cast<uint32_t>(std::min<size_t>(
             rows,
-            std::max<uint32_t>(gpu_floor_bs, std::min<uint32_t>(6U, std::max<uint32_t>(4U, hw_.cpu_threads)))));
+            hw_.gpu_count >= 2 ? 16U : std::max<uint32_t>(gpu_floor_bs, std::min<uint32_t>(8U, std::max<uint32_t>(4U, hw_.cpu_threads)))));
+    } else if (rows <= 4000) {
+        default_bs = static_cast<uint32_t>(std::min<size_t>(
+            rows,
+            hw_.gpu_count >= 2 ? 32U : (hw_.gpu_count == 1 ? 16U : std::min<uint32_t>(16U, std::max<uint32_t>(8U, hw_.cpu_threads)))));
     } else if (rows <= 10000) {
         default_bs = static_cast<uint32_t>(std::min<size_t>(
             rows,
-            std::max<uint32_t>(gpu_floor_bs * 2U, std::min<uint32_t>(16U, std::max<uint32_t>(8U, hw_.cpu_threads)))));
+            hw_.gpu_count >= 2 ? 64U : (hw_.gpu_count == 1 ? 32U : std::min<uint32_t>(16U, std::max<uint32_t>(8U, hw_.cpu_threads)))));
     } else {
         default_bs = static_cast<uint32_t>(std::min<size_t>(
             rows,
             std::min<uint32_t>(128, std::max<uint32_t>(gpu_floor_bs * 4U, std::max<uint32_t>(32, hw_.cpu_threads * 4)))));
     }
 
-    // Tight p95 context window aligned to 32 tokens with generation headroom (faster & sharper attention)
     const double chars_per_tok = (stats.non_ascii_ratio > 0.12) ? 2.85 : 3.25;
     const uint32_t est_p95_tok = static_cast<uint32_t>(std::ceil(
         std::max(48.0, stats.p95_seq_chars) / chars_per_tok)) + 32U;
     const uint32_t p95_aligned = std::max<uint32_t>(96U, ((est_p95_tok + 31U) / 32U) * 32U);
 
-    // Rich vocabulary estimate scaled to actual unique words so Turkish stems/words stay intact
-    // while keeping CPU-only LM-head matmuls compact and fast in the 1500-4000 row range.
     const size_t vocab_ceiling = (hw_.gpu_count == 0 && rows >= 1500 && rows <= 4000) ? 3584U : 8192U;
     const uint32_t vocab_est_words = static_cast<uint32_t>(
         std::max<size_t>(512, std::min<size_t>(vocab_ceiling,
             (rows <= 2500 ? (rows * 2 + 384 + (stats.unique_words * 13) / 10)
                           : (1280 + stats.unique_words / 2 + rows / 5)))));
 
+    static constexpr float kLrMults[5] = {0.68f, 0.84f, 1.00f, 1.20f, 1.42f};
+    static constexpr const char* kLrTags[5] = {"-xsLR", "-loLR", "", "-hiLR", "-xlLR"};
+
     std::vector<AutoHyperParams> cands;
-    cands.reserve(900);
+    cands.reserve(2400);
+    std::unordered_set<std::string> seen_cfg_keys;
+    seen_cfg_keys.reserve(3072);
+
+    auto make_cfg_key = [](const AutoHyperParams& hp) -> std::string {
+        std::ostringstream ks;
+        ks << hp.cfg.n_layers << ':' << hp.cfg.d_model << ':' << hp.cfg.n_heads << ':'
+           << hp.cfg.d_ff << ':' << hp.cfg.max_seq_len << ':' << static_cast<int>(hp.cfg.rope_theta) << ':'
+           << hp.target_vocab << ':' << hp.batch_size << ':'
+           << std::lround(hp.peak_lr * 1e6f) << ':'
+           << std::lround(hp.dropout * 1000.0f) << ':'
+           << std::lround(hp.weight_decay * 1000.0f) << ':'
+           << std::lround(hp.label_smoothing * 1000.0f) << ':'
+           << std::lround(hp.grad_clip * 100.0f) << ':'
+           << std::lround(hp.init_scale * 100.0f) << ':'
+           << std::lround(hp.warmup_ratio * 1000.0f);
+        return ks.str();
+    };
 
     for (const auto& a : archs) {
         const uint32_t ffn_raw = (a.D * a.FF_mult_num) / a.FF_mult_den;
         const uint32_t ffn_dim = std::max<uint32_t>(64U, ((ffn_raw + 31U) / 32U) * 32U);
 
         std::vector<uint32_t> vocab_opts = {
-            std::max<uint32_t>(512U, std::min<uint32_t>(a.v_cap, (vocab_est_words * 4U) / 5U)),
+            std::max<uint32_t>(512U, std::min<uint32_t>(a.v_cap, (vocab_est_words * 3U) / 4U)),
             std::max<uint32_t>(512U, std::min<uint32_t>(a.v_cap, vocab_est_words)),
             std::max<uint32_t>(640U, std::min<uint32_t>(a.v_cap, (vocab_est_words * 5U) / 4U)),
         };
@@ -6145,122 +6294,143 @@ std::vector<AutoHyperParams> LityxNeuralEngine::build_search_candidates(const Da
         std::sort(seq_opts.begin(), seq_opts.end());
         seq_opts.erase(std::unique(seq_opts.begin(), seq_opts.end()), seq_opts.end());
 
+        const std::vector<float> rope_opts = (a.seq_cap >= 256U)
+            ? std::vector<float>{10000.0f, 50000.0f}
+            : std::vector<float>{10000.0f};
+
         for (uint32_t vopt : vocab_opts) {
             for (uint32_t sopt : seq_opts) {
-                for (const auto& r : regs) {
-                    const float lr_mults[3] = {0.80f, 1.00f, 1.30f};
-                    for (int lri = 0; lri < 3; ++lri) {
-                        AutoHyperParams hp;
-                        hp.cfg.n_layers = a.L;
-                        hp.cfg.d_model = a.D;
-                        hp.cfg.n_heads = a.H;
-                        hp.cfg.d_ff = ffn_dim;
-                        hp.cfg.max_seq_len = sopt;
-                        hp.cfg.rope_theta = 10000.0f;
-                        hp.cfg.norm_eps = 1e-5f;
-                        hp.target_vocab = vopt;
-                        hp.cfg.vocab_size = vopt;
+                for (float rope_theta : rope_opts) {
+                    // Use alternate RoPE theta selectively on balanced/longer seqs to keep candidate pool rich & focused
+                    if (rope_theta > 10000.0f && sopt < 192U) continue;
+                    for (const auto& r : regs) {
+                        for (int lri = 0; lri < 5; ++lri) {
+                            AutoHyperParams hp;
+                            hp.cfg.n_layers = a.L;
+                            hp.cfg.d_model = a.D;
+                            hp.cfg.n_heads = a.H;
+                            hp.cfg.d_ff = ffn_dim;
+                            hp.cfg.max_seq_len = sopt;
+                            hp.cfg.rope_theta = rope_theta;
+                            hp.cfg.norm_eps = 1e-5f;
+                            hp.target_vocab = vopt;
+                            hp.cfg.vocab_size = vopt;
 
-                        if (!validate_hyperparams(hp.cfg)) continue;
+                            if (!validate_hyperparams(hp.cfg)) continue;
 
-                        uint32_t ep = static_cast<uint32_t>(std::llround(
-                            static_cast<double>(base_epochs) * r.ep_mul * complexity_boost));
-                        if (requested_epochs_ > 0) {
-                            hp.epochs = std::max<uint32_t>(1, static_cast<uint32_t>(requested_epochs_));
-                        } else if (rows > 3000) {
-                            hp.epochs = std::max<uint32_t>(3, ep);
-                        } else {
-                            hp.epochs = std::max<uint32_t>(18, ep);
+                            uint32_t ep = static_cast<uint32_t>(std::llround(
+                                static_cast<double>(base_epochs) * r.ep_mul * complexity_boost));
+                            if (requested_epochs_ > 0) {
+                                hp.epochs = std::max<uint32_t>(1, static_cast<uint32_t>(requested_epochs_));
+                            } else if (rows > 3000) {
+                                hp.epochs = std::max<uint32_t>(3, ep);
+                            } else {
+                                hp.epochs = std::max<uint32_t>(18, ep);
+                            }
+
+                            uint32_t bs = default_bs;
+                            if (lri >= 3 && rows >= 8) {
+                                bs = std::min<uint32_t>(static_cast<uint32_t>(rows), std::min<uint32_t>(64U, bs + (lri == 4 ? 4U : 2U)));
+                            } else if (lri <= 1 && bs > std::max<uint32_t>(4U, gpu_floor_bs)) {
+                                bs = std::max<uint32_t>(gpu_floor_bs, bs - 2U);
+                            }
+                            hp.batch_size = std::max<uint32_t>(2U, std::min<uint32_t>(static_cast<uint32_t>(rows), bs));
+
+                            float base_lr = (a.D <= 144) ? 5.2e-3f : (a.D <= 256 ? 3.5e-3f : (a.D <= 512 ? 1.8e-3f : 9.5e-4f));
+                            float bs_scale = (hp.batch_size > 16U)
+                                ? std::min(1.60f, std::sqrt(static_cast<float>(hp.batch_size) / 16.0f))
+                                : 1.0f;
+                            hp.peak_lr = base_lr * r.lr_mul * kLrMults[lri] * bs_scale;
+                            hp.dropout = r.drop;
+                            hp.prompt_drop = r.pdrop;
+                            hp.weight_decay = r.wd;
+                            hp.label_smoothing = r.ls;
+                            hp.grad_clip = r.clip;
+                            hp.init_scale = r.init_s;
+                            hp.warmup_ratio = (rows <= 300) ? std::max(r.warmup, 0.12f) : r.warmup;
+                            hp.min_lr_ratio = 0.01f;
+
+                            if (!seen_cfg_keys.insert(make_cfg_key(hp)).second) continue;
+
+                            std::ostringstream tss;
+                            tss << a.name << "/v" << vopt << "/s" << sopt;
+                            if (rope_theta > 10000.0f) tss << "/r50k";
+                            tss << "/" << r.rname << kLrTags[lri];
+                            hp.tag = tss.str();
+
+                            const uint64_t params = compute_param_count_for(hp.cfg);
+                            const double param_per_tok = static_cast<double>(params) / static_cast<double>(std::max<size_t>(100, est_tokens));
+                            double target_ppt = (rows <= 50) ? 55.0 : ((rows <= 200) ? 60.0 : ((rows <= 1500) ? 42.0 : ((rows <= 3500) ? 22.0 : 18.0)));
+                            if (hw_.gpu_count > 0 && rows > 3500) target_ppt *= 1.15;
+
+                            double cap_err = std::abs(std::log2(std::max(0.20, param_per_tok) / target_ppt));
+                            if (is_auto && rows >= 60 && hp.cfg.d_model <= 96) cap_err += 0.55;
+                            if (is_auto && rows >= 250 && stats.unique_words >= 350 && hp.cfg.d_model < 128) cap_err += 0.42;
+                            double mem_risk = (param_per_tok > 60.0 && rows >= 500) ? (param_per_tok - 60.0) * 0.020 :
+                                              ((param_per_tok > 180.0) ? (param_per_tok - 180.0) * 0.014 : 0.0);
+
+                            double trunc_pen = (sopt < est_p95_tok)
+                                ? (static_cast<double>(est_p95_tok - sopt) / static_cast<double>(std::max<uint32_t>(1U, est_p95_tok))) * 1.15
+                                : 0.0;
+
+                            double ideal_vocab = std::max(512.0, std::min(static_cast<double>(vocab_ceiling), static_cast<double>(stats.unique_words) * 1.45 + 320.0));
+                            double vocab_err = std::abs(std::log2(std::max(256.0, static_cast<double>(vopt)) / ideal_vocab)) * 0.16;
+
+                            double flops_est = static_cast<double>(params) * static_cast<double>(est_tokens) * static_cast<double>(hp.epochs) / 1e9;
+                            double time_pen = (flops_est / speed_factor) * (rows > 2000 ? 0.009 : 0.012);
+
+                            double ram_need_mb = (static_cast<double>(params) * 20.0) / (1024.0 * 1024.0);
+                            double ram_pen = (hw_.ram_free_mb > 0 && ram_need_mb > static_cast<double>(hw_.ram_free_mb) * 0.70)
+                                ? ((ram_need_mb / std::max<double>(256.0, static_cast<double>(hw_.ram_free_mb))) - 0.70) * 2.5
+                                : 0.0;
+                            double vram_need_mb = (static_cast<double>(params) * 4.0) / (1024.0 * 1024.0);
+                            double vram_pen = (min_single_gpu_vram_mb > 0 && vram_need_mb > static_cast<double>(min_single_gpu_vram_mb) * 0.45)
+                                ? 1.5
+                                : 0.0;
+
+                            double reg_bonus = 0.0;
+                            if (rows >= 500) {
+                                if (r.drop >= 0.20f && r.drop <= 0.30f) reg_bonus = -0.18;
+                                else if (r.drop >= 0.14f) reg_bonus = -0.06;
+                                else reg_bonus = 0.18;
+                                if (r.wd >= 0.06f && r.wd <= 0.15f) reg_bonus -= 0.04;
+                                if (r.ls >= 0.07f && r.ls <= 0.12f) reg_bonus -= 0.03;
+                            } else if (r.drop >= 0.09f && r.drop <= 0.24f) {
+                                reg_bonus = -0.12;
+                            }
+                            double lr_reg_pen = std::abs(1.0 - static_cast<double>(kLrMults[lri])) * 0.035;
+                            double rope_pen = (rope_theta > 10000.0f && sopt < 320U) ? 0.04 : 0.0;
+                            double gpu_sat_bonus = (hw_.gpu_count >= 2 && hp.batch_size >= hw_.gpu_count * 4U) ? -0.06 : 0.0;
+
+                            hp.analytic_score = cap_err + mem_risk + trunc_pen + vocab_err + time_pen +
+                                                ram_pen + vram_pen + reg_bonus + lr_reg_pen + rope_pen + gpu_sat_bonus;
+                            cands.push_back(std::move(hp));
                         }
-
-                        uint32_t bs = default_bs;
-                        if (lri == 2 && rows >= 8) {
-                            bs = std::min<uint32_t>(static_cast<uint32_t>(rows), std::min<uint32_t>(64U, bs + 2U));
-                        } else if (lri == 0 && bs > std::max<uint32_t>(4U, gpu_floor_bs)) {
-                            bs = std::max<uint32_t>(gpu_floor_bs, bs - 2U);
-                        }
-                        hp.batch_size = std::max<uint32_t>(2U, std::min<uint32_t>(static_cast<uint32_t>(rows), bs));
-
-                        float base_lr = (a.D <= 144) ? 5.2e-3f : (a.D <= 256 ? 3.5e-3f : (a.D <= 512 ? 1.8e-3f : 9.5e-4f));
-                        hp.peak_lr = base_lr * r.lr_mul * lr_mults[lri];
-                        hp.dropout = r.drop;
-                        hp.prompt_drop = r.pdrop;
-                        hp.weight_decay = r.wd;
-                        hp.label_smoothing = r.ls;
-                        hp.grad_clip = r.clip;
-                        hp.init_scale = r.init_s;
-                        hp.warmup_ratio = (rows <= 300) ? 0.10f : 0.06f;
-                        hp.min_lr_ratio = 0.05f;
-
-                        std::ostringstream tss;
-                        tss << a.name << "/v" << vopt << "/s" << sopt << "/" << r.rname;
-                        if (lri == 0) tss << "-loLR";
-                        else if (lri == 2) tss << "-hiLR";
-                        hp.tag = tss.str();
-
-                        const uint64_t params = compute_param_count_for(hp.cfg);
-                        const double param_per_tok = static_cast<double>(params) / static_cast<double>(std::max<size_t>(100, est_tokens));
-                        // Right-size capacity to token budget to prevent severe memorization on medium Q&A sets
-                        double target_ppt = (rows <= 50) ? 55.0 : ((rows <= 200) ? 65.0 : ((rows <= 1500) ? 52.0 : ((rows <= 3500) ? 38.0 : 18.0)));
-                        if (hw_.gpu_count > 0 && rows > 3500) target_ppt *= 1.15;
-
-                        double cap_err = std::abs(std::log2(std::max(0.20, param_per_tok) / target_ppt));
-                        if (is_auto && rows >= 60 && hp.cfg.d_model <= 96) cap_err += 0.55;
-                        if (is_auto && rows >= 250 && stats.unique_words >= 350 && hp.cfg.d_model < 128) cap_err += 0.42;
-                        double mem_risk = (param_per_tok > 90.0 && rows >= 500) ? (param_per_tok - 90.0) * 0.015 :
-                                          ((param_per_tok > 200.0) ? (param_per_tok - 200.0) * 0.012 : 0.0);
-
-                        double trunc_pen = (sopt < est_p95_tok)
-                            ? (static_cast<double>(est_p95_tok - sopt) / static_cast<double>(std::max<uint32_t>(1U, est_p95_tok))) * 1.15
-                            : 0.0;
-
-                        double ideal_vocab = std::max(512.0, std::min(static_cast<double>(vocab_ceiling), static_cast<double>(stats.unique_words) * 1.45 + 320.0));
-                        double vocab_err = std::abs(std::log2(std::max(256.0, static_cast<double>(vopt)) / ideal_vocab)) * 0.16;
-
-                        double flops_est = static_cast<double>(params) * static_cast<double>(est_tokens) * static_cast<double>(hp.epochs) / 1e9;
-                        double time_pen = (flops_est / speed_factor) * (rows > 2000 ? 0.009 : 0.012);
-
-                        double ram_need_mb = (static_cast<double>(params) * 20.0) / (1024.0 * 1024.0);
-                        double ram_pen = (hw_.ram_free_mb > 0 && ram_need_mb > static_cast<double>(hw_.ram_free_mb) * 0.70)
-                            ? ((ram_need_mb / std::max<double>(256.0, static_cast<double>(hw_.ram_free_mb))) - 0.70) * 2.5
-                            : 0.0;
-                        double vram_need_mb = (static_cast<double>(params) * 4.0) / (1024.0 * 1024.0);
-                        double vram_pen = (min_single_gpu_vram_mb > 0 && vram_need_mb > static_cast<double>(min_single_gpu_vram_mb) * 0.45)
-                            ? 1.5
-                            : 0.0;
-
-                        double reg_bonus = 0.0;
-                        if (rows >= 500) {
-                            if (r.drop >= 0.13f && r.drop <= 0.25f) reg_bonus = -0.14;
-                            else if (r.drop <= 0.06f) reg_bonus = 0.14;
-                        } else if (r.drop >= 0.08f && r.drop <= 0.20f) {
-                            reg_bonus = -0.10;
-                        }
-                        double lr_reg_pen = std::abs(1.0 - static_cast<double>(lr_mults[lri])) * 0.03;
-                        double gpu_sat_bonus = (hw_.gpu_count >= 2 && hp.batch_size >= hw_.gpu_count * 4U) ? -0.06 : 0.0;
-
-                        hp.analytic_score = cap_err + mem_risk + trunc_pen + vocab_err + time_pen +
-                                            ram_pen + vram_pen + reg_bonus + lr_reg_pen + gpu_sat_bonus;
-                        cands.push_back(std::move(hp));
                     }
                 }
             }
         }
     }
 
-    // Guarantee rich exploration space even for constrained datasets
-    if (cands.size() < 320 && !cands.empty()) {
+    // Ensure 1,000+ genuine distinct configs even on compact/constrained datasets via clip/init/warmup grid
+    if (cands.size() < 1080 && !cands.empty()) {
         std::vector<AutoHyperParams> seed_copy = cands;
-        const float extra_clips[2] = {0.75f, 1.40f};
-        const float extra_inits[2] = {0.82f, 1.18f};
-        for (size_t bi = 0; bi < seed_copy.size() && cands.size() < 640; ++bi) {
-            for (int k = 0; k < 2 && cands.size() < 640; ++k) {
+        struct OptVar { float clip, init_s, warmup; const char* tag; };
+        static constexpr OptVar kOptVars[4] = {
+            {0.72f, 0.85f, 0.16f, "-tight"},
+            {0.88f, 1.06f, 0.08f, "-fast"},
+            {1.25f, 0.90f, 0.14f, "-smooth"},
+            {1.40f, 1.15f, 0.06f, "-boost"},
+        };
+        for (size_t bi = 0; bi < seed_copy.size() && cands.size() < 1200; ++bi) {
+            for (int k = 0; k < 4 && cands.size() < 1200; ++k) {
                 AutoHyperParams copy = seed_copy[bi];
-                copy.grad_clip = extra_clips[k];
-                copy.init_scale = extra_inits[k];
-                copy.warmup_ratio = (k == 0) ? 0.14f : 0.06f;
-                copy.analytic_score += 0.025;
-                copy.tag += (k == 0 ? "-tight" : "-boost");
+                copy.grad_clip = kOptVars[k].clip;
+                copy.init_scale = kOptVars[k].init_s;
+                copy.warmup_ratio = kOptVars[k].warmup;
+                if (!seen_cfg_keys.insert(make_cfg_key(copy)).second) continue;
+                copy.analytic_score += 0.025 + 0.005 * k;
+                copy.tag += kOptVars[k].tag;
                 cands.push_back(std::move(copy));
             }
         }
@@ -6278,7 +6448,8 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
     const std::string& /*ssd_cache_dir*/,
     size_t& out_candidates_evaluated,
     size_t& out_round1_probed,
-    size_t& out_finalists_probed
+    size_t& out_finalists_probed,
+    BpeTokenizer* out_reused_tok
 ) {
     DatasetStats stats;
     stats.rows = dataset.size();
@@ -6352,17 +6523,32 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
     auto cands = build_search_candidates(stats);
     out_candidates_evaluated = cands.size();
 
-    // Stage 2 Pool: Stratified diversity across DISTINCT architectures AND regularization buckets
-    const size_t r1_cap = (hw_.gpu_count == 0) ? 6U : 10U;
+    std::cout << "[AutoML] Dataset profile: rows=" << stats.rows
+              << " | est_tokens=" << stats.est_tokens
+              << " | unique_words=" << stats.unique_words
+              << " | lex_div=" << std::fixed << std::setprecision(2) << stats.lexical_diversity
+              << " | non_ascii=" << std::setprecision(1) << (stats.non_ascii_ratio * 100.0) << "%"
+              << " | multiturn=" << (stats.multiturn_ratio * 100.0) << "%"
+              << " | p95_chars=" << std::setprecision(0) << stats.p95_seq_chars
+              << " | entropy=" << std::setprecision(2) << stats.char_entropy << "\n";
+    std::cout.flush();
+
+    // Stage 2 Pool: Stratified diversity across DISTINCT architectures, reg buckets, and LR buckets
+    const size_t r1_cap = (hw_.gpu_count == 0) ? 10U : 16U;
     std::vector<AutoHyperParams> round1;
     round1.reserve(r1_cap);
     auto reg_bucket = [](float drop) -> int {
-        if (drop < 0.10f) return 0; // light
-        if (drop < 0.20f) return 1; // balanced/anti-mem
+        if (drop < 0.12f) return 0; // light/crisp
+        if (drop < 0.22f) return 1; // balanced/anti-mem
         return 2;                   // strict/ultra
     };
+    auto lr_bucket = [](float lr) -> int {
+        if (lr < 1.8e-3f) return 0;
+        if (lr < 3.8e-3f) return 1;
+        return 2;
+    };
     std::vector<uint8_t> used_cand(cands.size(), 0);
-    // Pass 1: best candidate from each unique (n_layers, d_model) rotating across reg buckets
+    // Pass 1: best candidate from each unique (n_layers, d_model)
     std::vector<std::pair<uint32_t, uint32_t>> seen_archs;
     for (size_t ci = 0; ci < cands.size() && round1.size() < r1_cap; ++ci) {
         const auto& c = cands[ci];
@@ -6372,15 +6558,16 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
         round1.push_back(c);
         used_cand[ci] = 1;
     }
-    // Pass 2: fill remaining slots ensuring distinct (arch, reg_bucket) pairs for real diversity
+    // Pass 2: distinct (arch, reg_bucket, lr_bucket) strata for real diversity
     for (size_t ci = 0; ci < cands.size() && round1.size() < r1_cap; ++ci) {
         if (used_cand[ci]) continue;
         const auto& c = cands[ci];
         int rb = reg_bucket(c.dropout);
+        int lb = lr_bucket(c.peak_lr);
         bool dup = false;
         for (const auto& f : round1) {
             if (f.cfg.d_model == c.cfg.d_model && f.cfg.n_layers == c.cfg.n_layers &&
-                reg_bucket(f.dropout) == rb) {
+                reg_bucket(f.dropout) == rb && lr_bucket(f.peak_lr) == lb) {
                 dup = true;
                 break;
             }
@@ -6390,14 +6577,15 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
             used_cand[ci] = 1;
         }
     }
-    // Pass 3: fill any leftover slots by analytic score with distinct lr/dropout
+    // Pass 3: fill any leftover slots by analytic score with distinct lr/dropout/rope
     for (size_t ci = 0; ci < cands.size() && round1.size() < r1_cap; ++ci) {
         if (used_cand[ci]) continue;
         const auto& c = cands[ci];
         bool dup = false;
         for (const auto& f : round1) {
             if (f.cfg.d_model == c.cfg.d_model && f.cfg.n_layers == c.cfg.n_layers &&
-                std::abs(f.dropout - c.dropout) < 0.04f && std::abs(f.peak_lr - c.peak_lr) < 3e-4f) {
+                std::abs(f.dropout - c.dropout) < 0.04f && std::abs(f.peak_lr - c.peak_lr) < 3e-4f &&
+                f.cfg.rope_theta == c.cfg.rope_theta) {
                 dup = true;
                 break;
             }
@@ -6405,7 +6593,8 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
         if (!dup) round1.push_back(c);
     }
     out_round1_probed = round1.size();
-    out_finalists_probed = std::min<size_t>(4, round1.size());
+    const size_t planned_halving = std::max<size_t>(std::min<size_t>(4U, round1.size()), round1.size() / 2U);
+    out_finalists_probed = std::min<size_t>(hw_.gpu_count == 0 ? 4U : 6U, planned_halving);
     if (round1.size() <= 1 || dataset.size() < 6) {
         return round1.front();
     }
@@ -6454,8 +6643,8 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
     std::mt19937_64 sp_rng(777123ULL);
     std::shuffle(idxs.begin(), idxs.end(), sp_rng);
 
-    const size_t val_n = std::max<size_t>(4, std::min<size_t>(hw_.gpu_count == 0 ? 24U : 32U, idxs.size() / 5));
-    const size_t tr_n = std::min<size_t>(hw_.gpu_count == 0 ? 64U : 64U, idxs.size() - val_n);
+    const size_t val_n = std::max<size_t>(4, std::min<size_t>(hw_.gpu_count == 0 ? 32U : 64U, idxs.size() / 5));
+    const size_t tr_n = std::min<size_t>(hw_.gpu_count == 0 ? 96U : 256U, idxs.size() - val_n);
 
     struct ProbeSeq {
         std::vector<uint32_t> tok;
@@ -6473,33 +6662,54 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
         return ps;
     };
 
-    std::vector<ProbeSeq> tr_seqs, val_seqs;
-    tr_seqs.reserve(tr_n);
-    val_seqs.reserve(val_n);
-    for (size_t i = 0; i < val_n; ++i) {
-        ProbeSeq ps = encode_probe_ex(dataset[idxs[i]]);
-        if (ps.tok.size() >= 3) val_seqs.push_back(std::move(ps));
-    }
-    for (size_t i = val_n; i < val_n + tr_n; ++i) {
-        ProbeSeq ps = encode_probe_ex(dataset[idxs[i]]);
-        if (ps.tok.size() >= 3) tr_seqs.push_back(std::move(ps));
-    }
-    if (tr_seqs.empty() || val_seqs.empty()) {
+    auto build_probe_split = [&](uint64_t split_seed, std::vector<ProbeSeq>& out_tr, std::vector<ProbeSeq>& out_val) {
+        std::vector<size_t> local_idxs = idxs;
+        std::mt19937_64 sr(split_seed);
+        std::shuffle(local_idxs.begin(), local_idxs.end(), sr);
+        out_tr.clear();
+        out_val.clear();
+        out_val.reserve(val_n);
+        out_tr.reserve(tr_n);
+        for (size_t i = 0; i < val_n && i < local_idxs.size(); ++i) {
+            ProbeSeq ps = encode_probe_ex(dataset[local_idxs[i]]);
+            if (ps.tok.size() >= 3) out_val.push_back(std::move(ps));
+        }
+        for (size_t i = val_n; i < val_n + tr_n && i < local_idxs.size(); ++i) {
+            ProbeSeq ps = encode_probe_ex(dataset[local_idxs[i]]);
+            if (ps.tok.size() >= 3) out_tr.push_back(std::move(ps));
+        }
+    };
+
+    std::vector<ProbeSeq> tr_seqs_s2, val_seqs_s2;
+    build_probe_split(777123ULL, tr_seqs_s2, val_seqs_s2);
+    if (tr_seqs_s2.empty() || val_seqs_s2.empty()) {
         return round1.front();
     }
 
-    // Parallel probe evaluator: use dedicated GPU workers when GPUs are present so slow
-    // single-core CPU threads never stall the tournament barrier on large GPU candidates.
-    auto evaluate_probe_group = [&](std::vector<AutoHyperParams>& group, int probe_epochs, uint64_t seed_salt, const char* stage_label)
-        -> std::vector<double> {
-        std::vector<double> scores(group.size(), std::numeric_limits<double>::max());
+    struct ProbeGroupResult {
+        std::vector<double> scores;
+        std::vector<double> val_losses;
+    };
+
+    // Parallel step-capped probe evaluator using dedicated GPU workers when present
+    auto evaluate_probe_group = [&](std::vector<AutoHyperParams>& group,
+                                    const std::vector<ProbeSeq>& tr_seqs,
+                                    const std::vector<ProbeSeq>& val_seqs,
+                                    int probe_epochs,
+                                    uint64_t max_steps,
+                                    uint64_t seed_salt,
+                                    const char* stage_label)
+        -> ProbeGroupResult {
+        ProbeGroupResult res;
+        res.scores.assign(group.size(), std::numeric_limits<double>::max());
+        res.val_losses.assign(group.size(), std::numeric_limits<double>::max());
         std::atomic<size_t> next_cand{0};
         std::atomic<size_t> done_cand{0};
         std::mutex log_mtx;
         auto& cluster_ref = GpuCluster::instance();
         const size_t active_gpu_cnt = cluster_ref.device_count();
         std::cout << "[AutoML] " << stage_label << ": probing " << group.size()
-                  << " candidate(s) x " << probe_epochs << " ep ("
+                  << " candidate(s) (<= " << max_steps << " steps, "
                   << tr_seqs.size() << " train / " << val_seqs.size() << " val seqs)...\n";
         std::cout.flush();
         auto worker_fn = [&](size_t wid, size_t /*nthreads*/) {
@@ -6554,12 +6764,14 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
                     alloc_g(d_l[l]); alloc_m(m_l[l]); alloc_m(v_l[l]);
                 }
 
-                double tr_loss = 0.0;
+                double tr_loss_sum = 0.0;
+                size_t tr_seq_cnt = 0;
                 uint64_t step = 0;
-                const size_t probe_bs = std::min<size_t>(f.batch_size, tr_seqs.size());
-                for (int pe = 0; pe < probe_epochs; ++pe) {
-                    tr_loss = 0.0;
-                    for (size_t b = 0; b < tr_seqs.size(); b += probe_bs) {
+                const size_t probe_bs = std::max<size_t>(2, std::min<size_t>(16, std::min<size_t>(f.batch_size, tr_seqs.size())));
+                for (int pe = 0; pe < probe_epochs && step < max_steps; ++pe) {
+                    tr_loss_sum = 0.0;
+                    tr_seq_cnt = 0;
+                    for (size_t b = 0; b < tr_seqs.size() && step < max_steps; b += probe_bs) {
                         size_t bend = std::min(tr_seqs.size(), b + probe_bs);
                         std::memset(d_tok.data(), 0, d_tok.size() * sizeof(float));
                         std::memset(d_rms_f.data(), 0, d_rms_f.size() * sizeof(float));
@@ -6576,10 +6788,11 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
                         }
                         for (size_t i = b; i < bend; ++i) {
                             const std::vector<uint8_t>* mptr = tr_seqs[i].loss_mask.empty() ? nullptr : &tr_seqs[i].loss_mask;
-                            tr_loss += probe_eng.forward_backward_seq(
+                            tr_loss_sum += probe_eng.forward_backward_seq(
                                 tr_seqs[i].tok, tr_seqs[i].plen, ws, d_tok, d_l, d_rms_f,
-                                f.label_smoothing, f.dropout, 1000ULL + i + pe * 97ULL, false, mptr);
+                                f.label_smoothing, f.dropout, seed_salt + 1000ULL + i + pe * 97ULL, false, mptr);
                         }
+                        tr_seq_cnt += (bend - b);
                         float inv_bs = 1.0f / static_cast<float>(bend - b);
                         ++step;
                         float inv_bc1 = 1.0f / std::max(1e-7f, 1.0f - std::pow(0.9f, static_cast<float>(step)));
@@ -6606,8 +6819,8 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
                         }
                         probe_eng.bump_weights_version();
                     }
-                    tr_loss /= static_cast<double>(tr_seqs.size());
                 }
+                double tr_loss = (tr_seq_cnt > 0) ? (tr_loss_sum / static_cast<double>(tr_seq_cnt)) : 10.0;
 
                 double val_loss = 0.0;
                 for (const auto& vs : val_seqs) {
@@ -6618,11 +6831,12 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
                 f.probe_val_loss = val_loss;
                 f.probe_gap = std::max(0.0, val_loss - tr_loss);
                 // Generalization-first tournament scoring: prioritize held-out val_loss and penalize overfitting gaps
-                const double tr_w = (dataset.size() <= 5000) ? 0.20 : 0.15;
-                const double overfit_pen = (tr_loss < val_loss * 0.65)
-                    ? ((val_loss * 0.65 - tr_loss) * 0.45)
+                const double tr_w = (dataset.size() <= 5000) ? 0.15 : 0.12;
+                const double overfit_pen = (tr_loss < val_loss * 0.72)
+                    ? ((val_loss * 0.72 - tr_loss) * 0.50)
                     : 0.0;
-                scores[fi] = ((1.0 - tr_w) * val_loss) + (tr_w * tr_loss) + (0.35 * f.probe_gap) + overfit_pen + (0.05 * f.analytic_score);
+                res.val_losses[fi] = val_loss;
+                res.scores[fi] = ((1.0 - tr_w) * val_loss) + (tr_w * tr_loss) + (0.40 * f.probe_gap) + overfit_pen + (0.05 * f.analytic_score);
                 double cand_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - cand_t0).count();
                 size_t finished = done_cand.fetch_add(1, std::memory_order_relaxed) + 1;
                 {
@@ -6631,6 +6845,7 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
                               << " | tr=" << std::fixed << std::setprecision(3) << tr_loss
                               << " val=" << val_loss
                               << " gap=" << f.probe_gap
+                              << " steps=" << step
                               << " (" << std::setprecision(1) << cand_sec << "s)"
                               << (dev ? (" [GPU" + std::to_string(dev->global_index) + "]") : " [CPU]")
                               << "\n";
@@ -6645,36 +6860,80 @@ AutoHyperParams LityxNeuralEngine::select_optimal_hyperparams(
         } else {
             worker_fn(0, 1);
         }
-        return scores;
+        return res;
     };
 
-    // Stage 2: Parallel micro-probe on Top diverse candidates (2 ep on GPU, 3 ep on CPU)
-    const int stage2_ep = (hw_.gpu_count > 0) ? 2 : 3;
-    const int stage3_ep = (hw_.gpu_count > 0) ? 4 : 6;
-    std::vector<double> r1_scores = evaluate_probe_group(round1, stage2_ep, 0xABCDEF1234ULL, "Stage-2");
+    // Stage 2: Step-capped parallel probe across diverse candidates (avoids overfitting the probe itself)
+    const int stage2_ep = 2;
+    const uint64_t stage2_max_steps = (hw_.gpu_count > 0) ? 32ULL : 20ULL;
+    ProbeGroupResult r1 = evaluate_probe_group(round1, tr_seqs_s2, val_seqs_s2, stage2_ep, stage2_max_steps, 0xABCDEF1234ULL, "Stage-2");
     std::vector<size_t> order_r1(round1.size());
     std::iota(order_r1.begin(), order_r1.end(), 0);
     std::sort(order_r1.begin(), order_r1.end(), [&](size_t a, size_t b) {
-        return r1_scores[a] < r1_scores[b];
+        return r1.scores[a] < r1.scores[b];
     });
 
-    // Stage 3: Deeper validation probe on Top 4 finalists from Stage 2
+    // Stage 3: Successive Halving (top 50%, capped 4 CPU / 6 GPU) + fresh-slice seed-2 repeat
     std::vector<AutoHyperParams> finalists;
-    const size_t finalist_k = std::min<size_t>(4, order_r1.size());
+    std::vector<double> s2_finalist_scores;
+    std::vector<double> s2_finalist_vals;
+    const size_t half_k = std::max<size_t>(std::min<size_t>(4U, order_r1.size()), order_r1.size() / 2U);
+    const size_t finalist_k = std::min<size_t>(hw_.gpu_count == 0 ? 4U : 6U, half_k);
     finalists.reserve(finalist_k);
+    s2_finalist_scores.reserve(finalist_k);
+    s2_finalist_vals.reserve(finalist_k);
     for (size_t i = 0; i < finalist_k; ++i) {
         finalists.push_back(round1[order_r1[i]]);
+        s2_finalist_scores.push_back(r1.scores[order_r1[i]]);
+        s2_finalist_vals.push_back(r1.val_losses[order_r1[i]]);
     }
     out_finalists_probed = finalists.size();
 
-    std::vector<double> r2_scores = evaluate_probe_group(finalists, stage3_ep, 0xF1EA571234ULL, "Stage-3");
-    size_t best_idx = 0;
-    double best_score = std::numeric_limits<double>::max();
-    for (size_t fi = 0; fi < finalists.size(); ++fi) {
-        if (r2_scores[fi] < best_score) {
-            best_score = r2_scores[fi];
-            best_idx = fi;
+    std::vector<ProbeSeq> tr_seqs_s3, val_seqs_s3;
+    build_probe_split(0x5EED3399ULL, tr_seqs_s3, val_seqs_s3);
+    if (tr_seqs_s3.empty() || val_seqs_s3.empty()) {
+        if (out_reused_tok && finalists.front().target_vocab == probe_vocab) {
+            out_reused_tok->load_raw(probe_tok.vocab_bytes(), probe_tok.merges());
         }
+        return finalists.front();
+    }
+    const uint64_t stage3_max_steps = (hw_.gpu_count > 0) ? 36ULL : 24ULL;
+    ProbeGroupResult r2 = evaluate_probe_group(finalists, tr_seqs_s3, val_seqs_s3, stage2_ep, stage3_max_steps, 0xF1EA571234ULL, "Stage-3 (seed-2 repeat)");
+    struct LeaderRow {
+        size_t fi;
+        double combined;
+        double s2_val;
+        double s3_val;
+    };
+    std::vector<LeaderRow> board;
+    board.reserve(finalists.size());
+    for (size_t fi = 0; fi < finalists.size(); ++fi) {
+        const double val_delta_pen = 0.50 * std::max(0.0, r2.val_losses[fi] - s2_finalist_vals[fi]);
+        const double combined = 0.50 * (s2_finalist_scores[fi] + r2.scores[fi]) + val_delta_pen;
+        finalists[fi].probe_val_loss = 0.50 * (s2_finalist_vals[fi] + r2.val_losses[fi]);
+        board.push_back({fi, combined, s2_finalist_vals[fi], r2.val_losses[fi]});
+    }
+    std::sort(board.begin(), board.end(), [](const LeaderRow& a, const LeaderRow& b) {
+        return a.combined < b.combined;
+    });
+    std::cout << "[AutoML] Top Leaderboard (searched " << out_candidates_evaluated << " distinct configs):\n";
+    const size_t show_top = std::min<size_t>(5U, board.size());
+    for (size_t r = 0; r < show_top; ++r) {
+        const auto& row = board[r];
+        const auto& cand = finalists[row.fi];
+        std::cout << "[AutoML]   #" << (r + 1) << (r == 0 ? " * " : "   ")
+                  << cand.tag
+                  << " | score=" << std::fixed << std::setprecision(3) << row.combined
+                  << " s2_val=" << row.s2_val
+                  << " s3_val=" << row.s3_val
+                  << " drop=" << std::setprecision(2) << cand.dropout
+                  << " lr=" << std::scientific << std::setprecision(2) << cand.peak_lr
+                  << std::defaultfloat << "\n";
+    }
+    std::cout.flush();
+    const size_t best_idx = board.front().fi;
+    if (out_reused_tok && finalists[best_idx].target_vocab == probe_vocab) {
+        out_reused_tok->load_raw(probe_tok.vocab_bytes(), probe_tok.merges());
     }
     return finalists[best_idx];
 }
@@ -6745,18 +7004,22 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     size_t pack_pair_count = 0;
     std::set<std::string> seen_prompts;
 
-    auto dedup_key_of = [](const TrainingExample& ex) {
+    auto dedup_key_of = [&](const TrainingExample& ex) {
+        const std::string& sys = !ex.system_prompt.empty() ? ex.system_prompt : system_prompt_;
+        std::string k = "sys:" + fold_turkish_ascii(trim_str(sys)) + "\x1E";
         if (!ex.turns.empty()) {
-            std::string k;
             for (const auto& t : ex.turns) {
                 k += t.role;
                 k.push_back(':');
                 k += fold_turkish_ascii(trim_str(t.content));
-                k.push_back('\n');
+                k.push_back('\x1E');
             }
             return k;
         }
-        return fold_turkish_ascii(trim_str(ex.prompt));
+        k += fold_turkish_ascii(trim_str(ex.prompt));
+        k.push_back('\x1F');
+        k += fold_turkish_ascii(trim_str(ex.response));
+        return k;
     };
 
     size_t user_dup_prompts = 0;
@@ -6806,11 +7069,38 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     std::vector<size_t> train_indices;
     std::vector<size_t> val_indices;
     if (has_heldout_val) {
+        // Length-stratified 12% held-out validation split (min 32, max 600) for lower-variance early stopping
+        auto rough_char_len = [&](size_t idx) -> size_t {
+            const auto& ex = dataset[idx];
+            if (!ex.turns.empty()) {
+                size_t total = 0;
+                for (const auto& t : ex.turns) total += t.content.size();
+                return total;
+            }
+            return ex.prompt.size() + ex.response.size();
+        };
+        std::sort(all_indices.begin(), all_indices.end(), [&](size_t a, size_t b) {
+            return rough_char_len(a) < rough_char_len(b);
+        });
+        size_t val_count = std::max<size_t>(32, std::min<size_t>(600, (dataset.size() * 12U) / 100U));
+        if (val_count >= dataset.size() / 2) val_count = std::max<size_t>(16, dataset.size() / 4);
+        std::vector<uint8_t> is_val(dataset.size(), 0);
+        for (size_t k = 0; k < val_count; ++k) {
+            size_t pos = ((k * 2ULL + 1ULL) * all_indices.size()) / (val_count * 2ULL);
+            if (pos >= all_indices.size()) pos = all_indices.size() - 1;
+            while (is_val[all_indices[pos]] && pos + 1 < all_indices.size()) ++pos;
+            while (is_val[all_indices[pos]] && pos > 0) --pos;
+            is_val[all_indices[pos]] = 1;
+        }
+        val_indices.reserve(val_count);
+        train_indices.reserve(all_indices.size() - val_count);
+        for (size_t idx : all_indices) {
+            if (is_val[idx]) val_indices.push_back(idx);
+            else train_indices.push_back(idx);
+        }
         std::mt19937_64 split_rng(0x56414C53504C4954ULL ^ static_cast<uint64_t>(dataset.size()));
-        std::shuffle(all_indices.begin(), all_indices.end(), split_rng);
-        size_t val_count = std::max<size_t>(16, std::min<size_t>(512, dataset.size() / 20));
-        val_indices.assign(all_indices.begin(), all_indices.begin() + static_cast<std::ptrdiff_t>(val_count));
-        train_indices.assign(all_indices.begin() + static_cast<std::ptrdiff_t>(val_count), all_indices.end());
+        std::shuffle(train_indices.begin(), train_indices.end(), split_rng);
+        std::shuffle(val_indices.begin(), val_indices.end(), split_rng);
     } else {
         train_indices = std::move(all_indices);
     }
@@ -6834,8 +7124,9 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     for (size_t idx : train_indices) hp_train_view.push_back(dataset[idx]);
 
     size_t candidates_eval = 0, round1_probed = 0, finalists_probed = 0;
+    BpeTokenizer automl_reused_tok;
     AutoHyperParams hp = select_optimal_hyperparams(
-        hp_train_view, dataset_path, ssd_ws_dir.string(), candidates_eval, round1_probed, finalists_probed);
+        hp_train_view, dataset_path, ssd_ws_dir.string(), candidates_eval, round1_probed, finalists_probed, &automl_reused_tok);
 
     // Private SSD-backed BPE cache keyed by full content hash of train split + config + packs
     uint64_t ds_hash = 14695981039346656037ULL;
@@ -6895,6 +7186,14 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                 loaded_bpe_from_ssd = true;
             }
         }
+    }
+    if (!loaded_bpe_from_ssd && automl_reused_tok.vocab_size() > BpeTokenizer::BASE_VOCAB &&
+        !automl_reused_tok.merges().empty()) {
+        std::cout << "[Lityx AI] Selected [" << hp.tag << "] — reusing AutoML BPE tokenizer (vocab="
+                  << automl_reused_tok.vocab_size() << ", merges=" << automl_reused_tok.merges().size() << ").\n";
+        std::cout.flush();
+        tokenizer_.load_raw(automl_reused_tok.vocab_bytes(), automl_reused_tok.merges());
+        loaded_bpe_from_ssd = true;
     }
     if (!loaded_bpe_from_ssd) {
         const size_t bpe_step = std::max<size_t>(1, train_indices.size() / 16000);
@@ -7016,6 +7315,12 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
 
     size_t num_sequences = 0;
     size_t tokens_per_epoch = 0;
+    std::atomic<size_t> truncated_rows{0};
+    std::atomic<size_t> max_tok_seen{0};
+    auto record_tok_len = [&](size_t raw_len) {
+        size_t prev = max_tok_seen.load(std::memory_order_relaxed);
+        while (raw_len > prev && !max_tok_seen.compare_exchange_weak(prev, raw_len, std::memory_order_relaxed)) {}
+    };
 
     std::cout << "[Lityx AI] Tokenizing " << train_indices.size() << " training rows"
               << (compact_mode ? " (compact CSR)" : "") << "...\n";
@@ -7023,7 +7328,7 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
 
     if (!compact_mode) {
         std::vector<SampleGroup> raw_samples(train_indices.size());
-        const bool keep_keyword_var = (train_indices.size() <= 1500);
+        const bool add_lower_var = (train_indices.size() <= 600);
         pool_->parallel_for_indexed(train_indices.size(), [&](size_t /*wid*/, size_t b, size_t e) {
             std::unordered_map<std::string, std::vector<uint32_t>> chunk_cache;
             chunk_cache.reserve(train_indices.size() > 1500 ? 8192 : 2048);
@@ -7031,8 +7336,11 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                 const auto& ex = dataset[train_indices[i]];
                 const std::string& eff_sys = !ex.system_prompt.empty() ? ex.system_prompt : system_prompt_;
                 SampleGroup sg;
+                bool row_truncated = false;
                 auto finalize_ev = [&](EncodedVariant& ev) -> bool {
+                    record_tok_len(ev.tokens.size());
                     if (ev.tokens.size() > cfg_.max_seq_len) {
+                        row_truncated = true;
                         const bool had_eos = (!ev.tokens.empty() && ev.tokens.back() == BpeTokenizer::TOK_EOS);
                         ev.tokens.resize(cfg_.max_seq_len);
                         if (had_eos && cfg_.max_seq_len > 0) ev.tokens.back() = BpeTokenizer::TOK_EOS;
@@ -7056,15 +7364,14 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                         if (finalize_ev(ev)) sg.variants.push_back(std::move(ev));
                     };
                     push_variant(ex.prompt);
-                    std::string low_p = strip_punct(to_lower_utf8(ex.prompt));
-                    if (low_p != ex.prompt) push_variant(low_p);
-                    std::string asc_p = strip_punct(fold_turkish_ascii(ex.prompt));
-                    if (asc_p != ex.prompt && asc_p != low_p) push_variant(asc_p);
-                    if (keep_keyword_var) {
-                        std::string kw_p = make_keyword_prompt(ex.prompt);
-                        if (!kw_p.empty() && kw_p != asc_p && kw_p != low_p) push_variant(kw_p);
+                    // Preserve authentic Turkish characters and question structure:
+                    // only add UTF-8 lowercase variant on small datasets (no keyword-stripping or ASCII-folding).
+                    if (add_lower_var) {
+                        std::string low_p = strip_punct(to_lower_utf8(ex.prompt));
+                        if (!low_p.empty() && low_p != ex.prompt) push_variant(low_p);
                     }
                 }
+                if (row_truncated) truncated_rows.fetch_add(1, std::memory_order_relaxed);
                 raw_samples[i] = std::move(sg);
             }
         });
@@ -7099,7 +7406,9 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                 } else {
                     toks = tokenizer_.encode_chat_sample(ex.prompt, ex.response, plen, &chunk_cache, eff_sys);
                 }
+                record_tok_len(toks.size());
                 if (toks.size() > cfg_.max_seq_len) {
+                    truncated_rows.fetch_add(1, std::memory_order_relaxed);
                     const bool had_eos = (!toks.empty() && toks.back() == BpeTokenizer::TOK_EOS);
                     toks.resize(cfg_.max_seq_len);
                     if (had_eos && cfg_.max_seq_len > 0) {
@@ -7223,11 +7532,19 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     // Avoid letting slow single-core CPU workers stall multi-GPU barriers on heavy models (>= 2.5M params)
     const bool pure_multi_gpu = (gpu_workers > 0 && params >= 2500000ULL);
     const size_t eff_train_workers = pure_multi_gpu ? gpu_workers : num_workers;
-    const size_t num_grad_workers = std::max<size_t>(1, std::min<size_t>(eff_train_workers, std::max<size_t>(1, batch_size)));
-    const uint64_t worker_grad_bytes = static_cast<uint64_t>(num_grad_workers) * f32_param_bytes;
-    const uint64_t optimizer_ram_bytes = f32_param_bytes * 5ULL + worker_grad_bytes; // w + g + m + v + ema + worker grads
+    size_t num_grad_workers = std::max<size_t>(1, std::min<size_t>(eff_train_workers, std::max<size_t>(1, batch_size)));
     const uint64_t ram_budget_bytes = (hw_.ram_free_mb > 0 ? hw_.ram_free_mb : 2048ULL) * 1024ULL * 1024ULL;
+    const uint64_t initial_worker_grad_bytes = static_cast<uint64_t>(num_grad_workers) * f32_param_bytes;
+    const uint64_t optimizer_ram_bytes = f32_param_bytes * 5ULL + initial_worker_grad_bytes; // w + g + m + v + ema + worker grads
     const bool use_ssd_ckpt_spill = (params > 15000000ULL) || (optimizer_ram_bytes > ram_budget_bytes);
+    if (use_ssd_ckpt_spill && gpu_workers == 0 && f32_param_bytes > 0) {
+        // Bound per-worker full gradient copies to fit comfortably inside RAM budget
+        const uint64_t grad_ram_cap = (ram_budget_bytes > f32_param_bytes * 4ULL)
+            ? (ram_budget_bytes - f32_param_bytes * 4ULL)
+            : f32_param_bytes;
+        const size_t max_grad_workers = std::max<size_t>(1, static_cast<size_t>(grad_ram_cap / f32_param_bytes));
+        if (num_grad_workers > max_grad_workers) num_grad_workers = max_grad_workers;
+    }
     static std::atomic<uint64_t> ckpt_tmp_seq{0};
     const uint64_t ckpt_nonce = static_cast<uint64_t>(
         std::chrono::steady_clock::now().time_since_epoch().count()) ^
@@ -7313,7 +7630,7 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
         cuda_api = load_cuda_resident_api();
         if (cuda_api) {
             cuda_n_gpus = static_cast<int>(hw_.gpu_count);
-            cuda_micro_bs = choose_cuda_micro_bs(hw_, params, cfg_.max_seq_len, cfg_.vocab_size, cfg_.d_model, cfg_.d_ff, cfg_.n_layers);
+            cuda_micro_bs = choose_cuda_micro_bs(hw_, params, cfg_.max_seq_len, cfg_.vocab_size, cfg_.d_model, cfg_.d_ff, cfg_.n_layers, cfg_.n_heads);
             cuda_handle = cuda_api->create(
                 cuda_n_gpus,
                 static_cast<int>(cfg_.n_layers),
@@ -7341,12 +7658,24 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     } cuda_guard{cuda_api, cuda_handle};
     const bool cuda_res_active = (cuda_api != nullptr && cuda_handle != nullptr);
 
+    const size_t trunc_cnt = truncated_rows.load(std::memory_order_relaxed);
+    const double trunc_pct = num_sequences > 0 ? (100.0 * static_cast<double>(trunc_cnt) / static_cast<double>(num_sequences)) : 0.0;
+    const size_t max_tok_val = max_tok_seen.load(std::memory_order_relaxed);
+    const bool cuda_amp_active = (cuda_res_active && cuda_api->is_amp && cuda_api->is_amp(cuda_handle) != 0);
+
     std::cout << " Output File  : " << effective_out_lai << " (est. ~" << format_bytes(est_bytes) << ")\n";
     std::cout << " Data Profile : uniq_words=" << ds_uniq_words.size()
               << " | avg_tok=" << std::fixed << std::setprecision(1) << avg_tok_per_seq
+              << " | max_tok=" << max_tok_val
+              << " | truncated=" << trunc_pct << "%"
               << " | utf8_nonascii=" << non_ascii_pct << "%";
     if (user_dup_prompts > 0) std::cout << " | dup_prompts=" << user_dup_prompts;
     std::cout << "\n";
+    if (trunc_pct > 5.0) {
+        std::cout << " Data Warning : " << std::fixed << std::setprecision(1) << trunc_pct
+                  << "% of training sequences exceeded seq=" << cfg_.max_seq_len
+                  << " (consider raising max_seq_len=320).\n";
+    }
     std::cout << " Tokenizer    : BPE vocab=" << cfg_.vocab_size
               << " | merges=" << tokenizer_.merges().size()
               << (est_chars_per_tok > 0.1 ? ([&]() { std::ostringstream cs; cs << " | " << std::fixed << std::setprecision(2) << est_chars_per_tok << " chars/tok"; return cs.str(); }()) : "")
@@ -7382,7 +7711,8 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     }
     const size_t cpu_grad_workers = (num_grad_workers > gpu_workers) ? (num_grad_workers - gpu_workers) : 0ULL;
     if (cuda_res_active) {
-        std::cout << " Engine Math  : CUDA/cuBLAS Resident (" << cuda_n_gpus << " GPU, micro_bs=" << cuda_micro_bs << ", FP32 Exact)\n";
+        std::cout << " Engine Math  : CUDA/cuBLAS Resident (" << cuda_n_gpus << " GPU, micro_bs=" << cuda_micro_bs
+                  << (cuda_amp_active ? ", AMP FP16 Tensor Core + FP32 Master" : ", FP32 Exact") << ")\n";
     } else {
         std::cout << " Engine Math  : " << hw_.blas_backend
                   << (gpu_workers > 0
@@ -7406,36 +7736,7 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     std::cout << "-----------------------------------------------------------------\n";
     std::cout.flush();
 
-    std::vector<float> d_tok_emb(tok_emb_.size(), 0.0f);
-    std::vector<float> d_rms_final(rms_final_.size(), 0.0f);
-    std::vector<LayerGrads> d_layers(cfg_.n_layers);
-
-    std::vector<float> m_tok(tok_emb_.size(), 0.0f), v_tok(tok_emb_.size(), 0.0f);
-    std::vector<float> m_rms_f(rms_final_.size(), 0.0f), v_rms_f(rms_final_.size(), 0.0f);
-    std::vector<LayerWeights> m_layers(cfg_.n_layers), v_layers(cfg_.n_layers);
-
-    for (size_t l = 0; l < cfg_.n_layers; ++l) {
-        const auto& lw = layers_[l];
-        auto init_grad = [&](LayerGrads& g) {
-            g.rms_att.assign(lw.rms_att.size(), 0.0f); g.wq.assign(lw.wq.size(), 0.0f);
-            g.wk.assign(lw.wk.size(), 0.0f); g.wv.assign(lw.wv.size(), 0.0f);
-            g.wo.assign(lw.wo.size(), 0.0f); g.rms_ffn.assign(lw.rms_ffn.size(), 0.0f);
-            g.w_gate.assign(lw.w_gate.size(), 0.0f); g.w_up.assign(lw.w_up.size(), 0.0f);
-            g.w_down.assign(lw.w_down.size(), 0.0f);
-        };
-        init_grad(d_layers[l]);
-
-        auto init_moment = [&](LayerWeights& mw) {
-            mw.rms_att.assign(lw.rms_att.size(), 0.0f); mw.wq.assign(lw.wq.size(), 0.0f);
-            mw.wk.assign(lw.wk.size(), 0.0f); mw.wv.assign(lw.wv.size(), 0.0f);
-            mw.wo.assign(lw.wo.size(), 0.0f); mw.rms_ffn.assign(lw.rms_ffn.size(), 0.0f);
-            mw.w_gate.assign(lw.w_gate.size(), 0.0f); mw.w_up.assign(lw.w_up.size(), 0.0f);
-            mw.w_down.assign(lw.w_down.size(), 0.0f);
-        };
-        init_moment(m_layers[l]);
-        init_moment(v_layers[l]);
-    }
-
+    // Skip allocating multi-copy CPU gradient & AdamW moment buffers when CUDA resident trainer runs on GPU.
     struct WorkerTrainState {
         std::vector<float> d_tok;
         std::vector<float> d_rms_f;
@@ -7447,23 +7748,58 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
         size_t count = 0;
         uint64_t tokens_done = 0;
     };
+    std::vector<float> d_tok_emb, d_rms_final, m_tok, v_tok, m_rms_f, v_rms_f;
+    std::vector<LayerGrads> d_layers(cfg_.n_layers);
+    std::vector<LayerWeights> m_layers(cfg_.n_layers), v_layers(cfg_.n_layers);
     std::vector<WorkerTrainState> wstates(num_grad_workers);
-    for (auto& ws_state : wstates) {
-        ws_state.d_tok.assign(tok_emb_.size(), 0.0f);
-        ws_state.d_rms_f.assign(rms_final_.size(), 0.0f);
-        ws_state.d_l.resize(cfg_.n_layers);
+    auto init_cpu_train_buffers = [&]() {
+        if (!d_tok_emb.empty()) return;
+        d_tok_emb.assign(tok_emb_.size(), 0.0f);
+        d_rms_final.assign(rms_final_.size(), 0.0f);
+        m_tok.assign(tok_emb_.size(), 0.0f);
+        v_tok.assign(tok_emb_.size(), 0.0f);
+        m_rms_f.assign(rms_final_.size(), 0.0f);
+        v_rms_f.assign(rms_final_.size(), 0.0f);
         for (size_t l = 0; l < cfg_.n_layers; ++l) {
             const auto& lw = layers_[l];
-            ws_state.d_l[l].rms_att.assign(lw.rms_att.size(), 0.0f);
-            ws_state.d_l[l].wq.assign(lw.wq.size(), 0.0f);
-            ws_state.d_l[l].wk.assign(lw.wk.size(), 0.0f);
-            ws_state.d_l[l].wv.assign(lw.wv.size(), 0.0f);
-            ws_state.d_l[l].wo.assign(lw.wo.size(), 0.0f);
-            ws_state.d_l[l].rms_ffn.assign(lw.rms_ffn.size(), 0.0f);
-            ws_state.d_l[l].w_gate.assign(lw.w_gate.size(), 0.0f);
-            ws_state.d_l[l].w_up.assign(lw.w_up.size(), 0.0f);
-            ws_state.d_l[l].w_down.assign(lw.w_down.size(), 0.0f);
+            auto init_grad = [&](LayerGrads& g) {
+                g.rms_att.assign(lw.rms_att.size(), 0.0f); g.wq.assign(lw.wq.size(), 0.0f);
+                g.wk.assign(lw.wk.size(), 0.0f); g.wv.assign(lw.wv.size(), 0.0f);
+                g.wo.assign(lw.wo.size(), 0.0f); g.rms_ffn.assign(lw.rms_ffn.size(), 0.0f);
+                g.w_gate.assign(lw.w_gate.size(), 0.0f); g.w_up.assign(lw.w_up.size(), 0.0f);
+                g.w_down.assign(lw.w_down.size(), 0.0f);
+            };
+            init_grad(d_layers[l]);
+            auto init_moment = [&](LayerWeights& mw) {
+                mw.rms_att.assign(lw.rms_att.size(), 0.0f); mw.wq.assign(lw.wq.size(), 0.0f);
+                mw.wk.assign(lw.wk.size(), 0.0f); mw.wv.assign(lw.wv.size(), 0.0f);
+                mw.wo.assign(lw.wo.size(), 0.0f); mw.rms_ffn.assign(lw.rms_ffn.size(), 0.0f);
+                mw.w_gate.assign(lw.w_gate.size(), 0.0f); mw.w_up.assign(lw.w_up.size(), 0.0f);
+                mw.w_down.assign(lw.w_down.size(), 0.0f);
+            };
+            init_moment(m_layers[l]);
+            init_moment(v_layers[l]);
         }
+        for (auto& ws_state : wstates) {
+            ws_state.d_tok.assign(tok_emb_.size(), 0.0f);
+            ws_state.d_rms_f.assign(rms_final_.size(), 0.0f);
+            ws_state.d_l.resize(cfg_.n_layers);
+            for (size_t l = 0; l < cfg_.n_layers; ++l) {
+                const auto& lw = layers_[l];
+                ws_state.d_l[l].rms_att.assign(lw.rms_att.size(), 0.0f);
+                ws_state.d_l[l].wq.assign(lw.wq.size(), 0.0f);
+                ws_state.d_l[l].wk.assign(lw.wk.size(), 0.0f);
+                ws_state.d_l[l].wv.assign(lw.wv.size(), 0.0f);
+                ws_state.d_l[l].wo.assign(lw.wo.size(), 0.0f);
+                ws_state.d_l[l].rms_ffn.assign(lw.rms_ffn.size(), 0.0f);
+                ws_state.d_l[l].w_gate.assign(lw.w_gate.size(), 0.0f);
+                ws_state.d_l[l].w_up.assign(lw.w_up.size(), 0.0f);
+                ws_state.d_l[l].w_down.assign(lw.w_down.size(), 0.0f);
+            }
+        }
+    };
+    if (!cuda_res_active) {
+        init_cpu_train_buffers();
     }
     std::vector<uint8_t> ws_touched(num_grad_workers, 0);
 
@@ -7511,7 +7847,7 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     const uint64_t total_steps = std::max<uint64_t>(1, static_cast<uint64_t>(epochs) * steps_per_epoch);
     const uint64_t warmup_steps = std::max<uint64_t>(2, static_cast<uint64_t>(std::llround(
         static_cast<double>(total_steps) * std::max(0.02f, std::min(0.25f, hp.warmup_ratio)))));
-    const float min_lr = peak_lr * std::max(0.02f, std::min(0.25f, hp.min_lr_ratio));
+    const float min_lr = peak_lr * std::max(0.005f, std::min(0.25f, hp.min_lr_ratio));
     const float beta1 = 0.9f;
     const float beta2 = (num_sequences <= 1500) ? 0.95f : 0.98f;
     const float eps = 1e-8f;
@@ -7519,6 +7855,9 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
     double best_gen_loss = std::numeric_limits<double>::max();
     double best_train_loss = std::numeric_limits<double>::max();
     uint64_t best_epoch = 0;
+    uint64_t best_eval_step = 0;
+    bool best_was_ema = false;
+    bool best_ckpt_stored = false;
     std::vector<float> best_tok_emb;
     std::vector<float> best_rms_final;
     std::vector<LayerWeights> best_layers;
@@ -7535,6 +7874,7 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
         }
         if (!cuda_weights_uploaded) {
             std::cerr << "[Lityx AI] Warning: CUDA resident weight upload failed; falling back to CPU/GEMM path.\n";
+            init_cpu_train_buffers();
         }
     }
     const bool use_cuda_res = (cuda_res_active && cuda_weights_uploaded);
@@ -7608,6 +7948,9 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
 
     auto t_start = std::chrono::steady_clock::now();
     auto last_print = t_start;
+    auto ep1_done_time = t_start;
+    bool have_ep1_done = false;
+    uint64_t step_at_ep1 = 0;
     uint64_t step = 0;
     uint64_t total_tokens_trained = 0;
     double last_epoch_loss = 0.0;
@@ -7714,9 +8057,12 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                     best_gen_loss = chosen_val;
                     best_train_loss = last_epoch_loss;
                     best_epoch = actual_epochs;
+                    best_eval_step = step;
+                    best_was_ema = ema_won;
+                    best_ckpt_stored = true;
                     if (count_patience) no_improve_evals = 0;
                 }
-            } else if (count_patience && actual_epochs >= std::max<uint32_t>(compact_mode ? 2U : 4U, epochs / 6U)) {
+            } else if (count_patience && actual_epochs >= 2U) {
                 ++no_improve_evals;
             }
             last_gen_loss = chosen_val;
@@ -7739,6 +8085,9 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                 best_gen_loss = chosen_val;
                 best_train_loss = last_epoch_loss;
                 best_epoch = actual_epochs;
+                best_eval_step = step;
+                best_was_ema = ema_won;
+                best_ckpt_stored = true;
                 if (count_patience) no_improve_evals = 0;
                 if (ema_won) {
                     best_tok_emb = tok_emb_;
@@ -7749,7 +8098,7 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                     best_rms_final = ema_rms_final;
                     best_layers = ema_layers;
                 }
-            } else if (count_patience && actual_epochs >= std::max<uint32_t>(compact_mode ? 2U : 4U, epochs / 6U)) {
+            } else if (count_patience && actual_epochs >= 2U) {
                 ++no_improve_evals;
             }
             std::swap(tok_emb_, ema_tok_emb);
@@ -7758,19 +8107,27 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
             bump_weights_version();
         } else {
             if (std::isfinite(raw_val) && raw_val + 0.001 < best_gen_loss) {
-                best_gen_loss = raw_val;
-                best_train_loss = last_epoch_loss;
-                best_epoch = actual_epochs;
-                if (count_patience) no_improve_evals = 0;
+                bool ckpt_ok = false;
                 if (use_ssd_ckpt_spill) {
                     // Always save intermediate checkpoints in lossless F32 even for F16/Q8 final models
                     has_ssd_ckpt = save_lai_with_precision(ssd_ckpt_path, ModelPrecision::F32);
+                    ckpt_ok = has_ssd_ckpt;
                 } else {
                     best_tok_emb = tok_emb_;
                     best_rms_final = rms_final_;
                     best_layers = layers_;
+                    ckpt_ok = true;
                 }
-            } else if (count_patience && actual_epochs >= std::max<uint32_t>(compact_mode ? 2U : 4U, epochs / 6U)) {
+                if (ckpt_ok) {
+                    best_gen_loss = raw_val;
+                    best_train_loss = last_epoch_loss;
+                    best_epoch = actual_epochs;
+                    best_eval_step = step;
+                    best_was_ema = false;
+                    best_ckpt_stored = true;
+                    if (count_patience) no_improve_evals = 0;
+                }
+            } else if (count_patience && actual_epochs >= 2U) {
                 ++no_improve_evals;
             }
         }
@@ -8038,10 +8395,15 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                 });
             }
 
+            double step_loss_sum = 0.0;
+            size_t step_count_sum = 0;
+            uint64_t step_tokens_sum = 0;
+            bool step_loss_finite = true;
             for (const auto& ws_st : wstates) {
-                epoch_loss += ws_st.loss;
-                epoch_count += ws_st.count;
-                total_tokens_trained += ws_st.tokens_done;
+                if (!std::isfinite(ws_st.loss)) step_loss_finite = false;
+                step_loss_sum += ws_st.loss;
+                step_count_sum += ws_st.count;
+                step_tokens_sum += ws_st.tokens_done;
             }
 
             // Multi-threaded runtime-SIMD gradient reduction + scaling + norm_sq
@@ -8065,38 +8427,48 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
             double total_norm_sq = 0.0;
             for (double ns : t_norms) total_norm_sq += ns;
             float grad_norm = static_cast<float>(std::sqrt(total_norm_sq));
-            const float grad_clip_limit = std::max(0.25f, hp.grad_clip);
-            float clip_scale = grad_norm > grad_clip_limit ? (grad_clip_limit / grad_norm) : 1.0f;
-
-            ++step;
-            float lr = peak_lr;
-            if (step < warmup_steps) {
-                lr = peak_lr * (static_cast<float>(step) / static_cast<float>(warmup_steps));
+            if (!step_loss_finite || !std::isfinite(step_loss_sum) || !std::isfinite(total_norm_sq) || !std::isfinite(grad_norm)) {
+                std::cerr << "[CPU Guard] Skipped non-finite step (loss=" << step_loss_sum
+                          << ", grad_norm=" << grad_norm << ") to protect weights/EMA.\n";
+                std::cerr.flush();
             } else {
-                double prog = static_cast<double>(step - warmup_steps) /
-                              static_cast<double>(std::max<uint64_t>(1, total_steps - warmup_steps));
-                prog = std::min(1.0, std::max(0.0, prog));
-                lr = min_lr + 0.5f * (peak_lr - min_lr) * static_cast<float>(1.0 + std::cos(3.14159265358979323846 * prog));
-            }
-            last_lr = lr;
-            last_grad_norm = grad_norm;
-            float bc1 = 1.0f - std::pow(beta1, static_cast<float>(step));
-            float bc2 = 1.0f - std::pow(beta2, static_cast<float>(step));
-            const float inv_bc1 = 1.0f / std::max(1e-7f, bc1);
-            const float inv_bc2 = 1.0f / std::max(1e-7f, bc2);
+                epoch_loss += step_loss_sum;
+                epoch_count += step_count_sum;
+                total_tokens_trained += step_tokens_sum;
 
-            const float ema_decay = std::min(0.995f, (1.0f + static_cast<float>(step)) / (10.0f + static_cast<float>(step)));
-            pool_->parallel_for(trefs.size(), [&](size_t ti_b, size_t ti_e) {
-                for (size_t ti = ti_b; ti < ti_e; ++ti) {
-                    adamw_ema_update_array(
-                        trefs[ti].w->data(), trefs[ti].g->data(),
-                        trefs[ti].m->data(), trefs[ti].v->data(),
-                        use_ema ? ema_ptrs[ti]->data() : nullptr,
-                        trefs[ti].w->size(), clip_scale, beta1, beta2,
-                        inv_bc1, inv_bc2, lr, trefs[ti].wd, eps, ema_decay);
+                const float grad_clip_limit = std::max(0.25f, hp.grad_clip);
+                float clip_scale = grad_norm > grad_clip_limit ? (grad_clip_limit / grad_norm) : 1.0f;
+
+                ++step;
+                float lr = peak_lr;
+                if (step < warmup_steps) {
+                    lr = peak_lr * (static_cast<float>(step) / static_cast<float>(warmup_steps));
+                } else {
+                    double prog = static_cast<double>(step - warmup_steps) /
+                                  static_cast<double>(std::max<uint64_t>(1, total_steps - warmup_steps));
+                    prog = std::min(1.0, std::max(0.0, prog));
+                    lr = min_lr + 0.5f * (peak_lr - min_lr) * static_cast<float>(1.0 + std::cos(3.14159265358979323846 * prog));
                 }
-            });
-            bump_weights_version();
+                last_lr = lr;
+                last_grad_norm = grad_norm;
+                float bc1 = 1.0f - std::pow(beta1, static_cast<float>(step));
+                float bc2 = 1.0f - std::pow(beta2, static_cast<float>(step));
+                const float inv_bc1 = 1.0f / std::max(1e-7f, bc1);
+                const float inv_bc2 = 1.0f / std::max(1e-7f, bc2);
+
+                const float ema_decay = std::min(0.995f, (1.0f + static_cast<float>(step)) / (10.0f + static_cast<float>(step)));
+                pool_->parallel_for(trefs.size(), [&](size_t ti_b, size_t ti_e) {
+                    for (size_t ti = ti_b; ti < ti_e; ++ti) {
+                        adamw_ema_update_array(
+                            trefs[ti].w->data(), trefs[ti].g->data(),
+                            trefs[ti].m->data(), trefs[ti].v->data(),
+                            use_ema ? ema_ptrs[ti]->data() : nullptr,
+                            trefs[ti].w->size(), clip_scale, beta1, beta2,
+                            inv_bc1, inv_bc2, lr, trefs[ti].wd, eps, ema_decay);
+                    }
+                });
+                bump_weights_version();
+            }
 
             } // end else (CPU/GEMM path)
 
@@ -8111,21 +8483,30 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                 }
                 if (since_print >= 0.55 || mid_eval) {
                     double cur_tr = epoch_loss / static_cast<double>(std::max<size_t>(1, epoch_count));
-                    double cur_gen = last_gen_loss > 0.0 ? last_gen_loss : cur_tr;
                     double elapsed = std::chrono::duration<double>(now - t_start).count();
                     double progress = static_cast<double>(step) / static_cast<double>(total_steps);
-                    double eta = (progress > 0.0) ? (elapsed / progress) * (1.0 - progress) : 0.0;
-                    double ppl = std::exp(std::min(20.0, cur_gen));
+                    std::string eta_str = "(warming up...)";
+                    if (have_ep1_done && step > step_at_ep1) {
+                        double ss_elapsed = std::chrono::duration<double>(now - ep1_done_time).count();
+                        double ss_done = static_cast<double>(step - step_at_ep1);
+                        double ss_rem = static_cast<double>(total_steps - step);
+                        double eta = (ss_done > 0.0) ? (ss_elapsed / ss_done) * ss_rem : 0.0;
+                        eta_str = "~" + format_duration(eta);
+                    }
                     double tok_per_sec = (elapsed > 1e-4) ? (static_cast<double>(total_tokens_trained) / elapsed) : 0.0;
                     int pct = static_cast<int>(std::llround(progress * 100.0));
                     std::cout << "  [" << std::setw(3) << pct << "%] Epoch " << std::setw(2) << ep << "/" << epochs
                               << " Step " << step_in_ep << "/" << steps_per_epoch
-                              << " | Train: " << std::fixed << std::setprecision(4) << cur_tr
-                              << " | " << val_tag << ": " << cur_gen
-                              << " | PPL: " << std::setprecision(2) << ppl
-                              << " | " << std::setprecision(0) << tok_per_sec << " tok/s"
+                              << " | Train: " << std::fixed << std::setprecision(4) << cur_tr;
+                    if (mid_eval && last_gen_loss > 0.0) {
+                        std::cout << " | " << val_tag << ": " << last_gen_loss
+                                  << " | PPL: " << std::setprecision(2) << std::exp(std::min(20.0, last_gen_loss));
+                    } else {
+                        std::cout << " | " << val_tag << ": (ep-end) | PPL: (ep-end)";
+                    }
+                    std::cout << " | " << std::setprecision(0) << tok_per_sec << " tok/s"
                               << " | Elapsed: " << format_duration(elapsed)
-                              << " | ETA: ~" << format_duration(eta) << "\n";
+                              << " | ETA: " << eta_str << "\n";
                     std::cout.flush();
                     last_print = now;
                 }
@@ -8138,26 +8519,38 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
         if (do_eval) {
             eval_raw_and_ema_checkpoint(true);
 
-            double gen_gap = last_gen_loss - last_epoch_loss;
-            // Stop early on convergence or genuine validation overfitting divergence
-            const bool val_overfit_diverged = (std::isfinite(best_gen_loss) && last_epoch_loss < 1.20 &&
-                ((last_gen_loss > best_gen_loss + 0.35 && no_improve_evals >= 3) ||
-                 (last_gen_loss > best_gen_loss * 1.18 && gen_gap > 1.20 && no_improve_evals >= 2)));
-            const bool val_plateau = (no_improve_evals >= 4 && last_gen_loss < 0.55) ||
-                                     (no_improve_evals >= 5 && best_train_loss < 2.20);
-            if (ep >= std::max<uint32_t>(compact_mode ? 3U : 5U, epochs / 4U) &&
-                (val_plateau || val_overfit_diverged || (last_gen_loss < 0.14 && last_epoch_loss < 0.16))) {
+            // Unconditional validation-driven early stopping (patience=3) to prevent wasting epochs after overfitting starts
+            const uint32_t min_es_ep = std::max<uint32_t>(compact_mode ? 3U : 4U, epochs / 5U);
+            const bool val_overfit_diverged = (has_heldout_val && std::isfinite(best_gen_loss) && best_epoch >= 2 &&
+                ((no_improve_evals >= 3) ||
+                 (last_gen_loss > best_gen_loss + 0.50 && no_improve_evals >= 2)));
+            const bool val_plateau = (!has_heldout_val && no_improve_evals >= 4 && last_gen_loss < 0.55) ||
+                                     (!has_heldout_val && no_improve_evals >= 5);
+            if (ep >= min_es_ep &&
+                (val_overfit_diverged || val_plateau || (last_gen_loss < 0.14 && last_epoch_loss < 0.16))) {
                 early_stopped = true;
             }
         }
 
         auto now = std::chrono::steady_clock::now();
+        if (ep == 1) {
+            ep1_done_time = now;
+            step_at_ep1 = step;
+            have_ep1_done = true;
+        }
         double since_print = std::chrono::duration<double>(now - last_print).count();
         bool should_print = (ep == 1) || (ep == epochs) || early_stopped || do_eval || (since_print >= 0.45);
         if (should_print) {
             double elapsed = std::chrono::duration<double>(now - t_start).count();
             double progress = early_stopped ? 1.0 : (static_cast<double>(step) / static_cast<double>(total_steps));
-            double eta = (progress > 0.0 && !early_stopped) ? (elapsed / progress) * (1.0 - progress) : 0.0;
+            std::string eta_str = early_stopped ? "0s" : "(warming up...)";
+            if (!early_stopped && have_ep1_done && ep >= 2 && step > step_at_ep1) {
+                double ss_elapsed = std::chrono::duration<double>(now - ep1_done_time).count();
+                double ss_done = static_cast<double>(step - step_at_ep1);
+                double ss_rem = static_cast<double>(total_steps - step);
+                double eta = (ss_done > 0.0) ? (ss_elapsed / ss_done) * ss_rem : 0.0;
+                eta_str = "~" + format_duration(eta);
+            }
             double ppl = std::exp(std::min(20.0, last_gen_loss > 0.0 ? last_gen_loss : last_epoch_loss));
             double tok_per_sec = (elapsed > 1e-4) ? (static_cast<double>(total_tokens_trained) / elapsed) : 0.0;
             int pct = static_cast<int>(std::llround(progress * 100.0));
@@ -8169,34 +8562,45 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
                       << " | GNorm: " << std::fixed << std::setprecision(2) << last_grad_norm
                       << " | " << std::setprecision(0) << tok_per_sec << " tok/s"
                       << " | Elapsed: " << format_duration(elapsed)
-                      << " | ETA: ~" << format_duration(eta) << "\n";
+                      << " | ETA: " << eta_str << "\n";
             std::cout.flush();
             last_print = now;
         }
         if (early_stopped) break;
     }
 
+    bool cuda_final_dl_ok = true;
     if (use_cuda_res) {
         // Sync latest trained weights from GPU 0 back to CPU before checkpoint restore & saving .lai
-        cuda_download_all_weights(0);
+        cuda_final_dl_ok = cuda_download_all_weights(0);
+        if (!cuda_final_dl_ok) {
+            std::cerr << "[Lityx AI] Error: Failed to download final trained weights from GPU.\n";
+        }
     }
 
-    // Always restore the strictly best held-out validation checkpoint so a worse, more-overfit
-    // final epoch can never overwrite a better earlier epoch (e.g. Epoch 19 val=7.52 vs Epoch 20 val=7.82).
+    // Always restore the strictly best held-out validation checkpoint — including when the winner
+    // came from EMA weights on the final epoch or a mid-epoch evaluation within the final epoch.
     bool restored_best_ckpt = false;
     bool skipped_underfit_rollback = false;
-    const bool have_best_candidate = (best_epoch > 0 && best_epoch < actual_epochs && std::isfinite(best_gen_loss));
+    const bool best_is_different_weights = best_ckpt_stored &&
+        (best_eval_step < step || best_was_ema || best_epoch < actual_epochs);
+    const bool have_best_candidate = (best_epoch > 0 && best_is_different_weights && std::isfinite(best_gen_loss));
     bool should_restore_ckpt = false;
-    if (have_best_candidate && (!std::isfinite(last_gen_loss) || best_gen_loss + 0.001 < last_gen_loss)) {
-        if (!has_heldout_val) {
+    if (have_best_candidate) {
+        if (best_epoch == actual_epochs && (best_was_ema || best_eval_step < step)) {
+            // Winning weights differ from current raw end-of-epoch weights even though epoch number matches.
             should_restore_ckpt = true;
-        } else {
-            const bool trivial_untrained_ep1 = (best_epoch <= 1 && best_train_loss > 4.0 &&
-                                                std::isfinite(last_gen_loss) && last_gen_loss < best_gen_loss + 0.50);
-            if (trivial_untrained_ep1) {
-                skipped_underfit_rollback = true;
-            } else {
+        } else if (!std::isfinite(last_gen_loss) || best_gen_loss + 0.001 < last_gen_loss) {
+            if (!has_heldout_val) {
                 should_restore_ckpt = true;
+            } else {
+                const bool trivial_untrained_ep1 = (best_epoch <= 1 && best_train_loss > 4.0 &&
+                                                    std::isfinite(last_gen_loss) && last_gen_loss < best_gen_loss + 0.50);
+                if (trivial_untrained_ep1) {
+                    skipped_underfit_rollback = true;
+                } else {
+                    should_restore_ckpt = true;
+                }
             }
         }
     }
@@ -8221,6 +8625,11 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
         layers_ = std::move(best_layers);
         bump_weights_version();
         restored_best_ckpt = true;
+    }
+
+    if (use_cuda_res && !cuda_final_dl_ok && !restored_best_ckpt) {
+        std::cerr << "[Lityx AI] Error: Refusing to save stale/incomplete weights after failed GPU download.\n";
+        return false;
     }
 
     // Always rebind trefs weight pointers after any checkpoint restore (std::move/load_lai reallocates layers_)
@@ -8269,10 +8678,17 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
 
     uint64_t final_bytes = std::filesystem::file_size(effective_out_lai, fsec);
     const double q_loss = saved_train_loss;
-    const char* q_grade = (q_loss < 0.45) ? "EXCELLENT (sharp convergence)"
+    const double final_gap = last_gen_loss - last_epoch_loss;
+    const double saved_gap = saved_gen_loss - saved_train_loss;
+    const bool over_converged = has_heldout_val &&
+        ((saved_gap > 1.50 && saved_gen_loss > 2.50) ||
+         (final_gap > 1.50 && restored_best_ckpt && std::isfinite(best_gen_loss) && last_gen_loss > best_gen_loss + 0.25));
+    const char* q_grade = over_converged
+                        ? "OVER-CONVERGED / OVERFITTING (val diverged — increase dropout/weight_decay, use smaller model, or add more data)"
+                        : (q_loss < 0.45) ? "EXCELLENT (sharp convergence)"
                         : (q_loss < 0.95) ? "GOOD (coherent responses)"
                         : (q_loss < 1.65) ? "MODERATE (add more examples per topic, increase epochs, or try preset 'small')"
-                                          : "UNDER-CONVERGED (increase epochs, group similar Q&As, use preset 'small'/'medium', or attach std_packs)";
+                                          : "UNDER-CONVERGED (val still high — add data, tune LR, increase epochs, or attach std_packs)";
     std::cout << "-----------------------------------------------------------------\n";
     std::cout << " Checkpoint   : "
               << (restored_best_ckpt ? ("Restored Epoch " + std::to_string(saved_epoch))
@@ -8304,7 +8720,7 @@ bool LityxNeuralEngine::train_on_dataset(const std::string& dataset_path, const 
             std::string pred = generate_planned(qp, std::min<uint32_t>(96U, cfg_.max_seq_len / 2),
                                                 default_decode_.temperature, default_decode_.top_k,
                                                 default_decode_.top_p, default_decode_.repeat_penalty);
-            if (pred.size() > 150) pred = pred.substr(0, 147) + "...";
+            if (pred.size() > 150) pred = truncate_utf8(pred, 147);
             std::cout << "   Q: " << qp << "\n   A: " << pred << "\n";
         }
     }
@@ -8328,6 +8744,26 @@ bool LityxNeuralEngine::save_lai(const std::string& out_lai_path) const {
 bool LityxNeuralEngine::save_lai_with_precision(const std::string& out_lai_path, ModelPrecision save_prec) const {
     if (!weights_initialized_) return false;
     if (!validate_hyperparams(cfg_)) return false;
+
+    auto all_finite = [](const std::vector<float>& v) -> bool {
+        for (float x : v) {
+            if (!std::isfinite(x)) return false;
+        }
+        return true;
+    };
+    if (!all_finite(tok_emb_) || !all_finite(rms_final_)) {
+        std::cerr << "[Lityx AI] Error: Refusing to save '" << out_lai_path << "' because embedding/final weights contain NaN/Inf.\n";
+        return false;
+    }
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        const auto& lw = layers_[l];
+        if (!all_finite(lw.rms_att) || !all_finite(lw.wq) || !all_finite(lw.wk) || !all_finite(lw.wv) ||
+            !all_finite(lw.wo) || !all_finite(lw.rms_ffn) || !all_finite(lw.w_gate) ||
+            !all_finite(lw.w_up) || !all_finite(lw.w_down)) {
+            std::cerr << "[Lityx AI] Error: Refusing to save '" << out_lai_path << "' because layer " << l << " weights contain NaN/Inf.\n";
+            return false;
+        }
+    }
 
     std::error_code ec;
     auto target_path = std::filesystem::path(out_lai_path);
@@ -8935,8 +9371,12 @@ static void clamp_prompt_structured(std::vector<uint32_t>& ids, size_t max_len) 
     ids.swap(out);
 }
 
-static void stream_text_utf8_pieces(const std::string& text, const std::function<void(const std::string&)>& on_piece) {
-    if (!on_piece || text.empty()) return;
+template <typename Callback>
+static void stream_text_utf8_pieces(const std::string& text, Callback&& on_piece) {
+    if (text.empty()) return;
+    if constexpr (std::is_constructible_v<bool, const Callback&>) {
+        if (!on_piece) return;
+    }
     size_t i = 0;
     const size_t n = text.size();
     while (i < n) {
@@ -9029,9 +9469,9 @@ void LityxNeuralEngine::forward_step_kv(uint32_t token_id, uint32_t pos, KVCache
         float inv1 = 1.0f;
         rmsnorm_fwd_row(x.data(), lw.rms_att.data(), xb.data(), D, cfg_.norm_eps, inv1);
 
-        matmul_nt(xb.data(), lw.wq.data(), q.data(), 1, D, D, false, false, false);
-        matmul_nt(xb.data(), lw.wk.data(), k.data(), 1, D, D, false, false, false);
-        matmul_nt(xb.data(), lw.wv.data(), v.data(), 1, D, D, false, false, false);
+        matmul_nt(xb.data(), lw.wq.data(), q.data(), 1, D, D, false, true, true, true);
+        matmul_nt(xb.data(), lw.wk.data(), k.data(), 1, D, D, false, true, true, true);
+        matmul_nt(xb.data(), lw.wv.data(), v.data(), 1, D, D, false, true, true, true);
 
         for (size_t h = 0; h < H; ++h) {
             float* qh = q.data() + h * HD;
@@ -9065,20 +9505,20 @@ void LityxNeuralEngine::forward_step_kv(uint32_t token_id, uint32_t pos, KVCache
             }
         }
 
-        matmul_nt(ctx.data(), lw.wo.data(), attn_out.data(), 1, D, D, false, false, false);
+        matmul_nt(ctx.data(), lw.wo.data(), attn_out.data(), 1, D, D, false, true, true, true);
         vec_fmadd_scalar_ps(x.data(), attn_out.data(), 1.0f, D);
 
         float inv2 = 1.0f;
         rmsnorm_fwd_row(x.data(), lw.rms_ffn.data(), xb.data(), D, cfg_.norm_eps, inv2);
 
-        matmul_nt(xb.data(), lw.w_gate.data(), gate.data(), 1, F, D, false, false, false);
-        matmul_nt(xb.data(), lw.w_up.data(), up.data(), 1, F, D, false, false, false);
+        matmul_nt(xb.data(), lw.w_gate.data(), gate.data(), 1, F, D, false, true, true, true);
+        matmul_nt(xb.data(), lw.w_up.data(), up.data(), 1, F, D, false, true, true, true);
         for (size_t i = 0; i < F; ++i) {
             float g = gate[i];
             float sig = 1.0f / (1.0f + std::exp(-std::max(-30.0f, std::min(30.0f, g))));
             ffn_in[i] = (g * sig) * up[i];
         }
-        matmul_nt(ffn_in.data(), lw.w_down.data(), ffn_out.data(), 1, D, F, false, false, false);
+        matmul_nt(ffn_in.data(), lw.w_down.data(), ffn_out.data(), 1, D, F, false, true, true, true);
         vec_fmadd_scalar_ps(x.data(), ffn_out.data(), 1.0f, D);
     }
 
@@ -9086,7 +9526,7 @@ void LityxNeuralEngine::forward_step_kv(uint32_t token_id, uint32_t pos, KVCache
     rmsnorm_fwd_row(x.data(), rms_final_.data(), xb.data(), D, cfg_.norm_eps, invf);
 
     logits_out.resize(V);
-    matmul_nt(xb.data(), tok_emb_.data(), logits_out.data(), 1, V, D, false, false, false);
+    matmul_nt(xb.data(), tok_emb_.data(), logits_out.data(), 1, V, D, false, true, true, true);
     cache.cur_len = pos + 1;
 }
 
@@ -9167,20 +9607,34 @@ uint32_t LityxNeuralEngine::sample_next_token_utf8(
         }
     }
 
-    // 3. Unique-window repetition penalty using precomputed token metadata (zero decode_token / heap allocs)
+    // 3. Frequency-aware repetition penalty: avoid pushing common Turkish morphemes/tokens off-distribution
+    //    on their first reuse; apply full penalty only on immediate repeats or repeated occurrences (>= 2).
     if (repeat_penalty > 1.0f && !generated.empty()) {
         std::vector<uint32_t> local_seen;
-        auto& uniq = seen_buf ? *seen_buf : local_seen;
+        auto& win = seen_buf ? *seen_buf : local_seen;
         const size_t win_start = generated.size() > 64 ? generated.size() - 64 : 0;
-        uniq.assign(generated.begin() + static_cast<std::ptrdiff_t>(win_start), generated.end());
-        std::sort(uniq.begin(), uniq.end());
-        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
-        for (uint32_t prev_id : uniq) {
-            if (prev_id < V && !tokenizer_.should_skip_repeat_penalty(prev_id)) {
-                if (logits[prev_id] > -1e8f) {
-                    if (logits[prev_id] > 0.0f) logits[prev_id] /= repeat_penalty;
-                    else logits[prev_id] *= repeat_penalty;
-                }
+        const uint32_t last_tok = generated.back();
+        win.assign(generated.begin() + static_cast<std::ptrdiff_t>(win_start), generated.end());
+        std::sort(win.begin(), win.end());
+        size_t idx = 0;
+        while (idx < win.size()) {
+            uint32_t prev_id = win[idx];
+            size_t count = 1;
+            while (idx + count < win.size() && win[idx + count] == prev_id) ++count;
+            idx += count;
+            if (prev_id >= V || tokenizer_.should_skip_repeat_penalty(prev_id)) continue;
+            if (logits[prev_id] <= -1e8f) continue;
+            const bool is_raw_byte = (prev_id >= BpeTokenizer::BYTE_OFFSET && prev_id < BpeTokenizer::BYTE_OFFSET + 256U);
+            if (is_raw_byte && count == 1 && prev_id != last_tok) continue;
+            float eff_pen = 1.0f;
+            if (prev_id == last_tok || count >= 2) {
+                eff_pen = std::min(1.45f, repeat_penalty + 0.10f * static_cast<float>(count > 2 ? count - 2 : 0));
+            } else {
+                eff_pen = 1.0f + (repeat_penalty - 1.0f) * 0.25f;
+            }
+            if (eff_pen > 1.0f) {
+                if (logits[prev_id] > 0.0f) logits[prev_id] /= eff_pen;
+                else logits[prev_id] *= eff_pen;
             }
         }
     }
@@ -9432,15 +9886,15 @@ std::string LityxNeuralEngine::run_planned_generation(
         std::chrono::high_resolution_clock::now().time_since_epoch().count());
     const size_t prompt_budget = compute_prompt_budget(cfg_.max_seq_len, max_new_tokens);
 
-    // Bounded candidate temperatures (respects caller-supplied max_rollouts when > 0)
-    const uint32_t rollout_limit = (max_rollouts > 0) ? std::min<uint32_t>(max_rollouts, 4U) : 4U;
+    // Default to a single fast rollout with true token streaming; callers may explicitly request 2..4 rollouts.
+    const uint32_t rollout_limit = (max_rollouts > 0) ? std::min<uint32_t>(max_rollouts, 4U) : 1U;
     std::vector<float> rollout_temps = {0.00f};
     if (rollout_limit > 1 && temperature > 0.03f) {
         rollout_temps.push_back(std::min(0.28f, std::max(0.08f, temperature)));
     }
 
-    // True streaming fast path when caller streams tokens with low temperature and single perspective
-    const bool true_stream = (on_piece != nullptr && cand_prompts.size() == 1 && (temperature <= 0.05f || rollout_limit == 1));
+    // True streaming fast path whenever only 1 rollout is requested (zero multi-rollout buffering latency)
+    const bool true_stream = (rollout_limit == 1 || (on_piece != nullptr && cand_prompts.size() == 1 && temperature <= 0.05f));
     if (true_stream) {
         std::vector<uint32_t> p_ids = cand_prompts[0].prompt_ids;
         clamp_prompt_structured(p_ids, prompt_budget);
@@ -9467,12 +9921,12 @@ std::string LityxNeuralEngine::run_planned_generation(
         return res;
     }
 
-    if (on_think) on_think("Analyzing context and prompt...");
+    if (on_think) on_think("Preparing prompt views (template-based decoding)...");
 
     const auto focus_words = extract_words(focus_text);
     const auto ctx_words = context_text.empty() ? std::vector<std::string>{} : extract_words(context_text);
 
-    // Precompute maximum needed KV capacity and reuse ONE prefix_cache + ONE scratch_cache
+    // Precompute maximum needed KV capacity and cache each prompt perspective's prefix KV ONCE.
     uint32_t max_kv_cap = 16;
     std::vector<std::vector<uint32_t>> clamped_prompts;
     clamped_prompts.reserve(cand_prompts.size());
@@ -9484,12 +9938,25 @@ std::string LityxNeuralEngine::run_planned_generation(
         clamped_prompts.push_back(std::move(ids));
     }
 
-    KVCache prefix_cache;
+    std::vector<KVCache> cached_prefixes(clamped_prompts.size());
+    std::vector<std::vector<float>> cached_logits(clamped_prompts.size());
+    std::vector<uint32_t> cached_ppos(clamped_prompts.size(), 0);
+    std::vector<uint8_t> cached_ready(clamped_prompts.size(), 0);
     KVCache rollout_scratch;
-    init_kv_cache(prefix_cache, max_kv_cap);
     init_kv_cache(rollout_scratch, max_kv_cap);
-    std::vector<float> prefix_logits;
     SeqWorkspace ver_ws;
+
+    auto ensure_prefix_cached = [&](size_t pi) {
+        if (cached_ready[pi]) return;
+        const auto& p_ids = clamped_prompts[pi];
+        init_kv_cache(cached_prefixes[pi], max_kv_cap);
+        uint32_t ppos = 0;
+        for (uint32_t tid : p_ids) {
+            forward_step_kv(tid, ppos++, cached_prefixes[pi], cached_logits[pi]);
+        }
+        cached_ppos[pi] = ppos;
+        cached_ready[pi] = 1;
+    };
 
     struct ScoredPlan {
         std::string text;
@@ -9500,19 +9967,14 @@ std::string LityxNeuralEngine::run_planned_generation(
     std::vector<ScoredPlan> plans;
     plans.reserve(rollout_limit);
 
-    // Pre-encode prefix KV caches for each prompt perspective once, then evaluate greedy (t=0)
-    // across ALL prompt candidates BEFORE spending budget on higher-temperature rollouts.
-    // This ensures Test Studio & Kaggle evaluate identical deterministic prompt views even at low budgets.
+    // Evaluate greedy (t=0) across ALL prompt candidates BEFORE spending budget on higher-temperature rollouts,
+    // reusing cached prefix KV states across temperatures instead of recomputing prompt prefill every rollout.
     uint32_t rollouts_done = 0;
     for (size_t ti = 0; ti < rollout_temps.size() && rollouts_done < rollout_limit; ++ti) {
         for (size_t pi = 0; pi < clamped_prompts.size() && rollouts_done < rollout_limit; ++pi) {
-            if (on_think && ti == 0 && pi == 1) on_think("Comparing candidate thought branches...");
+            if (on_think && ti == 0 && pi == 1) on_think("Scoring candidate prompt rollouts...");
+            ensure_prefix_cached(pi);
             const auto& p_ids = clamped_prompts[pi];
-            prefix_cache.cur_len = 0;
-            uint32_t ppos = 0;
-            for (uint32_t tid : p_ids) {
-                forward_step_kv(tid, ppos++, prefix_cache, prefix_logits);
-            }
             ++rollouts_done;
             uint64_t seed_v = base_seed ^ (static_cast<uint64_t>(pi + 1) * 1315423911ULL) ^
                               (static_cast<uint64_t>(ti + 1) * 2654435761ULL);
@@ -9520,7 +9982,7 @@ std::string LityxNeuralEngine::run_planned_generation(
             bool clean_eos = false;
             uint32_t gen_cnt = 0;
             std::string cand_text = run_rollout_from_prefix(
-                prefix_cache, prefix_logits, ppos, rollout_scratch,
+                cached_prefixes[pi], cached_logits[pi], cached_ppos[pi], rollout_scratch,
                 max_new_tokens, rollout_temps[ti], top_k, top_p, repeat_penalty,
                 seed_v, avg_lp, clean_eos, nullptr, &gen_cnt);
             if (cand_text.empty()) continue;
@@ -9622,7 +10084,7 @@ std::string LityxNeuralEngine::run_planned_generation(
         }
     }
 
-    if (on_think) on_think("Selecting the most coherent response plan...");
+    if (on_think) on_think("Selecting highest-scoring candidate rollout...");
     std::string chosen;
     uint32_t chosen_toks = 0;
     double chosen_lp = -10.0;
@@ -9634,14 +10096,11 @@ std::string LityxNeuralEngine::run_planned_generation(
         chosen_toks = best_it->token_count;
         chosen_lp = best_it->avg_logp;
     } else {
-        // Fallback single rollout on primary prompt
-        const auto& p_ids = clamped_prompts[0];
-        prefix_cache.cur_len = 0;
-        uint32_t ppos = 0;
-        for (uint32_t tid : p_ids) forward_step_kv(tid, ppos++, prefix_cache, prefix_logits);
+        // Fallback single rollout reusing cached primary prompt prefix
+        ensure_prefix_cached(0);
         bool dummy_eos = false;
         chosen = run_rollout_from_prefix(
-            prefix_cache, prefix_logits, ppos, rollout_scratch,
+            cached_prefixes[0], cached_logits[0], cached_ppos[0], rollout_scratch,
             max_new_tokens, rollout_temps.front(), top_k, top_p, repeat_penalty,
             base_seed, chosen_lp, dummy_eos, nullptr, &chosen_toks);
     }
@@ -9676,8 +10135,8 @@ std::string LityxNeuralEngine::generate_planned(
         return trim_str(s);
     };
 
-    // Preserve semantic intent: NEVER strip question words like "neden"/"nasıl"/"ne".
-    // Only test the exact prompt and (if distinct) its lowercased/ASCII-normalized form.
+    // Preserve authentic Turkish characters and question semantics:
+    // never ASCII-fold or strip question words at inference time.
     std::vector<PlannedCandidate> cands;
     auto add_persp = [&](const std::string& text) {
         if (cands.size() >= 2) return;
@@ -9689,7 +10148,8 @@ std::string LityxNeuralEngine::generate_planned(
         cands.push_back({std::move(ids), false});
     };
     add_persp(prompt);
-    add_persp(strip_p(fold_turkish_ascii(prompt)));
+    std::string trimmed_low = strip_p(to_lower_utf8(prompt));
+    if (!trimmed_low.empty() && trimmed_low != prompt) add_persp(trimmed_low);
     if (cands.empty()) {
         cands.push_back({tokenizer_.encode_chat_prompt(prompt, system_prompt_), false});
     }
@@ -9777,7 +10237,7 @@ std::string LityxNeuralEngine::describe() const {
 // ============================================================================
 // Interactive Terminal Chat REPL (`lx runai model.lai`) & Worker Mode
 // ============================================================================
-int run_interactive_chat(const std::string& lai_path) {
+int run_interactive_chat(const std::string& lai_path, const std::string& single_prompt) {
     CoutStateGuard cout_guard(std::cout);
 #if defined(_WIN32)
     SetConsoleOutputCP(CP_UTF8);
@@ -9796,15 +10256,33 @@ int run_interactive_chat(const std::string& lai_path) {
         return 1;
     }
 
-    uint64_t fsize = std::filesystem::file_size(lai_path, ec);
-    HardwareProfile hp = LityxNeuralEngine::probe_hardware(lai_path);
     float temp = engine.default_decode().temperature;
     uint32_t top_k = engine.default_decode().top_k;
+    float top_p = engine.default_decode().top_p;
+    float repeat_pen = engine.default_decode().repeat_penalty;
+    uint32_t max_tok = 128U;
+
+    // One-shot mode (`lx runai model.lai --ask "soru"`): load once, answer, exit cleanly
+    if (!trim_str(single_prompt).empty()) {
+        std::string reply = engine.generate_planned(
+            trim_str(single_prompt), max_tok, temp, top_k, top_p, repeat_pen,
+            nullptr, nullptr,
+            [](const std::string& piece) {
+                std::cout << piece << std::flush;
+            });
+        if (reply.empty()) std::cout << "(empty response)";
+        std::cout << "\n" << std::flush;
+        return 0;
+    }
+
+    uint64_t fsize = std::filesystem::file_size(lai_path, ec);
+    HardwareProfile hp = LityxNeuralEngine::probe_hardware(lai_path);
+    std::string mode = "auto"; // auto | single | multi (auto avoids OOD turn-bleeding on Q/A models)
     std::vector<std::pair<std::string, std::string>> history;
     std::vector<ChatTurn> chat_turns;
 
     std::cout << "=================================================================\n";
-    std::cout << " Lityx Local AI Chat (`lx runai`)\n";
+    std::cout << " Lityx Local AI Chat (`lx runai` / `lx chat`)\n";
     std::cout << "=================================================================\n";
     std::cout << " Model   : " << engine.name() << " (" << lai_path << ", " << format_bytes(fsize) << ")\n";
     std::cout << " Spec    : " << engine.config().n_layers << "L | d=" << engine.config().d_model
@@ -9814,17 +10292,17 @@ int run_interactive_chat(const std::string& lai_path) {
               << hp.cpu_threads << "T"
               << (hp.cpu_ghz > 0.1 ? ([&]() { std::ostringstream gs; gs << " @ " << std::fixed << std::setprecision(2) << hp.cpu_ghz << " GHz"; return gs.str(); }()) : "")
               << ") | " << hp.storage_type << (hp.gpu_detected ? (" | GPU: " + hp.gpu_name) : "") << "\n";
-    std::cout << " Info    : Multi-turn chat started. Type your message and press Enter; type exit to quit.\n";
-    std::cout << " Commands: /info, /history, /clear, /temp <val>, /topk <val>, /help, exit\n";
-    std::cout << "-----------------------------------------------------------------\n";
-    std::cout.flush();
+    std::cout << " Mode    : " << mode << " (single-turn safe default; switch with /mode multi)\n";
+    std::cout << " Commands: /info, /history, /clear, /mode <auto|single|multi>, /temp <v>,\n";
+    std::cout << "           /topk <v>, /repeat <v>, /maxtok <v>, /help, exit\n";
+    std::cout << "-----------------------------------------------------------------\n" << std::flush;
 
     std::string line;
     while (true) {
         std::cout << "\nYou> " << std::flush;
         if (!read_utf8_console_line(line)) {
             if (std::cin.eof()) {
-                std::cout << "\n";
+                std::cout << "\n" << std::flush;
                 break;
             }
             std::cin.clear();
@@ -9835,26 +10313,29 @@ int run_interactive_chat(const std::string& lai_path) {
 
         std::string lower = to_lower_ascii(prompt);
         if (lower == "exit" || lower == "quit" || lower == "/exit" || lower == "/quit") {
-            std::cout << "Lityx AI session ended.\n";
+            std::cout << "Lityx AI session ended.\n" << std::flush;
             break;
         }
         if (lower == "/help") {
-            std::cout << "  /info        Show loaded .lai architecture & training metrics\n";
-            std::cout << "  /history     Show conversation history from this session\n";
-            std::cout << "  /clear       Clear session history & model context\n";
-            std::cout << "  /temp <val>  Set sampling temperature (current: " << temp << ")\n";
-            std::cout << "  /topk <val>  Set top-k sampling limit (current: " << top_k << ")\n";
-            std::cout << "  exit         Exit local chat\n";
+            std::cout << "  /info                       Show loaded .lai architecture & training metrics\n"
+                      << "  /history                    Show conversation history from this session\n"
+                      << "  /clear                      Clear session history & model context\n"
+                      << "  /mode <auto|single|multi>   Turn context mode (current: " << mode << ")\n"
+                      << "  /temp <val>                 Set sampling temperature (current: " << temp << ")\n"
+                      << "  /topk <val>                 Set top-k sampling limit (current: " << top_k << ")\n"
+                      << "  /repeat <val>               Set repeat penalty (current: " << repeat_pen << ")\n"
+                      << "  /maxtok <val>               Set max output tokens (current: " << max_tok << ")\n"
+                      << "  exit                        Exit local chat\n" << std::flush;
             continue;
         }
         if (lower == "/info") {
-            std::cout << "  " << engine.describe() << "\n";
+            std::cout << "  " << engine.describe() << "\n" << std::flush;
             continue;
         }
         if (lower == "/clear") {
             history.clear();
             chat_turns.clear();
-            std::cout << "  Session history and model context cleared.\n";
+            std::cout << "  Session history and model context cleared.\n" << std::flush;
             continue;
         }
         if (lower == "/history") {
@@ -9866,34 +10347,76 @@ int run_interactive_chat(const std::string& lai_path) {
                     std::cout << "      AI : " << history[i].second << "\n";
                 }
             }
+            std::cout.flush();
+            continue;
+        }
+        if (lower.rfind("/mode ", 0) == 0) {
+            std::string mval = to_lower_ascii(trim_str(prompt.substr(6)));
+            if (mval == "auto" || mval == "single" || mval == "multi") {
+                mode = mval;
+                std::cout << "  mode = " << mode << "\n" << std::flush;
+            } else {
+                std::cout << "  usage: /mode auto|single|multi\n" << std::flush;
+            }
             continue;
         }
         if (lower.rfind("/temp ", 0) == 0) {
-            float parsed = std::strtof(prompt.substr(6).c_str(), nullptr);
-            if (!std::isfinite(parsed)) parsed = temp;
-            temp = std::max(0.0f, std::min(2.0f, parsed));
-            std::cout << "  temperature = " << temp << "\n";
+            const char* endp = nullptr;
+            float parsed = lx_locale::parse_float_c(prompt.substr(6).c_str(), &endp);
+            if (endp != prompt.substr(6).c_str() && std::isfinite(parsed)) {
+                temp = std::max(0.0f, std::min(2.0f, parsed));
+            }
+            std::cout << "  temperature = " << temp << "\n" << std::flush;
+            continue;
+        }
+        if (lower.rfind("/repeat ", 0) == 0) {
+            const char* endp = nullptr;
+            float parsed = lx_locale::parse_float_c(prompt.substr(8).c_str(), &endp);
+            if (endp != prompt.substr(8).c_str() && std::isfinite(parsed)) {
+                repeat_pen = std::max(1.0f, std::min(2.0f, parsed));
+            }
+            std::cout << "  repeat_penalty = " << repeat_pen << "\n" << std::flush;
+            continue;
+        }
+        if (lower.rfind("/maxtok ", 0) == 0) {
+            long mt = std::strtol(prompt.substr(8).c_str(), nullptr, 10);
+            if (mt > 0) {
+                max_tok = static_cast<uint32_t>(std::max<long>(8, std::min<long>(mt, engine.config().max_seq_len)));
+            }
+            std::cout << "  max_tokens = " << max_tok << "\n" << std::flush;
             continue;
         }
         if (lower.rfind("/topk ", 0) == 0) {
             long tk = std::strtol(prompt.substr(6).c_str(), nullptr, 10);
             top_k = static_cast<uint32_t>(std::max<long>(1, std::min<long>(tk, engine.config().vocab_size)));
-            std::cout << "  top_k = " << top_k << "\n";
+            std::cout << "  top_k = " << top_k << "\n" << std::flush;
             continue;
         }
 
-        chat_turns.push_back({"user", prompt});
+        const bool use_multi = (mode == "multi") && !chat_turns.empty();
         std::cout << "AI> " << std::flush;
-        std::string reply = engine.generate_chat_planned(
-            chat_turns, 128, temp, top_k,
-            engine.default_decode().top_p,
-            engine.default_decode().repeat_penalty,
-            nullptr, nullptr,
-            [](const std::string& piece) {
-                std::cout << piece << std::flush;
-            });
+        std::string reply;
+        if (use_multi) {
+            chat_turns.push_back({"user", prompt});
+            reply = engine.generate_chat_planned(
+                chat_turns, max_tok, temp, top_k, top_p, repeat_pen,
+                nullptr, nullptr,
+                [](const std::string& piece) {
+                    std::cout << piece << std::flush;
+                });
+            chat_turns.push_back({"assistant", reply});
+        } else {
+            reply = engine.generate_planned(
+                prompt, max_tok, temp, top_k, top_p, repeat_pen,
+                nullptr, nullptr,
+                [](const std::string& piece) {
+                    std::cout << piece << std::flush;
+                });
+            chat_turns.clear();
+            chat_turns.push_back({"user", prompt});
+            chat_turns.push_back({"assistant", reply});
+        }
         std::cout << "\n" << std::flush;
-        chat_turns.push_back({"assistant", reply});
         history.emplace_back(prompt, reply);
     }
 
@@ -9931,7 +10454,7 @@ static WorkerDecodeArgs parse_worker_args(const std::string& line, size_t prefix
     }
     if (!fields.empty()) args.payload_b64 = std::move(fields[0]);
     if (fields.size() >= 2 && !fields[1].empty()) {
-        float t = std::strtof(fields[1].c_str(), nullptr);
+        float t = lx_locale::parse_float_c(fields[1].c_str(), nullptr);
         if (std::isfinite(t)) args.temp = std::max(0.0f, std::min(2.0f, t));
     }
     if (fields.size() >= 3 && !fields[2].empty()) {
@@ -9943,11 +10466,11 @@ static WorkerDecodeArgs parse_worker_args(const std::string& line, size_t prefix
         args.max_tok = static_cast<uint32_t>(std::max<long>(1, std::min<long>(mt, max_seq_len)));
     }
     if (fields.size() >= 5 && !fields[4].empty()) {
-        float tp = std::strtof(fields[4].c_str(), nullptr);
+        float tp = lx_locale::parse_float_c(fields[4].c_str(), nullptr);
         if (std::isfinite(tp)) args.top_p = std::max(0.05f, std::min(1.0f, tp));
     }
     if (fields.size() >= 6 && !fields[5].empty()) {
-        float rp = std::strtof(fields[5].c_str(), nullptr);
+        float rp = lx_locale::parse_float_c(fields[5].c_str(), nullptr);
         if (std::isfinite(rp)) args.repeat_penalty = std::max(1.0f, std::min(2.0f, rp));
     }
     return args;
@@ -10218,7 +10741,8 @@ LityxStrSlice lityx_rt_ai_ask_opts(
             ? static_cast<float>(std::max(0.0, std::min(2.0, temperature)))
             : 0.25f;
         std::lock_guard<std::mutex> lk(m->mu);
-        return lityx::ai::make_c_slice(m->engine->generate(prompt, mt, temp, 16, 0.90f, 1.12f));
+        const auto& dc = m->engine->default_decode();
+        return lityx::ai::make_c_slice(m->engine->generate(prompt, mt, temp, dc.top_k, dc.top_p, dc.repeat_penalty));
     } catch (const std::exception& ex) {
         std::cerr << "[Lityx AI] Error: " << ex.what() << "\n";
         return lityx::ai::make_c_slice("");
@@ -10383,8 +10907,9 @@ LityxStrSlice lityx_rt_ai_trainer_ask(const uint8_t* prompt_ptr, size_t prompt_l
         std::string p = lityx::ai::c_bytes_to_str(prompt_ptr, prompt_len);
         auto m = lityx::ai::get_default_trainer_managed();
         std::lock_guard<std::mutex> lk(m->mu);
+        const auto& dc = m->engine->default_decode();
         return lityx::ai::make_c_slice(
-            m->engine->generate(p, 128, 0.25f, 16, 0.90f, 1.12f));
+            m->engine->generate(p, 128, dc.temperature, dc.top_k, dc.top_p, dc.repeat_penalty));
     } catch (...) {
         return lityx::ai::make_c_slice("");
     }

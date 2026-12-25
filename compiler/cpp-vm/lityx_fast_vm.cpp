@@ -62,6 +62,7 @@
 #include "../cpp-runtime/src/lityx_lai.cpp"
 #else
 #include "../cpp-runtime/include/lityx_lai.hpp"
+#include "../cpp-runtime/include/lityx_utf8.hpp"
 #endif
 
 #ifdef _WIN32
@@ -2383,6 +2384,7 @@ class VM {
   bool gc_paused = false;
   uint64_t gc_last_pause_us = 0;
   std::string current_file;
+  std::string entry_file;
   std::map<std::string, Value> stdlib_registry;
 
   static std::mt19937_64& rng() {
@@ -2653,7 +2655,7 @@ class VM {
           while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) pos++;
         }
         std::string ns = src.substr(start, pos - start);
-        if (is_f) return std::strtod(ns.c_str(), nullptr);
+        if (is_f) return lx_locale::parse_double_c(ns.c_str(), nullptr);
         return static_cast<int64_t>(std::strtoll(ns.c_str(), nullptr, 10));
       }
       ok_out = false;
@@ -2695,7 +2697,7 @@ class VM {
     });
     root->vars["to_float"] = fn_val([](const std::vector<Value>& a) -> Value {
       if (a.empty()) return 0.0;
-      if (a[0].is_str()) return std::strtod(std::get<std::string>(a[0].v).c_str(), nullptr);
+      if (a[0].is_str()) return lx_locale::parse_double_c(std::get<std::string>(a[0].v).c_str(), nullptr);
       return a[0].as_double();
     });
     root->vars["assert"] = fn_val([](const std::vector<Value>& a) -> Value {
@@ -2705,6 +2707,124 @@ class VM {
       }
       return Value();
     });
+
+    auto int_gcd = [](int64_t a, int64_t b) -> int64_t {
+      uint64_t x = a < 0 ? (0ULL - static_cast<uint64_t>(a)) : static_cast<uint64_t>(a);
+      uint64_t y = b < 0 ? (0ULL - static_cast<uint64_t>(b)) : static_cast<uint64_t>(b);
+      while (y != 0) {
+        uint64_t t = x % y;
+        x = y;
+        y = t;
+      }
+      return static_cast<int64_t>(x);
+    };
+    auto int_lcm = [int_gcd](int64_t a, int64_t b) -> int64_t {
+      if (a == 0 || b == 0) return 0;
+      int64_t g = int_gcd(a, b);
+      int64_t ax = a < 0 ? -a : a;
+      int64_t by = b < 0 ? -b : b;
+      return (ax / g) * by;
+    };
+    auto make_frac_obj = [int_gcd](int64_t n, int64_t d) -> Value {
+      if (d == 0) throw ThrowSig{"Division by zero"};
+      if (d < 0) { n = -n; d = -d; }
+      auto mp = std::make_shared<LxMap>();
+      if (n == 0) {
+        mp->entries["num"] = int64_t(0);
+        mp->entries["den"] = int64_t(1);
+        mp->entries["str"] = std::string("0");
+        mp->entries["value"] = 0.0;
+        return mp;
+      }
+      int64_t g = int_gcd(n, d);
+      n /= g;
+      d /= g;
+      mp->entries["num"] = n;
+      mp->entries["den"] = d;
+      mp->entries["str"] = (d == 1) ? std::to_string(n) : (std::to_string(n) + "/" + std::to_string(d));
+      mp->entries["value"] = static_cast<double>(n) / static_cast<double>(d);
+      return mp;
+    };
+    auto parse_int_strict = [](const std::string& raw, int64_t& out) -> bool {
+      size_t s = 0, e = raw.size();
+      while (s < e && std::isspace(static_cast<unsigned char>(raw[s]))) s++;
+      while (e > s && std::isspace(static_cast<unsigned char>(raw[e - 1]))) e--;
+      if (s >= e) return false;
+      std::string sub = raw.substr(s, e - s);
+      size_t i = (sub[0] == '+' || sub[0] == '-') ? 1 : 0;
+      if (i >= sub.size()) return false;
+      for (; i < sub.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(sub[i]))) return false;
+      }
+      char* endp = nullptr;
+      errno = 0;
+      long long v = std::strtoll(sub.c_str(), &endp, 10);
+      if (errno != 0 || endp == nullptr || *endp != '\0') return false;
+      out = static_cast<int64_t>(v);
+      return true;
+    };
+    auto parse_frac_pair = [parse_int_strict](const std::vector<Value>& a, size_t idx, int64_t& out_n, int64_t& out_d, bool allow_two_args) -> void {
+      if (idx >= a.size()) throw ThrowSig{"ValueError: missing fraction argument"};
+      if (allow_two_args && a.size() >= idx + 2) {
+        out_n = a[idx].as_int();
+        out_d = a[idx + 1].as_int();
+        if (out_d == 0) throw ThrowSig{"Division by zero"};
+        return;
+      }
+      const Value& v = a[idx];
+      if (std::holds_alternative<std::shared_ptr<LxMap>>(v.v)) {
+        const auto& m = std::get<std::shared_ptr<LxMap>>(v.v)->entries;
+        auto itn = m.find("num");
+        auto itd = m.find("den");
+        if (itn != m.end() && itd != m.end()) {
+          out_n = itn->second.as_int();
+          out_d = itd->second.as_int();
+          if (out_d == 0) throw ThrowSig{"Division by zero"};
+          return;
+        }
+      }
+      if (v.is_str()) {
+        std::string txt = std::get<std::string>(v.v);
+        size_t sl = txt.find('/');
+        if (sl == std::string::npos) {
+          if (!parse_int_strict(txt, out_n)) throw ThrowSig{"ValueError: invalid fraction '" + txt + "'"};
+          out_d = 1;
+          return;
+        }
+        if (txt.find('/', sl + 1) != std::string::npos) throw ThrowSig{"ValueError: invalid fraction '" + txt + "'"};
+        if (!parse_int_strict(txt.substr(0, sl), out_n) || !parse_int_strict(txt.substr(sl + 1), out_d)) {
+          throw ThrowSig{"ValueError: invalid fraction '" + txt + "'"};
+        }
+        if (out_d == 0) throw ThrowSig{"Division by zero"};
+        return;
+      }
+      if (v.is_int()) {
+        out_n = v.as_int();
+        out_d = 1;
+        return;
+      }
+      if (v.is_float()) {
+        double dv = v.as_double();
+        if (!std::isfinite(dv)) throw ThrowSig{"ValueError: invalid fraction operand"};
+        if (std::floor(dv) == dv) {
+          out_n = static_cast<int64_t>(dv);
+          out_d = 1;
+          return;
+        }
+        throw ThrowSig{"ValueError: use math.frac_from_float() for floating-point numbers"};
+      }
+      throw ThrowSig{"ValueError: invalid fraction input"};
+    };
+    auto read_num_list = [](const std::vector<Value>& a, const char* fn_name) -> std::vector<double> {
+      if (a.empty() || !std::holds_alternative<std::shared_ptr<LxArray>>(a[0].v)) {
+        throw ThrowSig{std::string("TypeError: math.") + fn_name + "() expects a list"};
+      }
+      const auto& items = std::get<std::shared_ptr<LxArray>>(a[0].v)->items;
+      std::vector<double> vals;
+      vals.reserve(items.size());
+      for (const auto& it : items) vals.push_back(it.as_double());
+      return vals;
+    };
 
     auto math_mod = make_module();
     math_mod->entries["PI"] = 3.14159265358979323846;
@@ -2716,22 +2836,196 @@ class VM {
       if (a[1].as_double() == 0.0) throw ThrowSig{"Division by zero"};
       return (a[0].is_float() || a[1].is_float()) ? Value(a[0].as_double() / a[1].as_double()) : Value(a[0].as_int() / a[1].as_int());
     });
-    math_mod->entries["mod"] = fn_val([](const auto& a) -> Value { return a[0].as_int() % a[1].as_int(); });
+    math_mod->entries["mod"] = fn_val([](const auto& a) -> Value {
+      if (a[1].as_int() == 0) throw ThrowSig{"Modulo by zero"};
+      return a[0].as_int() % a[1].as_int();
+    });
+    math_mod->entries["fadd"] = fn_val([](const auto& a) -> Value { return a[0].as_double() + a[1].as_double(); });
+    math_mod->entries["fsub"] = fn_val([](const auto& a) -> Value { return a[0].as_double() - a[1].as_double(); });
+    math_mod->entries["fmul"] = fn_val([](const auto& a) -> Value { return a[0].as_double() * a[1].as_double(); });
+    math_mod->entries["fdiv"] = fn_val([](const auto& a) -> Value { return a[0].as_double() / a[1].as_double(); });
     math_mod->entries["pow"] = fn_val([](const auto& a) -> Value { return std::pow(a[0].as_double(), a[1].as_double()); });
     math_mod->entries["sqrt"] = fn_val([](const auto& a) -> Value { return std::sqrt(a[0].as_double()); });
+    math_mod->entries["cbrt"] = fn_val([](const auto& a) -> Value { return std::cbrt(a[0].as_double()); });
     math_mod->entries["abs"] = fn_val([](const auto& a) -> Value { return a[0].is_float() ? Value(std::fabs(a[0].as_double())) : Value(static_cast<int64_t>(std::llabs(a[0].as_int()))); });
-    math_mod->entries["min"] = fn_val([](const auto& a) -> Value { return std::min(a[0].as_int(), a[1].as_int()); });
-    math_mod->entries["max"] = fn_val([](const auto& a) -> Value { return std::max(a[0].as_int(), a[1].as_int()); });
-    math_mod->entries["clamp"] = fn_val([](const auto& a) -> Value { return std::clamp(a[0].as_int(), a[1].as_int(), a[2].as_int()); });
+    math_mod->entries["fabs"] = fn_val([](const auto& a) -> Value { return std::fabs(a[0].as_double()); });
+    math_mod->entries["sign"] = fn_val([](const auto& a) -> Value {
+      double x = a[0].as_double();
+      return int64_t(x > 0.0 ? 1 : (x < 0.0 ? -1 : 0));
+    });
+    math_mod->entries["min"] = fn_val([](const auto& a) -> Value {
+      return (a[0].is_float() || a[1].is_float()) ? Value(std::min(a[0].as_double(), a[1].as_double())) : Value(std::min(a[0].as_int(), a[1].as_int()));
+    });
+    math_mod->entries["max"] = fn_val([](const auto& a) -> Value {
+      return (a[0].is_float() || a[1].is_float()) ? Value(std::max(a[0].as_double(), a[1].as_double())) : Value(std::max(a[0].as_int(), a[1].as_int()));
+    });
+    math_mod->entries["clamp"] = fn_val([](const auto& a) -> Value {
+      return (a[0].is_float() || a[1].is_float() || a[2].is_float())
+          ? Value(std::clamp(a[0].as_double(), a[1].as_double(), a[2].as_double()))
+          : Value(std::clamp(a[0].as_int(), a[1].as_int(), a[2].as_int()));
+    });
     math_mod->entries["sin"] = fn_val([](const auto& a) -> Value { return std::sin(a[0].as_double()); });
     math_mod->entries["cos"] = fn_val([](const auto& a) -> Value { return std::cos(a[0].as_double()); });
     math_mod->entries["tan"] = fn_val([](const auto& a) -> Value { return std::tan(a[0].as_double()); });
     math_mod->entries["log"] = fn_val([](const auto& a) -> Value { return std::log(a[0].as_double()); });
+    math_mod->entries["log10"] = fn_val([](const auto& a) -> Value { return std::log10(a[0].as_double()); });
+    math_mod->entries["log2"] = fn_val([](const auto& a) -> Value { return std::log2(a[0].as_double()); });
     math_mod->entries["exp"] = fn_val([](const auto& a) -> Value { return std::exp(a[0].as_double()); });
+    math_mod->entries["deg"] = fn_val([](const auto& a) -> Value { return a[0].as_double() * (180.0 / 3.14159265358979323846); });
+    math_mod->entries["rad"] = fn_val([](const auto& a) -> Value { return a[0].as_double() * (3.14159265358979323846 / 180.0); });
     math_mod->entries["floor"] = fn_val([](const auto& a) -> Value { return std::floor(a[0].as_double()); });
     math_mod->entries["ceil"] = fn_val([](const auto& a) -> Value { return std::ceil(a[0].as_double()); });
     math_mod->entries["round"] = fn_val([](const auto& a) -> Value { return std::round(a[0].as_double()); });
     math_mod->entries["hypot"] = fn_val([](const auto& a) -> Value { return std::hypot(a[0].as_double(), a[1].as_double()); });
+    math_mod->entries["gcd"] = fn_val([int_gcd](const auto& a) -> Value { return int_gcd(a[0].as_int(), a[1].as_int()); });
+    math_mod->entries["lcm"] = fn_val([int_lcm](const auto& a) -> Value { return int_lcm(a[0].as_int(), a[1].as_int()); });
+    math_mod->entries["factorial"] = fn_val([](const auto& a) -> Value {
+      int64_t n = a[0].as_int();
+      if (n < 0 || n > 20) throw ThrowSig{"ValueError: factorial argument must be between 0 and 20"};
+      int64_t r = 1;
+      for (int64_t i = 2; i <= n; ++i) r *= i;
+      return r;
+    });
+    math_mod->entries["perm"] = fn_val([](const auto& a) -> Value {
+      int64_t n = a[0].as_int(), k = a[1].as_int();
+      if (n < 0) throw ThrowSig{"ValueError: perm argument n must be >= 0"};
+      if (k < 0 || k > n) return int64_t(0);
+      int64_t r = 1;
+      for (int64_t i = 0; i < k; ++i) r *= (n - i);
+      return r;
+    });
+    math_mod->entries["comb"] = fn_val([int_gcd](const auto& a) -> Value {
+      int64_t n = a[0].as_int(), k = a[1].as_int();
+      if (n < 0) throw ThrowSig{"ValueError: comb argument n must be >= 0"};
+      if (k < 0 || k > n) return int64_t(0);
+      if (k > n - k) k = n - k;
+      int64_t num = 1, den = 1;
+      for (int64_t i = 1; i <= k; ++i) {
+        num *= (n - k + i);
+        den *= i;
+        int64_t g = int_gcd(num, den);
+        num /= g;
+        den /= g;
+      }
+      return num / den;
+    });
+    math_mod->entries["is_prime"] = fn_val([](const auto& a) -> Value {
+      int64_t n = a[0].as_int();
+      if (n < 2) return false;
+      if (n == 2 || n == 3) return true;
+      if (n % 2 == 0 || n % 3 == 0) return false;
+      for (int64_t i = 5; i * i <= n; i += 6) {
+        if (n % i == 0 || n % (i + 2) == 0) return false;
+      }
+      return true;
+    });
+    math_mod->entries["sum"] = fn_val([read_num_list](const auto& a) -> Value {
+      auto vals = read_num_list(a, "sum");
+      double s = 0.0;
+      bool any_float = false;
+      const auto& items = std::get<std::shared_ptr<LxArray>>(a[0].v)->items;
+      for (const auto& it : items) if (it.is_float()) any_float = true;
+      for (double v : vals) s += v;
+      return any_float ? Value(s) : Value(static_cast<int64_t>(std::llround(s)));
+    });
+    math_mod->entries["mean"] = fn_val([read_num_list](const auto& a) -> Value {
+      auto vals = read_num_list(a, "mean");
+      if (vals.empty()) throw ThrowSig{"ValueError: mean() of empty list"};
+      double s = 0.0;
+      for (double v : vals) s += v;
+      return s / static_cast<double>(vals.size());
+    });
+    math_mod->entries["median"] = fn_val([read_num_list](const auto& a) -> Value {
+      auto vals = read_num_list(a, "median");
+      if (vals.empty()) throw ThrowSig{"ValueError: median() of empty list"};
+      std::sort(vals.begin(), vals.end());
+      size_t mid = vals.size() / 2;
+      return (vals.size() % 2 == 1) ? vals[mid] : (vals[mid - 1] + vals[mid]) * 0.5;
+    });
+    math_mod->entries["frac"] = fn_val([parse_frac_pair, make_frac_obj](const auto& a) -> Value {
+      int64_t n = 0, d = 1;
+      parse_frac_pair(a, 0, n, d, true);
+      return make_frac_obj(n, d);
+    });
+    math_mod->entries["frac_simplify"] = math_mod->entries["frac"];
+    math_mod->entries["frac_add"] = fn_val([parse_frac_pair, make_frac_obj](const auto& a) -> Value {
+      int64_t n1 = 0, d1 = 1, n2 = 0, d2 = 1;
+      parse_frac_pair(a, 0, n1, d1, false);
+      parse_frac_pair(a, 1, n2, d2, false);
+      return make_frac_obj(n1 * d2 + n2 * d1, d1 * d2);
+    });
+    math_mod->entries["frac_sub"] = fn_val([parse_frac_pair, make_frac_obj](const auto& a) -> Value {
+      int64_t n1 = 0, d1 = 1, n2 = 0, d2 = 1;
+      parse_frac_pair(a, 0, n1, d1, false);
+      parse_frac_pair(a, 1, n2, d2, false);
+      return make_frac_obj(n1 * d2 - n2 * d1, d1 * d2);
+    });
+    math_mod->entries["frac_mul"] = fn_val([parse_frac_pair, make_frac_obj](const auto& a) -> Value {
+      int64_t n1 = 0, d1 = 1, n2 = 0, d2 = 1;
+      parse_frac_pair(a, 0, n1, d1, false);
+      parse_frac_pair(a, 1, n2, d2, false);
+      return make_frac_obj(n1 * n2, d1 * d2);
+    });
+    math_mod->entries["frac_div"] = fn_val([parse_frac_pair, make_frac_obj](const auto& a) -> Value {
+      int64_t n1 = 0, d1 = 1, n2 = 0, d2 = 1;
+      parse_frac_pair(a, 0, n1, d1, false);
+      parse_frac_pair(a, 1, n2, d2, false);
+      if (n2 == 0) throw ThrowSig{"Division by zero"};
+      return make_frac_obj(n1 * d2, d1 * n2);
+    });
+    math_mod->entries["frac_eq"] = fn_val([parse_frac_pair, make_frac_obj](const auto& a) -> Value {
+      int64_t n1 = 0, d1 = 1, n2 = 0, d2 = 1;
+      parse_frac_pair(a, 0, n1, d1, false);
+      parse_frac_pair(a, 1, n2, d2, false);
+      auto f1 = std::get<std::shared_ptr<LxMap>>(make_frac_obj(n1, d1).v);
+      auto f2 = std::get<std::shared_ptr<LxMap>>(make_frac_obj(n2, d2).v);
+      return f1->entries["num"].as_int() == f2->entries["num"].as_int() &&
+             f1->entries["den"].as_int() == f2->entries["den"].as_int();
+    });
+    math_mod->entries["frac_cmp"] = fn_val([parse_frac_pair, make_frac_obj](const auto& a) -> Value {
+      int64_t n1 = 0, d1 = 1, n2 = 0, d2 = 1;
+      parse_frac_pair(a, 0, n1, d1, false);
+      parse_frac_pair(a, 1, n2, d2, false);
+      auto f1 = std::get<std::shared_ptr<LxMap>>(make_frac_obj(n1, d1).v);
+      auto f2 = std::get<std::shared_ptr<LxMap>>(make_frac_obj(n2, d2).v);
+      __int128 lhs = static_cast<__int128>(f1->entries["num"].as_int()) * static_cast<__int128>(f2->entries["den"].as_int());
+      __int128 rhs = static_cast<__int128>(f2->entries["num"].as_int()) * static_cast<__int128>(f1->entries["den"].as_int());
+      return int64_t(lhs < rhs ? -1 : (lhs > rhs ? 1 : 0));
+    });
+    math_mod->entries["frac_to_float"] = fn_val([parse_frac_pair, make_frac_obj](const auto& a) -> Value {
+      int64_t n = 0, d = 1;
+      parse_frac_pair(a, 0, n, d, false);
+      auto f = std::get<std::shared_ptr<LxMap>>(make_frac_obj(n, d).v);
+      return f->entries["value"];
+    });
+    math_mod->entries["frac_to_str"] = fn_val([parse_frac_pair, make_frac_obj](const auto& a) -> Value {
+      int64_t n = 0, d = 1;
+      parse_frac_pair(a, 0, n, d, false);
+      auto f = std::get<std::shared_ptr<LxMap>>(make_frac_obj(n, d).v);
+      return f->entries["str"];
+    });
+    math_mod->entries["frac_from_float"] = fn_val([make_frac_obj](const auto& a) -> Value {
+      double val = a[0].as_double();
+      int64_t max_den = a.size() > 1 ? std::max<int64_t>(1, a[1].as_int()) : 10000;
+      if (!std::isfinite(val)) throw ThrowSig{"ValueError: cannot convert non-finite float to fraction"};
+      bool neg = val < 0.0;
+      val = std::fabs(val);
+      int64_t h1 = 1, h2 = 0, k1 = 0, k2 = 1;
+      double b = val;
+      for (int i = 0; i < 64; ++i) {
+        double a_fl = std::floor(b);
+        int64_t ai = static_cast<int64_t>(a_fl);
+        int64_t h = ai * h1 + h2;
+        int64_t k = ai * k1 + k2;
+        if (k > max_den) break;
+        h2 = h1; h1 = h;
+        k2 = k1; k1 = k;
+        double rem = b - a_fl;
+        if (rem < 1e-12) break;
+        b = 1.0 / rem;
+      }
+      return make_frac_obj(neg ? -h1 : h1, k1);
+    });
     math_mod->entries["rand"] = fn_val([](const auto&) -> Value {
       std::uniform_real_distribution<double> d(0.0, 1.0); return d(rng());
     });
@@ -2740,11 +3034,147 @@ class VM {
     });
     root->vars["math"] = math_mod;
 
+    auto resolve_lx_path = [this](const std::string& raw) -> std::string {
+      if (raw.empty()) return raw;
+      std::error_code ec;
+      fs::path p(raw);
+      if (p.is_absolute()) return raw;
+      std::vector<fs::path> dirs;
+      if (!entry_file.empty()) {
+        fs::path ed = fs::absolute(fs::path(entry_file), ec).parent_path();
+        if (!ec && !ed.empty()) dirs.push_back(ed);
+      }
+      if (!current_file.empty()) {
+        ec.clear();
+        fs::path cd = fs::absolute(fs::path(current_file), ec).parent_path();
+        if (!ec && !cd.empty()) {
+          bool dup = false;
+          for (const auto& d : dirs) if (d == cd) dup = true;
+          if (!dup) dirs.push_back(cd);
+        }
+      }
+      for (const auto& d : dirs) {
+        fs::path cand = d / p;
+        ec.clear();
+        if (fs::exists(cand, ec) && !ec) return cand.string();
+      }
+      return raw;
+    };
+    auto split_file_lines = [](const std::string& text) -> std::vector<std::string> {
+      std::vector<std::string> out;
+      if (text.empty()) return out;
+      size_t start = 0;
+      while (start <= text.size()) {
+        size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) {
+          if (start < text.size()) {
+            std::string line = text.substr(start);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            out.push_back(std::move(line));
+          }
+          break;
+        }
+        std::string line = text.substr(start, nl - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        out.push_back(std::move(line));
+        start = nl + 1;
+      }
+      return out;
+    };
+    auto count_non_overlapping = [](const std::string& hay, const std::string& needle) -> int64_t {
+      if (needle.empty()) return 0;
+      int64_t count = 0;
+      size_t pos = 0;
+      while (true) {
+        size_t idx = hay.find(needle, pos);
+        if (idx == std::string::npos) break;
+        ++count;
+        pos = idx + needle.size();
+      }
+      return count;
+    };
+    auto run_file_search = [resolve_lx_path, split_file_lines, count_non_overlapping](const std::vector<Value>& a) -> std::shared_ptr<LxMap> {
+      std::string req = a.empty() ? "" : a[0].to_str();
+      std::string resolved = resolve_lx_path(req);
+      bool case_sensitive = (a.size() >= 3) ? a[2].truthy() : true;
+      std::vector<std::string> terms;
+      if (a.size() >= 2) {
+        if (std::holds_alternative<std::shared_ptr<LxArray>>(a[1].v)) {
+          for (const auto& it : std::get<std::shared_ptr<LxArray>>(a[1].v)->items) {
+            terms.push_back(it.to_str());
+          }
+        } else if (!std::holds_alternative<std::monostate>(a[1].v)) {
+          terms.push_back(a[1].to_str());
+        }
+      }
+      auto out = std::make_shared<LxMap>();
+      out->entries["path"] = req;
+      out->entries["resolved_path"] = resolved;
+      std::ifstream ifs(resolved, std::ios::binary);
+      if (!ifs) {
+        out->entries["found"] = false;
+        out->entries["total_lines"] = int64_t(0);
+        out->entries["total_matches"] = int64_t(0);
+        out->entries["results"] = std::make_shared<LxArray>();
+        return out;
+      }
+      std::ostringstream oss;
+      oss << ifs.rdbuf();
+      auto lines = split_file_lines(oss.str());
+      std::vector<std::string> norm_lines;
+      if (!case_sensitive) {
+        norm_lines.reserve(lines.size());
+        for (const auto& l : lines) norm_lines.push_back(utf8::lower_tr(l));
+      }
+      const auto& scan_lines = case_sensitive ? lines : norm_lines;
+      int64_t total_matches = 0;
+      auto results = std::make_shared<LxArray>();
+      for (const auto& term : terms) {
+        std::string needle = case_sensitive ? term : utf8::lower_tr(term);
+        int64_t term_count = 0;
+        auto matched_lines = std::make_shared<LxArray>();
+        auto line_counts = std::make_shared<LxMap>();
+        if (!needle.empty()) {
+          for (size_t i = 0; i < scan_lines.size(); ++i) {
+            int64_t c = count_non_overlapping(scan_lines[i], needle);
+            if (c > 0) {
+              int64_t ln = static_cast<int64_t>(i + 1);
+              term_count += c;
+              matched_lines->items.push_back(ln);
+              line_counts->entries[std::to_string(ln)] = c;
+            }
+          }
+        }
+        total_matches += term_count;
+        auto item = std::make_shared<LxMap>();
+        item->entries["term"] = term;
+        item->entries["count"] = term_count;
+        item->entries["lines"] = matched_lines;
+        item->entries["line_counts"] = line_counts;
+        results->items.push_back(item);
+      }
+      out->entries["found"] = true;
+      out->entries["total_lines"] = static_cast<int64_t>(lines.size());
+      out->entries["total_matches"] = total_matches;
+      out->entries["results"] = results;
+      return out;
+    };
+
     auto io_mod = make_module();
-    io_mod->entries["read_file"] = fn_val([](const auto& a) -> Value {
-      std::ifstream ifs(a[0].to_str(), std::ios::binary);
+    io_mod->entries["read_file"] = fn_val([resolve_lx_path](const auto& a) -> Value {
+      std::string rp = resolve_lx_path(a[0].to_str());
+      std::ifstream ifs(rp, std::ios::binary);
       if (!ifs) return std::string("");
       std::ostringstream oss; oss << ifs.rdbuf(); return oss.str();
+    });
+    io_mod->entries["read_lines"] = fn_val([resolve_lx_path, split_file_lines](const auto& a) -> Value {
+      auto arr = std::make_shared<LxArray>();
+      std::string rp = resolve_lx_path(a[0].to_str());
+      std::ifstream ifs(rp, std::ios::binary);
+      if (!ifs) return arr;
+      std::ostringstream oss; oss << ifs.rdbuf();
+      for (auto& ln : split_file_lines(oss.str())) arr->items.push_back(std::move(ln));
+      return arr;
     });
     io_mod->entries["write_file"] = fn_val([](const auto& a) -> Value {
       std::ofstream ofs(a[0].to_str(), std::ios::binary);
@@ -2752,8 +3182,40 @@ class VM {
       ofs << a[1].to_str();
       return ofs.good();
     });
-    io_mod->entries["exists"] = fn_val([](const auto& a) -> Value {
-      std::ifstream ifs(a[0].to_str()); return ifs.good();
+    io_mod->entries["exists"] = fn_val([resolve_lx_path](const auto& a) -> Value {
+      std::string rp = resolve_lx_path(a[0].to_str());
+      std::ifstream ifs(rp); return ifs.good();
+    });
+    io_mod->entries["search"] = fn_val([run_file_search](const auto& a) -> Value {
+      return run_file_search(a);
+    });
+    io_mod->entries["search_report"] = fn_val([run_file_search](const auto& a) -> Value {
+      auto res = run_file_search(a);
+      if (!res->entries["found"].truthy()) {
+        std::cout << "Dosya bulunamadı: " << res->entries["path"].to_str() << "\n";
+        return res;
+      }
+      std::cout << "=== Dosya Tarama Raporu: " << res->entries["path"].to_str()
+                << " (" << res->entries["total_lines"].as_int() << " satır) ===\n";
+      const auto& items = std::get<std::shared_ptr<LxArray>>(res->entries["results"].v)->items;
+      for (const auto& it : items) {
+        const auto& m = std::get<std::shared_ptr<LxMap>>(it.v)->entries;
+        std::string term = m.at("term").to_str();
+        int64_t count = m.at("count").as_int();
+        if (count > 0) {
+          std::cout << "'" << term << "': " << count << " adet | Satırlar: ";
+          const auto& lines = std::get<std::shared_ptr<LxArray>>(m.at("lines").v)->items;
+          for (size_t i = 0; i < lines.size(); ++i) {
+            if (i) std::cout << ", ";
+            std::cout << lines[i].as_int();
+          }
+          std::cout << "\n";
+        } else {
+          std::cout << "'" << term << "': 0 adet | Bulunamadı\n";
+        }
+      }
+      std::cout << "Toplam eşleşme: " << res->entries["total_matches"].as_int() << "\n";
+      return res;
     });
     io_mod->entries["input"] = fn_val([](const auto& a) -> Value {
       if (!a.empty()) std::cout << a[0].to_str() << std::flush;
@@ -3018,8 +3480,11 @@ class VM {
 #endif
     });
     os_mod->entries["read_file"] = io_mod->entries["read_file"];
+    os_mod->entries["read_lines"] = io_mod->entries["read_lines"];
     os_mod->entries["write_file"] = io_mod->entries["write_file"];
     os_mod->entries["exists"] = io_mod->entries["exists"];
+    os_mod->entries["search"] = io_mod->entries["search"];
+    os_mod->entries["search_report"] = io_mod->entries["search_report"];
     os_mod->entries["append_file"] = fn_val([](const auto& a) -> Value {
       if (a.size() < 2) return false;
       std::ofstream ofs(a[0].to_str(), std::ios::binary | std::ios::app);
@@ -5704,6 +6169,7 @@ public:
     try {
       auto root = std::make_shared<Env>();
       install_stdlib(root);
+      entry_file = fpath;
       visited.insert(fpath);
       Program prog = load_file(fpath, root, src);
       exec_block(prog.top_stmts, root);
@@ -5810,9 +6276,20 @@ int main(int argc, char** argv) {
     std::string model_path = (argc >= 4) ? argv[3] : "model.lai";
     return lityx_lai::run_test_server(model_path, 18420, true);
   }
-  if (cmd == "runai") {
-    std::string model_path = (argc >= 3) ? argv[2] : "model.lai";
-    return lityx_lai::run_interactive_chat(model_path);
+  if (cmd == "runai" || cmd == "chat") {
+    std::string model_path = "model.lai";
+    std::string single_prompt;
+    for (int i = 2; i < argc; ++i) {
+      std::string arg = argv[i];
+      if ((arg == "--ask" || arg == "-p") && i + 1 < argc) {
+        single_prompt = argv[++i];
+      } else if (arg.rfind("--ask=", 0) == 0) {
+        single_prompt = arg.substr(6);
+      } else if (!arg.empty() && arg[0] != '-') {
+        model_path = arg;
+      }
+    }
+    return lityx_lai::run_interactive_chat(model_path, single_prompt);
   }
   if ((cmd == "run" || cmd == "check") && argc >= 3) {
     std::string fpath = argv[2];

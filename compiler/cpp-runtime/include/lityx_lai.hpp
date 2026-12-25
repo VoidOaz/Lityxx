@@ -144,8 +144,9 @@ ThinkResult ask_chat(const std::string& lai_path,
 int run_test_server(const std::string& lai_path, int preferred_port = 18420,
                     bool open_browser = true);
 
-// Start the interactive terminal chat REPL (`lx runai model.lai`).
-int run_interactive_chat(const std::string& lai_path);
+// Start the interactive terminal chat REPL (`lx runai model.lai` / `lx chat model.lai`).
+// If single_prompt is non-empty, loads model once, answers it, and exits (great for Kaggle checks).
+int run_interactive_chat(const std::string& lai_path, const std::string& single_prompt = "");
 
 } // namespace lityx_lai
 
@@ -153,14 +154,40 @@ int run_interactive_chat(const std::string& lai_path);
 extern "C" {
 #endif
 
-// C linkage wrappers for LLVM IR / runtime integration (backward compatible)
+#ifndef LITYX_STR_SLICE_DEFINED
+#define LITYX_STR_SLICE_DEFINED
+struct LityxStrSlice {
+  const uint8_t* ptr;
+  size_t len;
+};
+#endif
+
+// Preferred explicit-ownership C ABI (caller frees with lx_lai_free_slice; zero ring-buffer aliasing).
+LityxStrSlice lx_lai_devices_slice(void);
+LityxStrSlice lx_lai_hw_slice(void);
+LityxStrSlice lx_lai_packs_slice(void);
+LityxStrSlice lx_lai_train_slice(const char* data_path, const char* out_path);
+LityxStrSlice lx_lai_train_pro_slice(const char* data_path,
+                                     const char* out_path,
+                                     const char* preset,
+                                     const char* precision,
+                                     const char* std_packs_csv,
+                                     const char* deep_packs_csv,
+                                     int32_t epochs,
+                                     const char* system_prompt);
+LityxStrSlice lx_lai_inspect_slice(const char* lai_path);
+LityxStrSlice lx_lai_ask_slice(const char* lai_path, const char* prompt, int32_t think_steps);
+void lx_lai_free_slice(LityxStrSlice slice);
+void lx_lai_free_cstr(char* ptr);
+
+// Legacy C linkage wrappers (kept for ABI compatibility; prefer *_slice + lx_lai_free_slice).
 const char* lx_lai_devices_cstr(void);
 const char* lx_lai_train_cstr(const char* data_path, const char* out_path);
 const char* lx_lai_inspect_cstr(const char* lai_path);
 const char* lx_lai_ask_cstr(const char* lai_path, const char* prompt, int32_t think_steps);
 int32_t lx_lai_test_ui(const char* lai_path);
 
-// Extended C ABI helpers (LAI1)
+// Extended legacy C ABI helpers (LAI1)
 const char* lx_lai_hw_cstr(void);
 const char* lx_lai_packs_cstr(void);
 const char* lx_lai_train_pro_cstr(const char* data_path,
@@ -172,6 +199,7 @@ const char* lx_lai_train_pro_cstr(const char* data_path,
                                   int32_t epochs,
                                   const char* system_prompt);
 int32_t lx_lai_runai(const char* lai_path);
+int32_t lx_lai_runai_once(const char* lai_path, const char* prompt);
 
 #ifdef __cplusplus
 }
