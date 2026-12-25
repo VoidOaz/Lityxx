@@ -95,7 +95,7 @@ enum class ModelPrecision : uint8_t {
 struct GpuDeviceSummary {
     int global_index = 0;
     int backend_index = 0;
-    std::string backend; // "CUDA/cuBLAS", "ROCm/HIP", "OpenCL"
+    std::string backend; // "CUDA/cuBLAS", "ROCm/HIP", "Metal/MPS", "SYCL/oneMKL", "OpenCL"
     std::string name;
     std::string vendor;
     uint32_t compute_units = 0;
@@ -117,6 +117,8 @@ struct HardwareProfile {
     bool gpu_detected = false;
     bool cuda_lib_detected = false;
     bool hip_lib_detected = false;
+    bool metal_lib_detected = false;
+    bool sycl_lib_detected = false;
     bool opencl_lib_detected = false;
     uint32_t gpu_count = 0;
     uint64_t total_gpu_vram_mb = 0;
@@ -147,11 +149,11 @@ struct KnowledgePackSpec {
 };
 
 struct DecodeConfig {
-    float temperature = 0.05f;
-    uint32_t top_k = 8;
-    float top_p = 0.80f;
-    float repeat_penalty = 1.04f;
-    float min_p = 0.15f;
+    float temperature = 0.20f;
+    uint32_t top_k = 12;
+    float top_p = 0.85f;
+    float repeat_penalty = 1.14f;
+    float min_p = 0.10f;
 };
 
 struct TransformerConfig {

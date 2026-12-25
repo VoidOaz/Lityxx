@@ -28,3 +28,4 @@ cp "$CPP_DIR/build/liblityx_rt.a" "$ROOT_DIR/vscode-lityx/lib/liblityx_rt.a"
 cp "$CPP_DIR/build/liblityx_rt.so" "$ROOT_DIR/vscode-lityx/lib/liblityx_rt.so"
 
 echo "[Lityx] Toolchain build complete: $OUT_BIN_DIR/lx-native + $OUT_BIN_DIR/lx-fast"
+echo "[Lityx] Optional GPU trainers: configure compiler/cpp-runtime with -DLITYX_BUILD_CUDA=ON | -DLITYX_BUILD_ROCM=ON | -DLITYX_BUILD_METAL=ON | -DLITYX_BUILD_SYCL=ON"

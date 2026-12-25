@@ -36,6 +36,9 @@
         <div class="model-meta" id="modelMeta"></div>
       </div>
       <div class="controls">
+        <label style="display:inline-flex;align-items:center;gap:6px;margin-right:10px;cursor:pointer;" title="Send recent conversation turns to model">
+          <input type="checkbox" id="useHistory"> Context
+        </label>
         <label for="depth">Thinking:</label>
         <select id="depth">
           <option value="2">Fast</option>
@@ -72,6 +75,7 @@ const form = document.getElementById('form');
 const input = document.getElementById('input');
 const sendBtn = document.getElementById('sendBtn');
 const depthSel = document.getElementById('depth');
+const useHistoryEl = document.getElementById('useHistory');
 const clearBtn = document.getElementById('clearBtn');
 const stopBtn = document.getElementById('stopBtn');
 const liveMetrics = document.getElementById('liveMetrics');
@@ -185,6 +189,7 @@ async function sendPrompt(text) {
       body: JSON.stringify({
         message: text,
         history,
+        use_history: Boolean(useHistoryEl && useHistoryEl.checked),
         think_steps: Number(depthSel.value) || 4
       })
     });

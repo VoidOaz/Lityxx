@@ -11,7 +11,7 @@ if [[ ! -d "$COMPILER_DIR" && -d "$EXT_ROOT/../compiler" ]]; then
 fi
 
 LX_HOME="${HOME}/.lityx"
-LX_REV="20.2.22-lai1"
+LX_REV="20.2.23-lai1"
 
 build_fast_quiet() {
   local cxx=""
@@ -84,7 +84,7 @@ build_toolchain() {
     "$COMPILER_DIR/cpp-runtime/src/lityx_c_api.cpp" -o "$LX_HOME/lib/lityx_c_api.o" >>"$log_file" 2>&1
   "$cxx" -std=c++17 -O3 -funroll-loops -fPIC -DLITYX_BUILD_SHARED -DLITYX_SEPARATE_GL_BACKEND -c -I"$COMPILER_DIR/cpp-runtime/include" \
     "$COMPILER_DIR/cpp-runtime/src/lityx_lai.cpp" -o "$LX_HOME/lib/lityx_lai.o" >>"$log_file" 2>&1
-  echo "20.2.22-lai1" >"$LX_HOME/lib/.runtime_rev"
+  echo "20.2.23-lai1" >"$LX_HOME/lib/.runtime_rev"
 
   if ! cargo build --release --quiet \
     --manifest-path "$COMPILER_DIR/rust-frontend/Cargo.toml" \

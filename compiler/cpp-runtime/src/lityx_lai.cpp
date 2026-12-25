@@ -1007,6 +1007,9 @@ static const char* kLaiTestHtml = R"HTML(<!doctype html>
         <div class="model-meta" id="modelMeta"></div>
       </div>
       <div class="controls">
+        <label style="display:inline-flex;align-items:center;gap:6px;margin-right:10px;cursor:pointer;" title="Send recent conversation turns to model">
+          <input type="checkbox" id="useHistory"> Context
+        </label>
         <label for="depth">Thinking:</label>
         <select id="depth">
           <option value="2">Fast</option>
@@ -1043,6 +1046,7 @@ const form = document.getElementById('form');
 const input = document.getElementById('input');
 const sendBtn = document.getElementById('sendBtn');
 const depthSel = document.getElementById('depth');
+const useHistoryEl = document.getElementById('useHistory');
 const clearBtn = document.getElementById('clearBtn');
 const stopBtn = document.getElementById('stopBtn');
 const liveMetrics = document.getElementById('liveMetrics');
@@ -1156,6 +1160,7 @@ async function sendPrompt(text) {
       body: JSON.stringify({
         message: text,
         history,
+        use_history: Boolean(useHistoryEl && useHistoryEl.checked),
         think_steps: Number(depthSel.value) || 4
       })
     });
@@ -1964,8 +1969,8 @@ static ThinkResult run_ask_impl(const std::string& lai_path,
   // Respect explicit greedy temperature == 0.0f; negative values mean "use model default".
   float eff_temp = (temperature >= 0.0f && std::isfinite(temperature)) ? temperature : dc.temperature;
   uint32_t eff_max = static_cast<uint32_t>(std::max(16, std::min(512, max_tokens > 0 ? max_tokens : 128)));
-  if (think_steps >= 12) eff_max = std::max<uint32_t>(eff_max, 256);
-  else if (think_steps >= 8) eff_max = std::max<uint32_t>(eff_max, 192);
+  if (think_steps >= 12) eff_max = std::max<uint32_t>(eff_max, 224);
+  else if (think_steps >= 8) eff_max = std::max<uint32_t>(eff_max, 160);
   eff_max = std::min<uint32_t>(eff_max, 512);
   const uint32_t max_rollouts = rollouts_from_think_steps(think_steps);
 
@@ -2277,7 +2282,7 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
       std::string msg;
       std::vector<ChatMessage> history;
       int steps = 4;
-      float temp = 0.0f;
+      float temp = -1.0f; // negative => respect calibrated default_decode_.temperature saved in .lai
       bool use_history = false;
       if (JsonParser(req.body).parse(jreq) && jreq.kind == JsonVal::J_OBJ) {
         if (const auto* mv = jreq.get("message"); mv && mv->kind == JsonVal::J_STR) msg = mv->str;

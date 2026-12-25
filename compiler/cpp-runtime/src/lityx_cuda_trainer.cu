@@ -679,13 +679,16 @@ __global__ void cross_entropy_zloss_kernel(
     float log_z = logf(sum_e + 1.0e-12f);
 
     if (threadIdx.x == 0) {
+        float log_z_full = max_l + log_z;
+        float z_clamp = fmaxf(-15.0f, fminf(15.0f, log_z_full));
+        double z_loss = static_cast<double>(LX_Z_LOSS_COEFF) * static_cast<double>(z_clamp) * static_cast<double>(z_clamp);
         float tgt_sh = lr[target] - max_l;
         float mean_sh = sum_sh / static_cast<float>(V);
         double nll = static_cast<double>(log_z) -
                      (1.0 - static_cast<double>(label_smoothing)) * static_cast<double>(tgt_sh) -
                      static_cast<double>(label_smoothing) * static_cast<double>(mean_sh);
         if (nll < 0.0) nll = 0.0;
-        atomicAdd(out_loss, static_cast<double>(w) * nll);
+        atomicAdd(out_loss, static_cast<double>(w) * (nll + z_loss));
     }
 
     if (write_grad) {
@@ -933,8 +936,12 @@ inline bool sgemm_rm_amp(
         const float scale_a = (base_scale_a > 1.0f) ? std::max(1.0f, base_scale_a * ctx.amp_scale_mult) : 1.0f;
         const size_t nA = static_cast<size_t>(M) * static_cast<size_t>(K);
         const size_t nB = static_cast<size_t>(N) * static_cast<size_t>(K);
+        const uintptr_t b_addr = reinterpret_cast<uintptr_t>(B);
+        const uintptr_t w_addr = reinterpret_cast<uintptr_t>(gs.d_W);
+        const uintptr_t w_end = w_addr + ctx.total_params * sizeof(float);
         const bool b_in_w = (gs.d_W_half != nullptr && gs.w_half_valid != 0 &&
-                             B >= gs.d_W && (static_cast<size_t>(B - gs.d_W) + nB) <= ctx.total_params);
+                             b_addr >= w_addr && b_addr < w_end &&
+                             ((b_addr - w_addr) / sizeof(float) + nB) <= ctx.total_params);
         if (nA <= gs.half_cap_A && (b_in_w || nB <= gs.half_cap_B)) {
             if (nA > 0) {
                 f32_to_f16_kernel<<<static_cast<unsigned>((nA + 255) / 256), 256>>>(
@@ -943,7 +950,7 @@ inline bool sgemm_rm_amp(
             }
             const __half* B_half_ptr = nullptr;
             if (b_in_w) {
-                B_half_ptr = gs.d_W_half + (B - gs.d_W);
+                B_half_ptr = gs.d_W_half + ((b_addr - w_addr) / sizeof(float));
             } else {
                 if (nB > 0) {
                     f32_to_f16_kernel<<<static_cast<unsigned>((nB + 255) / 256), 256>>>(
@@ -1472,7 +1479,7 @@ void* lx_cuda_create(
             if (!alloc_dev(&ac.up, BT * F)) goto fail;
             if (!alloc_dev(&ac.silu_gate, BT * F)) goto fail;
             if (!alloc_dev(&ac.ffn_act, BT * F)) goto fail;
-            if (!alloc_dev(&ac.drop_ffn, BT * F)) goto fail;
+            if (!alloc_dev(&ac.drop_ffn, BT * D)) goto fail;
         }
     }
     {
@@ -1761,5 +1768,35 @@ int lx_cuda_eval_loss(
     if (out_loss) *out_loss = loss_sum;
     return 1;
 }
+
+// Unified cross-vendor ABI aliases (lx_gpu_*)
+void* lx_gpu_create(int n_gpus, int L, int D, int H, int F, int V, int max_T, int max_micro_bs,
+                    float norm_eps, int use_ema, const float* rope_cos, const float* rope_sin) {
+    return lx_cuda_create(n_gpus, L, D, H, F, V, max_T, max_micro_bs, norm_eps, use_ema, rope_cos, rope_sin);
+}
+void lx_gpu_destroy(void* handle) { lx_cuda_destroy(handle); }
+int lx_gpu_upload_tensor(void* handle, int idx, const float* src, size_t n) {
+    return lx_cuda_upload_tensor(handle, idx, src, n);
+}
+int lx_gpu_download_tensor(void* handle, int idx, float* dst, size_t n, int from_ema) {
+    return lx_cuda_download_tensor(handle, idx, dst, n, from_ema);
+}
+int lx_gpu_train_step(void* handle, int cur_bs, int T_stride,
+                      const int* tokens_flat, const int* lens, const int* plens, const uint8_t* loss_mask_flat,
+                      float label_smoothing, float dropout, uint64_t drop_seed,
+                      float clip_limit, float beta1, float beta2, float inv_bc1, float inv_bc2,
+                      float lr, float wd, float eps, int use_ema, float ema_decay,
+                      double* out_loss, float* out_grad_norm) {
+    return lx_cuda_train_step(handle, cur_bs, T_stride, tokens_flat, lens, plens, loss_mask_flat,
+                              label_smoothing, dropout, drop_seed, clip_limit, beta1, beta2,
+                              inv_bc1, inv_bc2, lr, wd, eps, use_ema, ema_decay, out_loss, out_grad_norm);
+}
+int lx_gpu_eval_loss(void* handle, int n_seqs, int T_stride,
+                     const int* tokens_flat, const int* lens, const int* plens, const uint8_t* loss_mask_flat,
+                     float label_smoothing, int use_ema_weights, double* out_loss) {
+    return lx_cuda_eval_loss(handle, n_seqs, T_stride, tokens_flat, lens, plens, loss_mask_flat,
+                             label_smoothing, use_ema_weights, out_loss);
+}
+int lx_gpu_is_amp(void* handle) { return lx_cuda_is_amp(handle); }
 
 } // extern "C"

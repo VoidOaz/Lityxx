@@ -7,7 +7,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(LITYX_EXTERNAL_AI_TU "Compile lityx_ai.cpp as a separate translation unit instead of unity include" ON)
 option(LITYX_BUILD_FAST_VM "Build lx-fast native Fast-VM executable" ON)
-option(LITYX_BUILD_CUDA "Build optional CUDA trainer shared library (lityx_cuda)" OFF)
+option(LITYX_BUILD_CUDA "Build optional NVIDIA CUDA trainer shared library (lityx_cuda)" OFF)
+option(LITYX_BUILD_ROCM "Build optional AMD ROCm/HIP trainer shared library (lityx_rocm)" OFF)
+option(LITYX_BUILD_METAL "Build optional Apple Silicon Metal/MPS trainer shared library (lityx_metal)" OFF)
+option(LITYX_BUILD_SYCL "Build optional Intel oneAPI SYCL/oneMKL trainer shared library (lityx_sycl)" OFF)
 option(LITYX_BUILD_TESTS "Build CTest unit tests" ON)
 
 find_package(Threads REQUIRED)
@@ -64,7 +67,55 @@ if(LITYX_BUILD_CUDA AND EXISTS "${LITYX_SRC_DIR}/lityx_cuda_trainer.cu")
   enable_language(CUDA)
   add_library(lityx_cuda SHARED "${LITYX_SRC_DIR}/lityx_cuda_trainer.cu")
   set_target_properties(lityx_cuda PROPERTIES CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(lityx_cuda PRIVATE "${LITYX_INC_DIR}")
   target_link_libraries(lityx_cuda PRIVATE cublas cudart)
+endif()
+
+if(LITYX_BUILD_ROCM AND EXISTS "${LITYX_SRC_DIR}/lityx_rocm_trainer.cpp")
+  find_program(LITYX_HIPCC hipcc REQUIRED)
+  set(LITYX_ROCM_SO "${CMAKE_CURRENT_BINARY_DIR}/liblityx_rocm.so")
+  add_custom_command(
+    OUTPUT "${LITYX_ROCM_SO}"
+    COMMAND "${LITYX_HIPCC}" -O3 -std=c++17 -fPIC -shared
+            -I"${LITYX_INC_DIR}"
+            "${LITYX_SRC_DIR}/lityx_rocm_trainer.cpp"
+            -o "${LITYX_ROCM_SO}" -lrocblas -lamdhip64
+    DEPENDS "${LITYX_SRC_DIR}/lityx_rocm_trainer.cpp" "${LITYX_INC_DIR}/lityx_gpu_trainer_abi.h"
+    COMMENT "Building AMD ROCm/HIP resident trainer (liblityx_rocm.so)"
+  )
+  add_custom_target(lityx_rocm ALL DEPENDS "${LITYX_ROCM_SO}")
+endif()
+
+if(LITYX_BUILD_METAL AND APPLE AND EXISTS "${LITYX_SRC_DIR}/lityx_metal_trainer.mm")
+  enable_language(OBJCXX)
+  add_library(lityx_metal SHARED "${LITYX_SRC_DIR}/lityx_metal_trainer.mm")
+  set_target_properties(lityx_metal PROPERTIES
+    OBJCXX_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+    SUFFIX ".dylib"
+  )
+  target_compile_options(lityx_metal PRIVATE -fobjc-arc)
+  target_include_directories(lityx_metal PRIVATE "${LITYX_INC_DIR}")
+  target_link_libraries(lityx_metal PRIVATE
+    "-framework Metal"
+    "-framework MetalPerformanceShaders"
+    "-framework Foundation"
+  )
+endif()
+
+if(LITYX_BUILD_SYCL AND EXISTS "${LITYX_SRC_DIR}/lityx_sycl_trainer.cpp")
+  find_program(LITYX_ICPX icpx REQUIRED)
+  set(LITYX_SYCL_SO "${CMAKE_CURRENT_BINARY_DIR}/liblityx_sycl.so")
+  add_custom_command(
+    OUTPUT "${LITYX_SYCL_SO}"
+    COMMAND "${LITYX_ICPX}" -O3 -std=c++17 -fsycl -fPIC -shared -qmkl=parallel
+            -I"${LITYX_INC_DIR}"
+            "${LITYX_SRC_DIR}/lityx_sycl_trainer.cpp"
+            -o "${LITYX_SYCL_SO}"
+    DEPENDS "${LITYX_SRC_DIR}/lityx_sycl_trainer.cpp" "${LITYX_INC_DIR}/lityx_gpu_trainer_abi.h"
+    COMMENT "Building Intel oneAPI SYCL/oneMKL resident trainer (liblityx_sycl.so)"
+  )
+  add_custom_target(lityx_sycl ALL DEPENDS "${LITYX_SYCL_SO}")
 endif()
 
 if(LITYX_BUILD_TESTS AND TARGET lx-fast)

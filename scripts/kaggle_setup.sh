@@ -137,6 +137,52 @@ if [[ -n "$NVCC_BIN" && -f "$COMPILER_DIR/cpp-runtime/src/lityx_cuda_trainer.cu"
   fi
 fi
 
+# 3c. Compile optional resident AMD ROCm/HIP + rocBLAS trainer (liblityx_rocm.so) when hipcc is available
+if command -v hipcc >/dev/null 2>&1 && [[ -f "$COMPILER_DIR/cpp-runtime/src/lityx_rocm_trainer.cpp" ]]; then
+  echo "[Lityx] Compiling resident AMD ROCm/HIP engine (liblityx_rocm.so)..."
+  if hipcc -O3 -std=c++17 -fPIC -shared \
+    -I"$COMPILER_DIR/cpp-runtime/include" \
+    "$COMPILER_DIR/cpp-runtime/src/lityx_rocm_trainer.cpp" \
+    -o "$LITYX_ROOT/liblityx_rocm.so" -lrocblas -lamdhip64; then
+    cp "$LITYX_ROOT/liblityx_rocm.so" "$LX_HOME/bin/liblityx_rocm.so"
+    echo "[Lityx] Resident ROCm engine ready: $LITYX_ROOT/liblityx_rocm.so"
+  else
+    rm -f "$LITYX_ROOT/liblityx_rocm.so"
+    echo "[Lityx] WARNING: hipcc build failed; continuing with built-in ROCm/OpenCL/CPU engine." >&2
+  fi
+fi
+
+# 3d. Compile optional resident Intel oneAPI SYCL + oneMKL trainer (liblityx_sycl.so) when icpx is available
+if command -v icpx >/dev/null 2>&1 && [[ -f "$COMPILER_DIR/cpp-runtime/src/lityx_sycl_trainer.cpp" ]]; then
+  echo "[Lityx] Compiling resident Intel SYCL/oneMKL engine (liblityx_sycl.so)..."
+  if icpx -O3 -std=c++17 -fsycl -fPIC -shared -qmkl=parallel \
+    -I"$COMPILER_DIR/cpp-runtime/include" \
+    "$COMPILER_DIR/cpp-runtime/src/lityx_sycl_trainer.cpp" \
+    -o "$LITYX_ROOT/liblityx_sycl.so"; then
+    cp "$LITYX_ROOT/liblityx_sycl.so" "$LX_HOME/bin/liblityx_sycl.so"
+    echo "[Lityx] Resident SYCL engine ready: $LITYX_ROOT/liblityx_sycl.so"
+  else
+    rm -f "$LITYX_ROOT/liblityx_sycl.so"
+    echo "[Lityx] WARNING: icpx build failed; continuing with built-in OpenCL/CPU engine." >&2
+  fi
+fi
+
+# 3e. Compile optional resident Apple Silicon Metal/MPS trainer (liblityx_metal.dylib) on macOS
+if [[ "$(uname -s)" == "Darwin" ]] && command -v clang++ >/dev/null 2>&1 && [[ -f "$COMPILER_DIR/cpp-runtime/src/lityx_metal_trainer.mm" ]]; then
+  echo "[Lityx] Compiling resident Apple Metal/MPS engine (liblityx_metal.dylib)..."
+  if clang++ -O3 -std=c++17 -fobjc-arc -fPIC -shared \
+    -I"$COMPILER_DIR/cpp-runtime/include" \
+    "$COMPILER_DIR/cpp-runtime/src/lityx_metal_trainer.mm" \
+    -o "$LITYX_ROOT/liblityx_metal.dylib" \
+    -framework Metal -framework MetalPerformanceShaders -framework Foundation; then
+    cp "$LITYX_ROOT/liblityx_metal.dylib" "$LX_HOME/bin/liblityx_metal.dylib"
+    echo "[Lityx] Resident Metal engine ready: $LITYX_ROOT/liblityx_metal.dylib"
+  else
+    rm -f "$LITYX_ROOT/liblityx_metal.dylib"
+    echo "[Lityx] WARNING: Metal build failed; falling back to CPU engine." >&2
+  fi
+fi
+
 # Sync revision stamp if bin/lx exists
 if [[ -f "$LITYX_ROOT/bin/lx" ]]; then
   chmod +x "$LITYX_ROOT/bin/lx"
@@ -145,14 +191,14 @@ if [[ -f "$LITYX_ROOT/bin/lx" ]]; then
   echo "$REV" >"$LX_HOME/.fast_rev"
 fi
 
-# 4. Collect all CUDA / NVIDIA driver library paths (Kaggle 2x T4, Colab, Ubuntu CUDA 11/12)
-CUDA_LD=""
+# 4. Collect GPU driver library paths (CUDA, ROCm, Intel oneAPI)
+GPU_LD=""
 add_ld() {
   local d="$1"
   if [[ -d "$d" ]]; then
-    case ":${CUDA_LD}:" in
+    case ":${GPU_LD}:" in
       *":${d}:"*) ;;
-      *) CUDA_LD="${CUDA_LD:+${CUDA_LD}:}${d}" ;;
+      *) GPU_LD="${GPU_LD:+${GPU_LD}:}${d}" ;;
     esac
   fi
 }
@@ -161,6 +207,9 @@ add_ld "/usr/local/nvidia/lib"
 add_ld "/usr/local/cuda/lib64"
 add_ld "/usr/local/cuda/lib"
 for d in /usr/local/cuda-*/lib64 /usr/local/cuda-*/lib; do add_ld "$d"; done
+add_ld "/opt/rocm/lib"
+add_ld "/opt/rocm/lib64"
+for d in /opt/intel/oneapi/mkl/latest/lib /opt/intel/oneapi/mkl/latest/lib/intel64 /opt/intel/oneapi/compiler/latest/lib /opt/intel/oneapi/compiler/latest/linux/compiler/lib/intel64; do add_ld "$d"; done
 add_ld "/usr/lib/x86_64-linux-gnu"
 add_ld "/usr/lib64"
 # Include pip-installed nvidia/*/lib (e.g. nvidia-cublas-cu12) if present
@@ -176,12 +225,12 @@ for r in roots:
 ' 2>/dev/null || true)
 fi
 
-# 5. Install global /usr/local/bin/lx wrapper with CUDA library discovery
+# 5. Install global /usr/local/bin/lx wrapper with GPU library discovery
 cat > /usr/local/bin/lx <<EOF
 #!/usr/bin/env bash
 export LITYX_EXT_ROOT="$LITYX_ROOT"
-if [[ -n "$CUDA_LD" ]]; then
-  export LD_LIBRARY_PATH="$CUDA_LD\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+if [[ -n "$GPU_LD" ]]; then
+  export LD_LIBRARY_PATH="$GPU_LD\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 fi
 if command -v stdbuf >/dev/null 2>&1; then
   exec stdbuf -oL -eL "$LITYX_ROOT/lx-fast" "\$@"
