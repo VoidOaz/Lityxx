@@ -674,7 +674,16 @@ __global__ void cross_entropy_zloss_kernel(
     }
     float sum_e = smem_sum[0];
     float sum_sh = smem_sh[0];
-    float w = pw / tw;
+    // Sqrt-damped length balancing on heterogeneous datasets (training only):
+    // Prevents 2-4 token filler replies from exerting 25x-50x stronger per-token gradients than
+    // informative 60-120 token answers, without letting single long essays drown short Q&A.
+    // Validation (write_grad == 0) remains exact unweighted per-sequence NLL/PPL.
+    float len_scale = 1.0f;
+    if (write_grad) {
+        len_scale = fminf(1.80f, fmaxf(0.45f, sqrtf(tw / 32.0f)));
+    }
+    float w_loss = pw / tw;
+    float w = w_loss * len_scale;
     float inv_s = 1.0f / (sum_e + 1.0e-12f);
     float log_z = logf(sum_e + 1.0e-12f);
 
@@ -688,7 +697,7 @@ __global__ void cross_entropy_zloss_kernel(
                      (1.0 - static_cast<double>(label_smoothing)) * static_cast<double>(tgt_sh) -
                      static_cast<double>(label_smoothing) * static_cast<double>(mean_sh);
         if (nll < 0.0) nll = 0.0;
-        atomicAdd(out_loss, static_cast<double>(w) * (nll + z_loss));
+        atomicAdd(out_loss, static_cast<double>(w_loss) * (nll + z_loss));
     }
 
     if (write_grad) {
