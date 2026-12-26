@@ -181,6 +181,24 @@ struct TrainMetrics {
     double gen_loss = 0.0;
     bool has_heldout_val = false;
     bool early_stopped = false;
+    bool is_fine_tune = false;
+    double base_val_loss = 0.0;
+    float wise_ft_alpha = 1.0f;
+    uint64_t replay_rows = 0;
+};
+
+struct FineTuneOptions {
+    int64_t epochs = 0;            // 0 = auto conservative schedule
+    float learning_rate = 0.0f;    // <= 0 = auto (~10-20x lower than scratch)
+    uint32_t freeze_layers = 0;    // freeze bottom N transformer layers (0 = none)
+    bool freeze_emb = false;       // freeze token embeddings & tied LM head
+    std::string replay_data_path;  // optional old dataset mixed into TRAIN split only
+    float replay_ratio = 0.25f;    // fraction of new train rows to draw from replay (0..1)
+    std::string system_prompt;     // optional override; empty keeps base model's system prompt
+    float anchor_wd = 0.02f;       // L2-SP anchor regularization toward base weights (CPU path)
+    float wise_ft_alpha = -1.0f;   // < 0 = auto WiSE-FT sweep on held-out val; [0..1] = explicit merge
+    bool has_precision_override = false;
+    ModelPrecision precision_override = ModelPrecision::F32;
 };
 
 struct AutoHyperParams {
@@ -467,6 +485,10 @@ public:
     static bool validate_hyperparams(const TransformerConfig& c, std::string* err_out = nullptr);
 
     bool train_on_dataset(const std::string& dataset_path, const std::string& out_lai_path);
+    bool fine_tune_on_dataset(const std::string& base_lai_path,
+                              const std::string& dataset_path,
+                              const std::string& out_lai_path,
+                              const FineTuneOptions& opts = FineTuneOptions{});
     bool save_lai(const std::string& out_lai_path) const;
     bool save_lai_with_precision(const std::string& out_lai_path, ModelPrecision save_prec) const;
     bool load_lai(const std::string& lai_path, std::string* err_out = nullptr);
@@ -522,6 +544,10 @@ public:
 
 private:
     LityxNeuralEngine(std::string name, std::string preset, bool init_pool);
+    bool train_impl(const std::string& dataset_path,
+                    const std::string& out_lai_path,
+                    const FineTuneOptions* ft_opts,
+                    const std::string& base_lai_path = "");
     std::string name_;
     std::string preset_;
     std::string system_prompt_;

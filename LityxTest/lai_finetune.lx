@@ -1,0 +1,27 @@
+package LityxTest.lai_finetune;
+
+import lai;
+
+print("=== Lityx LAI1 Fine-Tuning (Mevcut Modeli Geliştirme) ===");
+print("Donanım:");
+print(lai.devices());
+
+// Sıfırdan eğitim yerine mevcut model.lai ağırlıklarını ve BPE sözlüğünü koruyarak
+// yeni veri seti (veri_seti_2.json) üzerinde unutma korumalı Fine-Tuning yapar.
+// Otomatik olarak: düşük LR, erken durdurma, L2-SP anchor (CPU) ve WiSE-FT ağırlık
+// birleştirme (CPU & GPU) uygulanır.
+str rapor = lai.finetune("model.lai", "veri_seti_2.json", "model_ft.lai");
+
+// İleri seviye kontrol istersen üstteki satır yerine şunu kullanabilirsin:
+// lai.finetune_pro(base_lai, data_json, out_lai, epochs, lr, freeze_layers, freeze_emb, replay_json, system_prompt, precision, anchor_wd, wise_ft_alpha)
+// str rapor = lai.finetune_pro("model.lai", "veri_seti_2.json", "model_ft.lai", 4, 0.0, 0, false, "", "", "", 0.02, -1.0);
+
+print("Fine-Tuning Raporu:");
+print(rapor);
+
+print("Model Özeti:");
+print(lai.inspect("model_ft.lai"));
+
+print("Örnek Yanıt:");
+print(lai.ask("model_ft.lai", "Merhaba"));
+print("LAI FINE-TUNE OK");

@@ -5616,6 +5616,34 @@ class VM {
       if (!r.ok) throw ThrowSig{"LAI pack training failed: " + r.error};
       return lityx_lai::train_result_json(r);
     });
+    // lai.finetune(base_lai_path, data_path, out_lai_path)
+    lai_mod->entries["finetune"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 3) throw ThrowSig{"lai.finetune(base_lai_path, data_path, out_lai_path) requires 3 arguments"};
+      auto r = lityx_lai::fine_tune_and_save(a[0].to_str(), a[1].to_str(), a[2].to_str(), true);
+      if (!r.ok) throw ThrowSig{"LAI fine-tuning failed: " + r.error};
+      return lityx_lai::train_result_json(r);
+    });
+    // lai.finetune_pro(base_lai_path, data_path, out_lai_path, epochs=0, lr=0.0, freeze_layers=0, freeze_emb=false, replay_data_path="", system_prompt="", precision="", anchor_wd=0.02, wise_ft_alpha=-1.0)
+    lai_mod->entries["finetune_pro"] = fn_val([](const auto& a) -> Value {
+      if (a.size() < 3) throw ThrowSig{"lai.finetune_pro(base_lai_path, data_path, out_lai_path, [epochs, lr, freeze_layers, freeze_emb, replay_data_path, system_prompt, precision, anchor_wd, wise_ft_alpha]) requires at least 3 arguments"};
+      lityx_lai::FineTuneOptions opts;
+      std::string bp = a[0].to_str();
+      std::string dp = a[1].to_str();
+      std::string op = a[2].to_str();
+      if (a.size() >= 4) opts.epochs = static_cast<int64_t>(a[3].as_int());
+      if (a.size() >= 5) opts.learning_rate = static_cast<float>(a[4].as_double());
+      if (a.size() >= 6) opts.freeze_layers = static_cast<int>(a[5].as_int());
+      if (a.size() >= 7) opts.freeze_emb = a[6].truthy();
+      if (a.size() >= 8) opts.replay_data_path = a[7].to_str();
+      if (a.size() >= 9) opts.system_prompt = a[8].to_str();
+      if (a.size() >= 10) opts.precision = a[9].to_str();
+      if (a.size() >= 11) opts.anchor_wd = static_cast<float>(a[10].as_double());
+      if (a.size() >= 12) opts.wise_ft_alpha = static_cast<float>(a[11].as_double());
+      opts.verbose = true;
+      auto r = lityx_lai::fine_tune_with_options(bp, dp, op, opts);
+      if (!r.ok) throw ThrowSig{"LAI fine-tuning failed: " + r.error};
+      return lityx_lai::train_result_json(r);
+    });
     lai_mod->entries["inspect"] = fn_val([](const auto& a) -> Value {
       if (a.empty()) return std::string("{\"ok\":false,\"error\":\"missing path\"}");
       return lityx_lai::inspect_model_json(a[0].to_str());

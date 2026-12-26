@@ -1010,6 +1010,14 @@ static const char* kLaiTestHtml = R"HTML(<!doctype html>
         <label style="display:inline-flex;align-items:center;gap:6px;margin-right:10px;cursor:pointer;" title="Send recent conversation turns to model">
           <input type="checkbox" id="useHistory"> Context
         </label>
+        <label for="tempSel" style="margin-right:6px;">Temp:</label>
+        <select id="tempSel" style="margin-right:10px;" title="Sampling temperature (0.0 Greedy is deterministic)">
+          <option value="">Model</option>
+          <option value="0">0.0 Greedy</option>
+          <option value="0.08">0.08</option>
+          <option value="0.2">0.20</option>
+          <option value="0.5">0.50</option>
+        </select>
         <label for="depth">Thinking:</label>
         <select id="depth">
           <option value="2">Fast</option>
@@ -1046,6 +1054,7 @@ const form = document.getElementById('form');
 const input = document.getElementById('input');
 const sendBtn = document.getElementById('sendBtn');
 const depthSel = document.getElementById('depth');
+const tempSel = document.getElementById('tempSel');
 const useHistoryEl = document.getElementById('useHistory');
 const clearBtn = document.getElementById('clearBtn');
 const stopBtn = document.getElementById('stopBtn');
@@ -1157,12 +1166,16 @@ async function sendPrompt(text) {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
-      body: JSON.stringify({
-        message: text,
-        history,
-        use_history: Boolean(useHistoryEl && useHistoryEl.checked),
-        think_steps: Number(depthSel.value) || 4
-      })
+      body: JSON.stringify((() => {
+        const p = {
+          message: text,
+          history,
+          use_history: Boolean(useHistoryEl && useHistoryEl.checked),
+          think_steps: Number(depthSel.value) || 4
+        };
+        if (tempSel && tempSel.value !== '') p.temperature = Number(tempSel.value);
+        return p;
+      })())
     });
     const data = await res.json();
     if (!res.ok || data.ok === false) {
@@ -1842,6 +1855,130 @@ TrainResult train_and_save(const std::string& data_path,
   return train_with_options(data_path, out_lai_path.empty() ? "model.lai" : out_lai_path, opts);
 }
 
+TrainResult fine_tune_with_options(const std::string& base_lai_path,
+                                   const std::string& data_path,
+                                   const std::string& out_lai_path,
+                                   const FineTuneOptions& opts) {
+  TrainResult res;
+  res.is_fine_tune = true;
+  res.base_model_path = base_lai_path;
+  res.model_path = out_lai_path.empty() ? "model_ft.lai" : out_lai_path;
+  res.format = "LAI1";
+
+  if (base_lai_path.empty()) {
+    res.error = "Provide a base .lai model path for fine-tuning.";
+    return res;
+  }
+  if (data_path.empty()) {
+    res.error = "Provide a dataset file (.json/.jsonl) for fine-tuning.";
+    return res;
+  }
+  std::error_code ec;
+  if (!std::filesystem::exists(base_lai_path, ec) || ec) {
+    res.error = "Base model file not found: " + base_lai_path;
+    return res;
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+  try {
+    auto hw = lityx::ai::LityxNeuralEngine::probe_hardware(res.model_path);
+    res.backend_summary = backend_summary_from_hw(hw);
+
+    std::filesystem::path bp(base_lai_path);
+    std::string mname = bp.stem().string().empty() ? "lityx-model" : bp.stem().string();
+    lityx::ai::LityxNeuralEngine engine(mname, "auto");
+
+    lityx::ai::FineTuneOptions eopts;
+    eopts.epochs = opts.epochs;
+    eopts.learning_rate = opts.learning_rate;
+    eopts.freeze_layers = static_cast<uint32_t>(std::max(0, opts.freeze_layers));
+    eopts.freeze_emb = opts.freeze_emb;
+    eopts.replay_data_path = opts.replay_data_path;
+    eopts.replay_ratio = std::max(0.0f, std::min(1.0f, opts.replay_ratio));
+    eopts.system_prompt = opts.system_prompt;
+    eopts.anchor_wd = std::max(0.0f, opts.anchor_wd);
+    eopts.wise_ft_alpha = opts.wise_ft_alpha;
+    if (!opts.precision.empty()) {
+      eopts.has_precision_override = true;
+      eopts.precision_override = parse_precision(opts.precision);
+    }
+
+    bool ok = engine.fine_tune_on_dataset(base_lai_path, data_path, res.model_path, eopts);
+    auto t1 = std::chrono::steady_clock::now();
+    res.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+    if (!ok) {
+      res.error = "LAI1 fine-tuning failed. Check base model, dataset file, and available memory.";
+      return res;
+    }
+
+    const auto& cfg = engine.config();
+    const auto& met = engine.metrics();
+    res.ok = true;
+    res.format = "LAI1";
+    res.precision = precision_str(engine.precision());
+    res.preset = engine.preset();
+    res.file_size_bytes = file_size_bytes_safe(res.model_path);
+    res.param_count = met.total_params;
+    res.dataset_samples = static_cast<int>(met.dataset_rows);
+    res.train_samples = static_cast<int>(met.train_samples > 0 ? met.train_samples : met.dataset_rows);
+    res.val_samples = static_cast<int>(met.val_samples);
+    res.vocab_size = static_cast<int>(cfg.vocab_size);
+    res.epochs_run = static_cast<int>(met.epochs_trained);
+    res.best_epoch = static_cast<int>(met.best_epoch);
+    res.has_heldout_val = met.has_heldout_val;
+    res.early_stopped = met.early_stopped;
+    res.train_loss = static_cast<float>(met.fit_loss > 0.0 ? met.fit_loss : met.final_loss);
+    res.val_loss = static_cast<float>(met.gen_loss > 0.0 ? met.gen_loss : met.final_loss);
+    res.val_perplexity = static_cast<float>(std::exp(std::min(20.0, static_cast<double>(res.val_loss))));
+    res.is_fine_tune = true;
+    res.base_val_loss = static_cast<float>(met.base_val_loss);
+    res.wise_ft_alpha = met.wise_ft_alpha;
+    res.replay_rows = static_cast<int>(met.replay_rows);
+
+    res.config.vocab_size = static_cast<int>(cfg.vocab_size);
+    res.config.d_model = static_cast<int>(cfg.d_model);
+    res.config.hidden_dim = static_cast<int>(cfg.d_ff);
+    res.config.n_layers = static_cast<int>(cfg.n_layers);
+    res.config.n_heads = static_cast<int>(cfg.n_heads);
+    res.config.ctx_window = static_cast<int>(cfg.max_seq_len);
+    res.config.epochs = static_cast<int>(met.epochs_trained);
+    res.config.num_threads = static_cast<int>(hw.cpu_threads);
+
+    {
+      auto& cache = model_cache();
+      std::lock_guard<std::mutex> lk(cache.mu);
+      if (cache.path == res.model_path) cache.engine.reset();
+    }
+
+    if (opts.verbose) {
+      std::cout << "[LAI1-FT] Saved: " << res.model_path
+                << " (" << fmt_bytes(res.file_size_bytes)
+                << ", " << fmt_params(res.param_count) << " param"
+                << ", base_val=" << std::fixed << std::setprecision(4) << res.base_val_loss
+                << " -> val=" << res.val_loss
+                << ", alpha=" << std::setprecision(2) << res.wise_ft_alpha
+                << ", " << res.duration_ms << " ms)\n";
+    }
+  } catch (const std::exception& ex) {
+    res.error = ex.what();
+  }
+  return res;
+}
+
+TrainResult fine_tune_and_save(const std::string& base_lai_path,
+                               const std::string& data_path,
+                               const std::string& out_lai_path,
+                               bool verbose) {
+  FineTuneOptions opts;
+  opts.verbose = verbose;
+  return fine_tune_with_options(
+      base_lai_path,
+      data_path,
+      out_lai_path.empty() ? "model_ft.lai" : out_lai_path,
+      opts);
+}
+
 std::string train_result_json(const TrainResult& r) {
   auto fin = [](double v) -> double { return std::isfinite(v) ? v : 0.0; };
   std::ostringstream oss;
@@ -1873,6 +2010,13 @@ std::string train_result_json(const TrainResult& r) {
       << ",\"val_loss\":" << fin(r.val_loss)
       << ",\"val_perplexity\":" << fin(r.val_perplexity)
       << ",\"duration_ms\":" << r.duration_ms;
+  if (r.is_fine_tune) {
+    oss << ",\"is_fine_tune\":true"
+        << ",\"base_model_path\":\"" << json_escape(r.base_model_path) << "\""
+        << ",\"base_val_loss\":" << fin(r.base_val_loss)
+        << ",\"wise_ft_alpha\":" << fin(r.wise_ft_alpha)
+        << ",\"replay_rows\":" << r.replay_rows;
+  }
   if (!r.ok && !r.error.empty()) {
     oss << ",\"error\":\"" << json_escape(r.error) << "\"";
   }
@@ -2289,7 +2433,7 @@ int run_test_server(const std::string& lai_path, int preferred_port, bool open_b
         if (const auto* sv = jreq.get("think_steps"); sv && sv->kind == JsonVal::J_NUM && std::isfinite(sv->num)) {
           steps = std::clamp(static_cast<int>(sv->num), 1, 16);
         }
-        if (const auto* tv = jreq.get("temperature"); tv && tv->kind == JsonVal::J_NUM && std::isfinite(tv->num)) {
+        if (const auto* tv = jreq.get("temperature"); tv && tv->kind == JsonVal::J_NUM && std::isfinite(tv->num) && tv->num >= 0.0) {
           temp = std::clamp(static_cast<float>(tv->num), 0.0f, 2.0f);
         }
         if (const auto* uh = jreq.get("use_history"); uh && uh->kind == JsonVal::J_BOOL) {
@@ -2628,6 +2772,66 @@ LityxStrSlice lx_lai_train_pro_slice(const char* data_path,
   }
 }
 
+LityxStrSlice lx_lai_finetune_slice(const char* base_lai_path,
+                                    const char* data_path,
+                                    const char* out_path) {
+  try {
+    std::string bp = base_lai_path ? base_lai_path : "";
+    std::string dp = data_path ? data_path : "";
+    std::string op = (out_path && out_path[0]) ? out_path : "model_ft.lai";
+    auto r = lityx_lai::fine_tune_and_save(bp, dp, op, true);
+    return lai_alloc_slice(lityx_lai::train_result_json(r));
+  } catch (const std::exception& ex) {
+    lityx_lai::TrainResult r;
+    r.ok = false;
+    r.is_fine_tune = true;
+    r.error = ex.what();
+    return lai_alloc_slice(lityx_lai::train_result_json(r));
+  } catch (...) {
+    return lai_alloc_slice("{\"ok\":false,\"is_fine_tune\":true,\"error\":\"unexpected_error\"}");
+  }
+}
+
+LityxStrSlice lx_lai_finetune_pro_slice(const char* base_lai_path,
+                                        const char* data_path,
+                                        const char* out_path,
+                                        int32_t epochs,
+                                        double learning_rate,
+                                        int32_t freeze_layers,
+                                        int32_t freeze_emb,
+                                        const char* replay_data_path,
+                                        const char* system_prompt,
+                                        const char* precision,
+                                        double anchor_wd,
+                                        double wise_ft_alpha) {
+  try {
+    lityx_lai::FineTuneOptions opts;
+    opts.epochs = epochs > 0 ? epochs : 0;
+    opts.learning_rate = static_cast<float>(learning_rate);
+    opts.freeze_layers = freeze_layers > 0 ? freeze_layers : 0;
+    opts.freeze_emb = (freeze_emb != 0);
+    opts.replay_data_path = replay_data_path ? replay_data_path : "";
+    opts.system_prompt = system_prompt ? system_prompt : "";
+    opts.precision = precision ? precision : "";
+    opts.anchor_wd = static_cast<float>(anchor_wd >= 0.0 ? anchor_wd : 0.02);
+    opts.wise_ft_alpha = static_cast<float>(wise_ft_alpha);
+    opts.verbose = true;
+    std::string bp = base_lai_path ? base_lai_path : "";
+    std::string dp = data_path ? data_path : "";
+    std::string op = (out_path && out_path[0]) ? out_path : "model_ft.lai";
+    auto r = lityx_lai::fine_tune_with_options(bp, dp, op, opts);
+    return lai_alloc_slice(lityx_lai::train_result_json(r));
+  } catch (const std::exception& ex) {
+    lityx_lai::TrainResult r;
+    r.ok = false;
+    r.is_fine_tune = true;
+    r.error = ex.what();
+    return lai_alloc_slice(lityx_lai::train_result_json(r));
+  } catch (...) {
+    return lai_alloc_slice("{\"ok\":false,\"is_fine_tune\":true,\"error\":\"unexpected_error\"}");
+  }
+}
+
 LityxStrSlice lx_lai_inspect_slice(const char* lai_path) {
   try {
     return lai_alloc_slice(lityx_lai::inspect_model_json(lai_path ? lai_path : ""));
@@ -2687,6 +2891,27 @@ const char* lx_lai_train_pro_cstr(const char* data_path,
                                   const char* system_prompt) {
   return lai_slice_to_legacy_cstr(lx_lai_train_pro_slice(
       data_path, out_path, preset, precision, std_packs_csv, deep_packs_csv, epochs, system_prompt));
+}
+
+const char* lx_lai_finetune_cstr(const char* base_lai_path, const char* data_path, const char* out_path) {
+  return lai_slice_to_legacy_cstr(lx_lai_finetune_slice(base_lai_path, data_path, out_path));
+}
+
+const char* lx_lai_finetune_pro_cstr(const char* base_lai_path,
+                                     const char* data_path,
+                                     const char* out_path,
+                                     int32_t epochs,
+                                     double learning_rate,
+                                     int32_t freeze_layers,
+                                     int32_t freeze_emb,
+                                     const char* replay_data_path,
+                                     const char* system_prompt,
+                                     const char* precision,
+                                     double anchor_wd,
+                                     double wise_ft_alpha) {
+  return lai_slice_to_legacy_cstr(lx_lai_finetune_pro_slice(
+      base_lai_path, data_path, out_path, epochs, learning_rate, freeze_layers, freeze_emb,
+      replay_data_path, system_prompt, precision, anchor_wd, wise_ft_alpha));
 }
 
 const char* lx_lai_inspect_cstr(const char* lai_path) {

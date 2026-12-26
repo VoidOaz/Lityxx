@@ -58,6 +58,20 @@ struct TrainOptions {
   bool verbose = true;
 };
 
+struct FineTuneOptions {
+  int64_t epochs = 0;               // 0 = auto conservative schedule
+  float learning_rate = 0.0f;       // <= 0 = auto (~10-20x lower than scratch)
+  int freeze_layers = 0;            // bottom transformer layers to freeze
+  bool freeze_emb = false;          // freeze token embeddings & tied LM head
+  std::string replay_data_path;     // optional replay dataset mixed into TRAIN only
+  float replay_ratio = 0.25f;       // fraction of new train rows to sample from replay
+  std::string system_prompt;        // empty = preserve base model system prompt
+  std::string precision;            // empty = preserve base model precision (f32|f16|q8)
+  float anchor_wd = 0.02f;          // L2-SP anchor regularization toward base weights (CPU)
+  float wise_ft_alpha = -1.0f;      // < 0 = auto WiSE-FT sweep; [0..1] = explicit merge ratio
+  bool verbose = true;
+};
+
 struct ThinkResult {
   bool ok = true;
   std::string error;
@@ -92,6 +106,11 @@ struct TrainResult {
   float val_loss = 0.0f;
   float val_perplexity = 0.0f;
   int64_t duration_ms = 0;
+  bool is_fine_tune = false;
+  std::string base_model_path;
+  float base_val_loss = 0.0f;
+  float wise_ft_alpha = 1.0f;
+  int replay_rows = 0;
   AutoConfig config;
 };
 
@@ -120,6 +139,18 @@ TrainResult train_with_options(const std::string& data_path,
                                const std::string& out_lai_path,
                                const TrainOptions& opts);
 
+// Zero-config Fine-Tuning on top of an existing .lai checkpoint.
+TrainResult fine_tune_and_save(const std::string& base_lai_path,
+                               const std::string& data_path,
+                               const std::string& out_lai_path,
+                               bool verbose = true);
+
+// Advanced Fine-Tuning with anti-forgetting controls (LR, freeze, replay, L2-SP anchor, WiSE-FT).
+TrainResult fine_tune_with_options(const std::string& base_lai_path,
+                                   const std::string& data_path,
+                                   const std::string& out_lai_path,
+                                   const FineTuneOptions& opts);
+
 // Serialize TrainResult to compact JSON.
 std::string train_result_json(const TrainResult& r);
 
@@ -130,14 +161,14 @@ std::string inspect_model_json(const std::string& lai_path);
 ThinkResult ask_model(const std::string& lai_path,
                       const std::string& prompt,
                       int think_steps = 0,
-                      float temperature = 0.05f,
+                      float temperature = -1.0f,
                       int max_tokens = 128);
 
 // Multi-turn conversation planning against a .lai file.
 ThinkResult ask_chat(const std::string& lai_path,
                      const std::vector<ChatMessage>& history,
                      int think_steps = 0,
-                     float temperature = 0.05f,
+                     float temperature = -1.0f,
                      int max_tokens = 128);
 
 // Start the lightweight black HTML+CSS local chat test server (`lx run test model.lai`).
@@ -175,6 +206,21 @@ LityxStrSlice lx_lai_train_pro_slice(const char* data_path,
                                      const char* deep_packs_csv,
                                      int32_t epochs,
                                      const char* system_prompt);
+LityxStrSlice lx_lai_finetune_slice(const char* base_lai_path,
+                                    const char* data_path,
+                                    const char* out_path);
+LityxStrSlice lx_lai_finetune_pro_slice(const char* base_lai_path,
+                                        const char* data_path,
+                                        const char* out_path,
+                                        int32_t epochs,
+                                        double learning_rate,
+                                        int32_t freeze_layers,
+                                        int32_t freeze_emb,
+                                        const char* replay_data_path,
+                                        const char* system_prompt,
+                                        const char* precision,
+                                        double anchor_wd,
+                                        double wise_ft_alpha);
 LityxStrSlice lx_lai_inspect_slice(const char* lai_path);
 LityxStrSlice lx_lai_ask_slice(const char* lai_path, const char* prompt, int32_t think_steps);
 void lx_lai_free_slice(LityxStrSlice slice);
@@ -183,6 +229,19 @@ void lx_lai_free_cstr(char* ptr);
 // Legacy C linkage wrappers (kept for ABI compatibility; prefer *_slice + lx_lai_free_slice).
 const char* lx_lai_devices_cstr(void);
 const char* lx_lai_train_cstr(const char* data_path, const char* out_path);
+const char* lx_lai_finetune_cstr(const char* base_lai_path, const char* data_path, const char* out_path);
+const char* lx_lai_finetune_pro_cstr(const char* base_lai_path,
+                                     const char* data_path,
+                                     const char* out_path,
+                                     int32_t epochs,
+                                     double learning_rate,
+                                     int32_t freeze_layers,
+                                     int32_t freeze_emb,
+                                     const char* replay_data_path,
+                                     const char* system_prompt,
+                                     const char* precision,
+                                     double anchor_wd,
+                                     double wise_ft_alpha);
 const char* lx_lai_inspect_cstr(const char* lai_path);
 const char* lx_lai_ask_cstr(const char* lai_path, const char* prompt, int32_t think_steps);
 int32_t lx_lai_test_ui(const char* lai_path);

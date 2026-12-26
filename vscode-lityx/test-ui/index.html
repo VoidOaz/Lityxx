@@ -39,6 +39,14 @@
         <label style="display:inline-flex;align-items:center;gap:6px;margin-right:10px;cursor:pointer;" title="Send recent conversation turns to model">
           <input type="checkbox" id="useHistory"> Context
         </label>
+        <label for="tempSel" style="margin-right:6px;">Temp:</label>
+        <select id="tempSel" style="margin-right:10px;" title="Sampling temperature (0.0 Greedy is deterministic)">
+          <option value="">Model</option>
+          <option value="0">0.0 Greedy</option>
+          <option value="0.08">0.08</option>
+          <option value="0.2">0.20</option>
+          <option value="0.5">0.50</option>
+        </select>
         <label for="depth">Thinking:</label>
         <select id="depth">
           <option value="2">Fast</option>
@@ -75,6 +83,7 @@ const form = document.getElementById('form');
 const input = document.getElementById('input');
 const sendBtn = document.getElementById('sendBtn');
 const depthSel = document.getElementById('depth');
+const tempSel = document.getElementById('tempSel');
 const useHistoryEl = document.getElementById('useHistory');
 const clearBtn = document.getElementById('clearBtn');
 const stopBtn = document.getElementById('stopBtn');
@@ -186,12 +195,16 @@ async function sendPrompt(text) {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...AUTH_HEADERS },
-      body: JSON.stringify({
-        message: text,
-        history,
-        use_history: Boolean(useHistoryEl && useHistoryEl.checked),
-        think_steps: Number(depthSel.value) || 4
-      })
+      body: JSON.stringify((() => {
+        const p = {
+          message: text,
+          history,
+          use_history: Boolean(useHistoryEl && useHistoryEl.checked),
+          think_steps: Number(depthSel.value) || 4
+        };
+        if (tempSel && tempSel.value !== '') p.temperature = Number(tempSel.value);
+        return p;
+      })())
     });
     const data = await res.json();
     if (!res.ok || data.ok === false) {
